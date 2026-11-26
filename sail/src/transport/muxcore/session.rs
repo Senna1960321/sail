@@ -251,11 +251,24 @@ struct StreamOut {
 #[derive(Default)]
 struct DataScheduler {
     streams: HashMap<u32, StreamOut>,
-    active: VecDeque<u32>,
+    /// `None` marks where a stream opened on an idle warm session.
+    active: VecDeque<Option<u32>>,
     queued_bytes: usize,
 }
 
 impl DataScheduler {
+    fn mark_idle_open(&mut self) {
+        self.active.push_back(None);
+    }
+
+    fn take_idle_open(&mut self) -> bool {
+        if matches!(self.active.front(), Some(None)) {
+            self.active.pop_front();
+            return true;
+        }
+        false
+    }
+
     fn push(&mut self, id: u32, kind: FrameKind, bytes: Bytes) {
         if bytes.is_empty() {
             return;
@@ -269,7 +282,7 @@ impl DataScheduler {
         q.frames.push_back(QueuedFrame { kind, bytes });
         if !q.in_ring {
             q.in_ring = true;
-            self.active.push_back(id);
+            self.active.push_back(Some(id));
         }
     }
 
@@ -310,7 +323,7 @@ impl DataScheduler {
             for frame in q.frames.drain(..) {
                 self.queued_bytes -= frame.bytes.len();
             }
-            self.active.retain(|&x| x != id);
+            self.active.retain(|&x| x != Some(id));
         } else {
             // Keep `Open` on protocols without half-close so session-level
             // opening frames (such as AnyTLS settings on the first stream)
@@ -324,7 +337,7 @@ impl DataScheduler {
                 }
             }
             if kept.is_empty() {
-                self.active.retain(|&x| x != id);
+                self.active.retain(|&x| x != Some(id));
             } else {
                 q.frames = kept;
                 q.data_bytes = 0;
@@ -353,7 +366,7 @@ impl DataScheduler {
         for frame in q.frames.drain(..) {
             self.queued_bytes -= frame.bytes.len();
         }
-        self.active.retain(|&x| x != id);
+        self.active.retain(|&x| x != Some(id));
         maybe_shrink_map(&mut self.streams);
         maybe_shrink_deque(&mut self.active);
         !unopened_on_wire
@@ -364,7 +377,7 @@ impl DataScheduler {
     /// set for an active `Shaper`.
     fn take(&mut self, batch: &mut BytesMut, one: bool) -> usize {
         let mut taken = 0;
-        while let Some(&id) = self.active.front() {
+        while let Some(&Some(id)) = self.active.front() {
             let front_len = self
                 .streams
                 .get(&id)
@@ -405,12 +418,12 @@ impl DataScheduler {
             }
             if !q.frames.is_empty() {
                 if paused_by_batch {
-                    self.active.push_front(id);
+                    self.active.push_front(Some(id));
                 } else {
                     if !one || q.frames.front().is_some_and(|f| q.deficit < f.bytes.len()) {
                         q.credit_granted = false;
                     }
-                    self.active.push_back(id);
+                    self.active.push_back(Some(id));
                 }
                 self.streams.insert(id, q);
             }
@@ -729,6 +742,9 @@ impl Shared {
                 {
                     self.counters.refused();
                     return self.control(state, self.codec.refuse(id));
+                }
+                if state.ever_opened && state.streams.is_empty() {
+                    state.data.mark_idle_open();
                 }
                 state.streams.insert(id, Slot::new(self.flow));
                 self.counters.stream_opened(state.ever_opened);
@@ -1308,6 +1324,9 @@ impl Session {
             slot.unacked = true;
             state.unacked += 1;
         }
+        if state.ever_opened && state.streams.is_empty() {
+            state.data.mark_idle_open();
+        }
         state.streams.insert(id, slot);
         self.shared.counters.stream_opened(state.ever_opened);
         state.ever_opened = true;
@@ -1497,18 +1516,31 @@ async fn write_loop<W: AsyncWrite + Unpin>(shared: &Shared, mut w: W) -> String 
     let mut shaper = shared.codec.shaper();
     loop {
         let notified = shared.writer.notified();
-        let shaped = shaper.as_mut().is_some_and(|s| s.active());
-        let (ended, control, data) = {
+        let (ended, shaped, control, data) = {
             let mut guard = shared.lock();
             let state = &mut *guard;
+            let mut shaped = shaper.as_mut().is_some_and(|s| s.active());
             batch.reserve((state.control.bytes + state.data.queued_bytes).min(WRITE_BATCH));
             let control = take(&mut state.control, &mut batch, shaped);
-            let data = match shaped && control > 0 {
-                true => 0,
-                false => state.data.take(&mut batch, shaped),
+            let data = if shaped && control > 0 {
+                0
+            } else {
+                if batch.is_empty() {
+                    let mut idle_opened = false;
+                    while state.data.take_idle_open() {
+                        idle_opened = true;
+                    }
+                    if idle_opened {
+                        if let Some(shaper) = shaper.as_mut() {
+                            shaper.on_idle_stream_open();
+                            shaped = shaper.active();
+                        }
+                    }
+                }
+                state.data.take(&mut batch, shaped)
             };
             state.in_flight_data_bytes = data;
-            (state.error.is_some(), control, data)
+            (state.error.is_some(), shaped, control, data)
         };
         if batch.is_empty() {
             if ended {
