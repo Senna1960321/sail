@@ -823,3 +823,514 @@ async fn a_slow_connection_or_one_still_read_keeps_the_session() {
     assert!(!unpaused.is_closed(), "ended while still reading");
     assert!(!slowly.is_closed(), "ended while writes moved");
 }
+
+struct BatchState {
+    open: bool,
+    permits: usize,
+    waiting: bool,
+    writes: usize,
+    waker: Option<std::task::Waker>,
+}
+
+/// A connection whose write side lets one `poll_write` through per granted
+/// permit while `open` is `false`, so tests step outbound batches
+/// deterministically without wall-clock sleeps.
+struct BatchPipe {
+    io: tokio::io::DuplexStream,
+    state: Arc<std::sync::Mutex<BatchState>>,
+}
+
+impl BatchPipe {
+    fn pair(
+        buf: usize,
+        open: bool,
+    ) -> (
+        Self,
+        tokio::io::DuplexStream,
+        Arc<std::sync::Mutex<BatchState>>,
+    ) {
+        let (a, b) = tokio::io::duplex(buf);
+        let state = Arc::new(std::sync::Mutex::new(BatchState {
+            open,
+            permits: 0,
+            waiting: false,
+            writes: 0,
+            waker: None,
+        }));
+        (
+            BatchPipe {
+                io: a,
+                state: state.clone(),
+            },
+            b,
+            state,
+        )
+    }
+}
+
+impl tokio::io::AsyncRead for BatchPipe {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for BatchPipe {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        let allowed = {
+            let s = self.state.lock().unwrap();
+            s.open || s.permits > 0
+        };
+        if !allowed {
+            let mut s = self.state.lock().unwrap();
+            s.waiting = true;
+            s.waker = Some(cx.waker().clone());
+            return std::task::Poll::Pending;
+        }
+        let res = std::pin::Pin::new(&mut self.io).poll_write(cx, buf);
+        if matches!(res, std::task::Poll::Ready(Ok(n)) if n > 0) {
+            let mut s = self.state.lock().unwrap();
+            if !s.open && s.permits > 0 {
+                s.permits -= 1;
+            }
+            s.waiting = false;
+            s.writes += 1;
+        }
+        res
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
+fn grant_permits(state: &std::sync::Mutex<BatchState>, n: usize) {
+    let waker = {
+        let mut s = state.lock().unwrap();
+        s.permits += n;
+        s.waker.take()
+    };
+    if let Some(w) = waker {
+        w.wake();
+    }
+}
+
+fn open_gate(state: &std::sync::Mutex<BatchState>) {
+    let waker = {
+        let mut s = state.lock().unwrap();
+        s.open = true;
+        s.waker.take()
+    };
+    if let Some(w) = waker {
+        w.wake();
+    }
+}
+
+async fn yield_until(cond: impl Fn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !cond() {
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("condition timed out");
+}
+
+/// A short interactive stream opened while a bulk stream has saturated its
+/// outbound queue crosses the bulk backlog in the very next write batch.
+#[test]
+fn a_short_stream_crosses_a_saturated_bulk_stream_in_the_next_batch() {
+    runtime().block_on(async {
+        let tuning = Tuning {
+            window_max: 4 << 20,
+            ..Tuning::default()
+        };
+        let (pipe, b, gate) = BatchPipe::pair(4 << 20, true);
+        let (client, _) = Session::new(pipe, Flavor::Yamux.codec(), false, tuning, "test");
+        let (_server, accept) = Session::new(b, Flavor::Yamux.codec(), true, tuning, "test");
+        let mut accept = accept.unwrap();
+
+        // Warm the bulk stream's window to 4 MiB so send_window does not
+        // stop it before the session's outbound queue soft limit.
+        let mut bulk = client.open().await.unwrap();
+        bulk.write_all(b"w").await.unwrap();
+        let mut bulk_served = accept.recv().await.unwrap();
+        bulk_served.pin_rtt(Duration::from_secs(1));
+        let mut one = [0u8; 1];
+        bulk_served.read_exact(&mut one).await.unwrap();
+        let warm_bytes = 4 << 20;
+        let warm_writer = tokio::spawn(async move {
+            let chunk = vec![1u8; 32 << 10];
+            for _ in 0..(warm_bytes / chunk.len()) {
+                bulk.write_all(&chunk).await.unwrap();
+            }
+            bulk
+        });
+        let mut sink_buf = vec![0u8; 64 << 10];
+        let mut read_warm = 0;
+        while read_warm < warm_bytes {
+            let n = bulk_served.read(&mut sink_buf).await.unwrap();
+            read_warm += n;
+        }
+        let mut bulk = warm_writer.await.unwrap();
+        assert_eq!(bulk_served.window(), 4 << 20);
+        yield_until(|| client.queued_send_bytes() == 0).await;
+
+        // Freeze the underlying writer and saturate the bulk stream's queue.
+        {
+            let mut g = gate.lock().unwrap();
+            g.open = false;
+            g.permits = 0;
+            g.waiting = false;
+        }
+        let payload_len = 1 << 20;
+        let bulk_writer = tokio::spawn(async move {
+            let chunk = vec![7u8; 32 << 10];
+            for _ in 0..(payload_len / chunk.len()) {
+                bulk.write_all(&chunk).await.unwrap();
+            }
+            bulk
+        });
+        yield_until(|| client.blocked_writers() == 1 && gate.lock().unwrap().waiting).await;
+        assert!(client.queued_send_bytes() >= (512 << 10));
+
+        // Open a late short stream and enqueue its request without waiting on
+        // the frozen underlying connection.
+        let mut short = client.open().await.unwrap();
+        tokio::time::timeout(Duration::from_millis(200), short.write_all(b"ping"))
+            .await
+            .expect("short stream blocked on bulk backlog")
+            .unwrap();
+
+        // Permit 1 flushes the batch assembled before `short` existed;
+        // permit 2 flushes the very next batch, carrying `short`'s SYN+DATA
+        // ahead of the bulk stream's remaining ~500 KiB backlog.
+        grant_permits(&gate, 2);
+        let mut short_served = tokio::time::timeout(Duration::from_secs(2), accept.recv())
+            .await
+            .expect("short stream did not arrive in the next batch")
+            .unwrap();
+        let mut got = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(2), short_served.read_exact(&mut got))
+            .await
+            .expect("short stream request did not arrive in the next batch")
+            .unwrap();
+        assert_eq!(&got, b"ping");
+        assert!(
+            client.queued_send_bytes() >= (400 << 10),
+            "bulk backlog had already drained rather than being bypassed"
+        );
+        short_served.write_all(b"pong").await.unwrap();
+        short_served.shutdown().await.unwrap();
+        let mut pong = Vec::new();
+        short.read_to_end(&mut pong).await.unwrap();
+        assert_eq!(pong, b"pong");
+        short.shutdown().await.unwrap();
+        drop((short, short_served));
+
+        // Release the gate and verify the bulk stream still delivers every byte.
+        open_gate(&gate);
+        let bulk_reader = tokio::spawn(async move {
+            let mut received = 0;
+            let mut buf = vec![0u8; 64 << 10];
+            while received < payload_len {
+                let cap = (payload_len - received).min(buf.len());
+                let n = bulk_served.read(&mut buf[..cap]).await.unwrap();
+                assert!(buf[..n].iter().all(|&b| b == 7));
+                received += n;
+            }
+            bulk_served
+        });
+        let bulk = bulk_writer.await.unwrap();
+        let bulk_served = bulk_reader.await.unwrap();
+        drop((bulk, bulk_served));
+        yield_until(|| {
+            client.queued_send_bytes() == 0
+                && client.blocked_writers() == 0
+                && client.unacked_streams() == 0
+        })
+        .await;
+    });
+}
+
+/// Concurrent saturated streams with 32 KiB, 8 KiB and 2 KiB write sizes
+/// share link bandwidth by bytes rather than by frame count.
+#[test]
+fn concurrent_bulk_streams_share_bandwidth_by_bytes_across_frame_sizes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    runtime().block_on(async {
+        let tuning = Tuning {
+            window_max: 4 << 20,
+            ..Tuning::default()
+        };
+        let (pipe, b, gate) = BatchPipe::pair(4 << 20, true);
+        let (client, _) = Session::new(pipe, Flavor::Yamux.codec(), false, tuning, "test");
+        let (_server, accept) = Session::new(b, Flavor::Yamux.codec(), true, tuning, "test");
+        let mut accept = accept.unwrap();
+
+        let chunk_sizes = [32 << 10, 8 << 10, 2 << 10];
+        let mut client_streams = Vec::new();
+        let mut counts = Vec::new();
+        let mut server_readers = Vec::new();
+
+        for (idx, _) in chunk_sizes.iter().enumerate() {
+            let mut s = client.open().await.unwrap();
+            s.write_all(&[idx as u8]).await.unwrap();
+            let mut served = accept.recv().await.unwrap();
+            served.pin_rtt(Duration::from_secs(1));
+            let mut tag = [0u8; 1];
+            served.read_exact(&mut tag).await.unwrap();
+            assert_eq!(tag[0], idx as u8);
+            // Grow each stream's window to 4 MiB before measuring fairness.
+            let warm = 4 << 20;
+            let writer = tokio::spawn(async move {
+                let buf = vec![idx as u8; 32 << 10];
+                for _ in 0..(warm / buf.len()) {
+                    s.write_all(&buf).await.unwrap();
+                }
+                s
+            });
+            let mut rbuf = vec![0u8; 64 << 10];
+            let mut got = 0;
+            while got < warm {
+                got += served.read(&mut rbuf).await.unwrap();
+            }
+            let s = writer.await.unwrap();
+            assert_eq!(served.window(), 4 << 20);
+            let counter = Arc::new(AtomicUsize::new(0));
+            let counter_clone = counter.clone();
+            server_readers.push(tokio::spawn(async move {
+                let mut buf = vec![0u8; 64 << 10];
+                while let Ok(n) = served.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    counter_clone.fetch_add(n, Ordering::Relaxed);
+                }
+            }));
+            counts.push(counter);
+            client_streams.push(s);
+        }
+        yield_until(|| client.queued_send_bytes() == 0).await;
+
+        {
+            let mut g = gate.lock().unwrap();
+            g.open = false;
+            g.permits = 0;
+            g.waiting = false;
+        }
+        let mut writers = Vec::new();
+        for (mut s, &chunk_len) in client_streams.into_iter().zip(&chunk_sizes) {
+            writers.push(tokio::spawn(async move {
+                let chunk = vec![0xabu8; chunk_len];
+                while s.write_all(&chunk).await.is_ok() {}
+            }));
+        }
+        // Wait until all three streams are backlogged against the session cap.
+        yield_until(|| client.blocked_writers() >= 2 && gate.lock().unwrap().waiting).await;
+
+        // Step 36 batches (~1.5-2 MiB) one by one so all three streams stay
+        // backlogged throughout the measurement window.
+        for _ in 0..36 {
+            let before = gate.lock().unwrap().writes;
+            grant_permits(&gate, 1);
+            yield_until(|| gate.lock().unwrap().writes > before && gate.lock().unwrap().waiting)
+                .await;
+        }
+        // Wait for the server readers to consume everything flushed so far.
+        let expected_min_total = 36 * (30 << 10);
+        yield_until(|| {
+            counts
+                .iter()
+                .map(|c| c.load(Ordering::Relaxed))
+                .sum::<usize>()
+                >= expected_min_total
+        })
+        .await;
+
+        let samples: Vec<usize> = counts.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+        let min = *samples.iter().min().unwrap();
+        let max = *samples.iter().max().unwrap();
+        assert!(
+            min * 5 >= max * 4,
+            "unfair byte distribution across chunk sizes {:?}: {:?}",
+            chunk_sizes,
+            samples
+        );
+
+        for w in writers {
+            w.abort();
+        }
+        open_gate(&gate);
+        yield_until(|| client.queued_send_bytes() == 0 && client.blocked_writers() == 0).await;
+        client.close();
+        for r in server_readers {
+            let _ = r.await;
+        }
+    });
+}
+
+/// Writers blocked on session send-buffer backpressure wake in FIFO order,
+/// and a cancelled write future never strands writers queued behind it.
+#[test]
+fn blocked_writers_wake_in_fifo_order_without_losing_cancelled_waits() {
+    runtime().block_on(async {
+        let (pipe, b, gate) = BatchPipe::pair(4 << 20, false);
+        let (client, _) =
+            Session::new(pipe, Flavor::Smux.codec(), false, Tuning::default(), "test");
+        let (_server, accept) =
+            Session::new(b, Flavor::Smux.codec(), true, Tuning::default(), "test");
+        let mut accept = accept.unwrap();
+        let drain = tokio::spawn(async move {
+            while let Some(mut s) = accept.recv().await {
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut s, &mut tokio::io::sink()).await;
+                });
+            }
+        });
+
+        // Fill `OUT_SOFT_LIMIT` (1 MiB) across two bulk streams.
+        let mut f1 = client.open().await.unwrap();
+        let mut f2 = client.open().await.unwrap();
+        f1.write_all(&vec![1u8; 512 << 10]).await.unwrap();
+        f2.write_all(&vec![2u8; 512 << 10]).await.unwrap();
+
+        let mut a = client.open().await.unwrap();
+        let mut b_stream = client.open().await.unwrap();
+        let mut c = client.open().await.unwrap();
+        let b_id = b_stream.id();
+        let c_id = c.id();
+        // Each new stream places its first frame into the DRR ring.
+        a.write_all(b"first-a").await.unwrap();
+        b_stream.write_all(b"first-b").await.unwrap();
+        c.write_all(b"first-c").await.unwrap();
+
+        // Poll second writes in deterministic order `a`, `b`, `c`: all three
+        // block in the deduplicated FIFO wait queue.
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let task_a = tokio::spawn(async move {
+            let chunk = vec![0xaau8; 16 << 10];
+            tokio::select! {
+                _ = a.write_all(&chunk) => {}
+                _ = cancel_rx => {}
+            }
+            a
+        });
+        yield_until(|| client.blocked_writers() == 1).await;
+
+        let order_b = order.clone();
+        let task_b = tokio::spawn(async move {
+            b_stream.write_all(&vec![0xbbu8; 32 << 10]).await.unwrap();
+            order_b.lock().unwrap().push(b_id);
+            b_stream
+        });
+        yield_until(|| client.blocked_writers() == 2).await;
+
+        let order_c = order.clone();
+        let task_c = tokio::spawn(async move {
+            c.write_all(&vec![0xccu8; 32 << 10]).await.unwrap();
+            order_c.lock().unwrap().push(c_id);
+            c
+        });
+        yield_until(|| client.blocked_writers() == 3).await;
+
+        // Cancel `a`'s write wait while keeping `a` itself open.
+        let _ = cancel_tx.send(());
+        let _kept_a = task_a.await.unwrap();
+
+        // Drain enough batches to dip below `OUT_SOFT_LIMIT` one batch at a
+        // time so `b` wakes ahead of `c`, and neither stalls behind `a`.
+        while order.lock().unwrap().len() < 2 {
+            let before = gate.lock().unwrap().writes;
+            grant_permits(&gate, 1);
+            yield_until(|| {
+                gate.lock().unwrap().writes > before || order.lock().unwrap().len() == 2
+            })
+            .await;
+        }
+        let s_b = task_b.await.unwrap();
+        let s_c = task_c.await.unwrap();
+        assert_eq!(*order.lock().unwrap(), vec![b_id, c_id]);
+        assert_eq!(client.blocked_writers(), 0);
+
+        open_gate(&gate);
+        drop((f1, f2, _kept_a, s_b, s_c));
+        yield_until(|| client.queued_send_bytes() == 0 && client.blocked_writers() == 0).await;
+        client.close();
+        drain.abort();
+    });
+}
+
+/// A peer's `RST` purges unsent queued data of that stream at once, updates
+/// `queued_send_bytes()` and `unacked_streams()`, and wakes writers blocked
+/// on `OUT_SOFT_LIMIT` even while the underlying connection cannot write.
+#[test]
+fn peer_reset_purges_unsent_frames_and_wakes_blocked_writers() {
+    runtime().block_on(async {
+        let yamux = Flavor::Yamux.codec();
+        let (pipe, b, _gate) = BatchPipe::pair(256 << 10, false);
+        let (client, _) = Session::new(pipe, yamux.clone(), false, Tuning::default(), "test");
+        let (mut peer_r, mut peer_w) = tokio::io::split(b);
+        let sink = tokio::spawn(async move {
+            let _ = tokio::io::copy(&mut peer_r, &mut tokio::io::sink()).await;
+        });
+
+        let mut s1 = client.open().await.unwrap();
+        let mut s2 = client.open().await.unwrap();
+        let mut s3 = client.open().await.unwrap();
+        let mut s4 = client.open().await.unwrap();
+        for s in [&mut s1, &mut s2, &mut s3, &mut s4] {
+            s.write_all(&vec![4u8; 256 << 10]).await.unwrap();
+        }
+        let s5 = client.open().await.unwrap();
+        assert_eq!(client.unacked_streams(), 5);
+        let blocked_s5 = tokio::spawn(async move {
+            let mut s5 = s5;
+            s5.write_all(&vec![5u8; 64 << 10]).await.unwrap();
+            s5
+        });
+        yield_until(|| client.blocked_writers() == 1).await;
+        let queued_before = client.queued_send_bytes();
+        assert!(queued_before > (1 << 20));
+
+        // Reset s2, s3 and s4 from the peer while `BatchPipe` is still frozen.
+        for id in [s2.id(), s3.id(), s4.id()] {
+            peer_w.write_all(&yamux.reset(id)).await.unwrap();
+        }
+        let s5 = tokio::time::timeout(Duration::from_secs(2), blocked_s5)
+            .await
+            .expect("peer reset did not free buffer room for blocked writer")
+            .unwrap();
+        assert_eq!(client.blocked_writers(), 0);
+        assert_eq!(client.unacked_streams(), 2);
+        assert!(
+            client.queued_send_bytes() + (650 << 10) < queued_before,
+            "unsent frames of reset streams were not purged: before={} now={}",
+            queued_before,
+            client.queued_send_bytes()
+        );
+
+        drop((s1, s2, s3, s4, s5));
+        client.close();
+        sink.abort();
+    });
+}

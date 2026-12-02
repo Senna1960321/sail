@@ -8,15 +8,21 @@
 //! which the stall timer ends in `Tuning::stall_timeout` at most; a
 //! connection that, meanwhile, takes nothing written to it for
 //! `Tuning::write_stall` ends the session, as neither end then reads it
-//! and it may never move again. What
-//! streams write waits in one queue, and a stream stops being taken writes
-//! while that queue holds `OUT_SOFT_LIMIT`; control frames wait in one of
-//! their own, written first, and a peer that makes it grow past
-//! `CONTROL_LIMIT` with frames it never reads loses the session.
+//! and it may never move again. Each stream's outbound frames wait in a
+//! queue of its own and share each write batch across active streams by
+//! deficit round-robin (`DRR_QUANTUM`); streams with data already queued
+//! wait in FIFO order once a stream holds `STREAM_OUT_SOFT_LIMIT` or the
+//! session holds `OUT_SOFT_LIMIT`, while a newly active stream may still
+//! place its first frame into the ring up to `OUT_HARD_LIMIT`. Control
+//! frames wait in a queue of their own, written first, and a peer that
+//! makes it grow past `CONTROL_LIMIT` with frames it never reads loses the
+//! session.
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
+use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
@@ -33,9 +39,19 @@ use super::stats::{self, Counters};
 use super::{Closing, Codec, Event, Flow, Tuning, INITIAL_WINDOW};
 use crate::runtime::transfer_budget::{self, TransferBudget};
 
-/// Stream data queued for the connection: past this, streams wait to
-/// write.
+/// Stream data queued for the connection: past this, streams with data
+/// already queued wait to write.
 const OUT_SOFT_LIMIT: usize = 1 << 20;
+/// Outbound data one stream queues before yielding to others: half of
+/// `OUT_SOFT_LIMIT`, so one heavy stream never fills the session's send
+/// buffer alone.
+const STREAM_OUT_SOFT_LIMIT: usize = OUT_SOFT_LIMIT / 2;
+/// Hard ceiling on outbound stream bytes, giving newly active streams room
+/// to place their first frame into the send ring while `OUT_SOFT_LIMIT` is
+/// full.
+const OUT_HARD_LIMIT: usize = OUT_SOFT_LIMIT * 2;
+/// Byte credit granted to each active stream per deficit round-robin turn.
+const DRR_QUANTUM: usize = 32 << 10;
 /// Control frames queued for the connection: past this, the peer does not
 /// read what it asks for, and loses the session.
 const CONTROL_LIMIT: usize = 1 << 20;
@@ -84,6 +100,9 @@ struct Slot {
     inbox: usize,
     read_waker: Option<Waker>,
     write_waker: Option<Waker>,
+    /// Waiting in `State::write_waiters` on session send-buffer limits, as
+    /// distinct from waiting on `send_window == 0`.
+    write_blocked: bool,
     /// The peer is done sending.
     remote_fin: bool,
     /// Sent a FIN.
@@ -133,6 +152,7 @@ impl Slot {
             inbox: 0,
             read_waker: None,
             write_waker: None,
+            write_blocked: false,
             remote_fin: false,
             local_fin: false,
             reset: false,
@@ -183,14 +203,210 @@ impl Out {
     }
 }
 
+enum FrameKind {
+    Open,
+    Data,
+    End,
+}
+
+struct QueuedFrame {
+    kind: FrameKind,
+    bytes: Bytes,
+}
+
+/// One stream's outbound frames in the deficit round-robin ring.
+#[derive(Default)]
+struct StreamOut {
+    frames: VecDeque<QueuedFrame>,
+    /// Wire bytes of `FrameKind::Data` frames in `frames`.
+    data_bytes: usize,
+    /// Unused byte credit carried to the stream's next turn while active.
+    deficit: usize,
+    /// Whether `DRR_QUANTUM` has already been added for the current turn,
+    /// kept across a pause when `WRITE_BATCH` fills mid-turn.
+    credit_granted: bool,
+    in_ring: bool,
+}
+
+/// Per-stream outbound queues scheduled by deficit round-robin.
+#[derive(Default)]
+struct DataScheduler {
+    streams: HashMap<u32, StreamOut>,
+    active: VecDeque<u32>,
+    queued_bytes: usize,
+}
+
+impl DataScheduler {
+    fn push(&mut self, id: u32, kind: FrameKind, bytes: Bytes) {
+        if bytes.is_empty() {
+            return;
+        }
+        let len = bytes.len();
+        self.queued_bytes += len;
+        let q = self.streams.entry(id).or_default();
+        if matches!(kind, FrameKind::Data) {
+            q.data_bytes += len;
+        }
+        q.frames.push_back(QueuedFrame { kind, bytes });
+        if !q.in_ring {
+            q.in_ring = true;
+            self.active.push_back(id);
+        }
+    }
+
+    fn push_open(&mut self, id: u32, frame: Bytes) {
+        self.push(id, FrameKind::Open, frame);
+    }
+
+    fn push_data(&mut self, id: u32, frame: Bytes) {
+        self.push(id, FrameKind::Data, frame);
+    }
+
+    fn push_end(&mut self, id: u32, frame: Bytes) {
+        self.push(id, FrameKind::End, frame);
+    }
+
+    fn has_data(&self, id: u32) -> bool {
+        self.streams.get(&id).is_some_and(|q| q.data_bytes > 0)
+    }
+
+    fn stream_data_bytes(&self, id: u32) -> usize {
+        self.streams.get(&id).map_or(0, |q| q.data_bytes)
+    }
+
+    fn clear(&mut self) {
+        self.streams.clear();
+        self.active.clear();
+        self.queued_bytes = 0;
+    }
+
+    /// Discards unsent frames of a stream the peer has reset or refused.
+    fn purge_peer_ended(&mut self, id: u32, closing: Closing) {
+        let Some(mut q) = self.streams.remove(&id) else {
+            return;
+        };
+        if closing == Closing::Half {
+            for frame in q.frames.drain(..) {
+                self.queued_bytes -= frame.bytes.len();
+            }
+            self.active.retain(|&x| x != id);
+        } else {
+            // Keep `Open` on protocols without half-close so session-level
+            // opening frames (such as AnyTLS settings on the first stream)
+            // are never dropped.
+            let mut kept = VecDeque::new();
+            for frame in q.frames.drain(..) {
+                if matches!(frame.kind, FrameKind::Open) {
+                    kept.push_back(frame);
+                } else {
+                    self.queued_bytes -= frame.bytes.len();
+                }
+            }
+            if kept.is_empty() {
+                self.active.retain(|&x| x != id);
+            } else {
+                q.frames = kept;
+                q.data_bytes = 0;
+                self.streams.insert(id, q);
+            }
+        }
+    }
+
+    /// Discards unsent data of a stream being reset locally, and returns
+    /// whether the peer has already seen the stream so a reset frame must
+    /// still go out.
+    fn abort_local(&mut self, id: u32, closing: Closing) -> bool {
+        if closing != Closing::Half {
+            self.purge_peer_ended(id, closing);
+            return true;
+        }
+        let Some(mut q) = self.streams.remove(&id) else {
+            return true;
+        };
+        let unopened_on_wire = q
+            .frames
+            .front()
+            .is_some_and(|f| matches!(f.kind, FrameKind::Open));
+        for frame in q.frames.drain(..) {
+            self.queued_bytes -= frame.bytes.len();
+        }
+        self.active.retain(|&x| x != id);
+        !unopened_on_wire
+    }
+
+    /// Moves frames across active streams into `batch` by deficit
+    /// round-robin while `batch` has room, or takes one frame when `one` is
+    /// set for an active `Shaper`.
+    fn take(&mut self, batch: &mut BytesMut, one: bool) -> usize {
+        let mut taken = 0;
+        while let Some(&id) = self.active.front() {
+            let front_len = self
+                .streams
+                .get(&id)
+                .and_then(|q| q.frames.front())
+                .map_or(0, |f| f.bytes.len());
+            if !batch.is_empty() && (one || batch.len() + front_len > WRITE_BATCH) {
+                break;
+            }
+            self.active.pop_front();
+            let Some(mut q) = self.streams.remove(&id) else {
+                continue;
+            };
+            if !q.credit_granted {
+                q.deficit = q.deficit.saturating_add(DRR_QUANTUM);
+                q.credit_granted = true;
+            }
+            let mut paused_by_batch = false;
+            while let Some(front) = q.frames.front() {
+                let len = front.bytes.len();
+                if !batch.is_empty() && (one || batch.len() + len > WRITE_BATCH) {
+                    paused_by_batch = true;
+                    break;
+                }
+                if q.deficit < len {
+                    break;
+                }
+                let frame = q.frames.pop_front().expect("checked front");
+                q.deficit -= len;
+                if matches!(frame.kind, FrameKind::Data) {
+                    q.data_bytes -= len;
+                }
+                self.queued_bytes -= len;
+                taken += len;
+                batch.extend_from_slice(&frame.bytes);
+                if one {
+                    break;
+                }
+            }
+            if !q.frames.is_empty() {
+                if paused_by_batch {
+                    self.active.push_front(id);
+                } else {
+                    if !one || q.frames.front().is_some_and(|f| q.deficit < f.bytes.len()) {
+                        q.credit_granted = false;
+                    }
+                    self.active.push_back(id);
+                }
+                self.streams.insert(id, q);
+            }
+        }
+        taken
+    }
+}
+
 struct State {
     streams: HashMap<u32, Slot>,
     ever_opened: bool,
     /// Control frames, written first.
     control: Out,
-    /// What the streams send: opening, data, finishing and resetting, in
-    /// order.
-    data: Out,
+    /// Stream frames scheduled across active streams by deficit round-robin.
+    data: DataScheduler,
+    /// Stream frame bytes currently being written and flushed to the
+    /// underlying connection by `write_loop`.
+    in_flight_data_bytes: usize,
+    /// Deduplicated FIFO queue of stream ids blocked on session send-buffer
+    /// limits (`Slot::write_blocked`).
+    write_waiters: VecDeque<u32>,
     /// Why the session ended, once it has.
     error: Option<String>,
     /// The peer asked for no more streams.
@@ -230,6 +446,134 @@ struct State {
     accept: Option<mpsc::UnboundedSender<Stream>>,
 }
 
+impl State {
+    fn total_send_bytes(&self) -> usize {
+        self.data.queued_bytes + self.in_flight_data_bytes
+    }
+
+    fn can_enqueue_data(&self, id: u32) -> bool {
+        let total = self.total_send_bytes();
+        if !self.data.has_data(id) {
+            total < OUT_HARD_LIMIT
+        } else {
+            total < OUT_SOFT_LIMIT && self.data.stream_data_bytes(id) < STREAM_OUT_SOFT_LIMIT
+        }
+    }
+
+    fn set_write_blocked(&mut self, id: u32, waker: Waker) {
+        let Some(slot) = self.streams.get_mut(&id) else {
+            return;
+        };
+        slot.write_waker = Some(waker);
+        if !slot.write_blocked {
+            slot.write_blocked = true;
+            self.write_waiters.push_back(id);
+        }
+    }
+
+    fn clear_write_blocked(&mut self, id: u32) {
+        let was_blocked = self
+            .streams
+            .get_mut(&id)
+            .is_some_and(|slot| std::mem::replace(&mut slot.write_blocked, false));
+        if was_blocked {
+            self.write_waiters.retain(|&w| w != id);
+        }
+    }
+
+    fn clear_all_write_waiters(&mut self) {
+        for slot in self.streams.values_mut() {
+            slot.write_blocked = false;
+        }
+        self.write_waiters.clear();
+    }
+
+    fn clear_all_unacked(&mut self) {
+        for slot in self.streams.values_mut() {
+            slot.unacked = false;
+        }
+        self.unacked = 0;
+    }
+
+    /// Pops eligible writers in FIFO order as outbound buffer room opens.
+    fn collect_woken_writers(&mut self, max_frame_data: usize, out: &mut Vec<Waker>) {
+        if self.write_waiters.is_empty() {
+            return;
+        }
+        let total = self.total_send_bytes();
+        let budget = if total == 0 {
+            self.write_waiters.len()
+        } else if total < OUT_SOFT_LIMIT {
+            let avail = OUT_SOFT_LIMIT - total;
+            (avail / max_frame_data.max(1)).max(1)
+        } else if total < OUT_HARD_LIMIT {
+            1
+        } else {
+            return;
+        };
+        let mut scanned = self.write_waiters.len();
+        while scanned > 0 && out.len() < budget {
+            scanned -= 1;
+            let Some(id) = self.write_waiters.pop_front() else {
+                break;
+            };
+            if !self.can_enqueue_data(id) {
+                self.write_waiters.push_back(id);
+                continue;
+            }
+            if let Some(slot) = self.streams.get_mut(&id) {
+                slot.write_blocked = false;
+                if let Some(waker) = slot.write_waker.take() {
+                    out.push(waker);
+                }
+            }
+        }
+    }
+
+    fn sync_atomics(&self, shared: &Shared) {
+        shared
+            .open_streams
+            .store(self.streams.len(), Ordering::Relaxed);
+        shared
+            .closed
+            .store(self.error.is_some() || self.going_away, Ordering::Relaxed);
+        shared
+            .queued_send_bytes
+            .store(self.total_send_bytes(), Ordering::Relaxed);
+        shared
+            .blocked_writers
+            .store(self.write_waiters.len(), Ordering::Relaxed);
+        shared
+            .unacked_streams
+            .store(self.unacked, Ordering::Relaxed);
+    }
+}
+
+struct StateGuard<'a> {
+    shared: &'a Shared,
+    guard: MutexGuard<'a, State>,
+}
+
+impl Deref for StateGuard<'_> {
+    type Target = State;
+
+    fn deref(&self) -> &State {
+        &self.guard
+    }
+}
+
+impl DerefMut for StateGuard<'_> {
+    fn deref_mut(&mut self) -> &mut State {
+        &mut self.guard
+    }
+}
+
+impl Drop for StateGuard<'_> {
+    fn drop(&mut self) {
+        self.guard.sync_atomics(self.shared);
+    }
+}
+
 struct Shared {
     codec: Arc<dyn Codec>,
     flow: Flow,
@@ -242,6 +586,11 @@ struct Shared {
     label: Arc<str>,
     counters: Arc<Counters>,
     state: Mutex<State>,
+    open_streams: AtomicUsize,
+    closed: AtomicBool,
+    queued_send_bytes: AtomicUsize,
+    blocked_writers: AtomicUsize,
+    unacked_streams: AtomicUsize,
     /// Wakes the writer.
     writer: Notify,
     /// Wakes the reader waiting for a full inbox to be read.
@@ -253,10 +602,13 @@ struct Shared {
 }
 
 impl Shared {
-    fn lock(&self) -> MutexGuard<'_, State> {
+    fn lock(&self) -> StateGuard<'_> {
         // A panic while holding the lock cannot leave the state worse than
         // any other failure would: carry on with it.
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+        StateGuard {
+            shared: self,
+            guard: self.state.lock().unwrap_or_else(|e| e.into_inner()),
+        }
     }
 
     fn wake_writer(&self) {
@@ -272,6 +624,8 @@ impl Shared {
             state.error = Some(reason);
             self.counters.session_closed();
         }
+        state.clear_all_write_waiters();
+        state.clear_all_unacked();
         let accept = state.accept.take();
         for slot in state.streams.values_mut() {
             slot.wake();
@@ -300,6 +654,10 @@ impl Shared {
         if let Some(task) = task {
             task.abort();
         }
+        let mut state = self.lock();
+        state.in_flight_data_bytes = 0;
+        state.data.clear();
+        state.clear_all_write_waiters();
     }
 
     /// Queues a control frame. The peer makes this end send them: a peer
@@ -329,6 +687,7 @@ impl Shared {
 
     /// Does what the peer's frames ask.
     fn apply(self: &Arc<Self>, event: Event) -> io::Result<()> {
+        let mut to_wake = Vec::new();
         let mut guard = self.lock();
         let state = &mut *guard;
         match event {
@@ -360,6 +719,7 @@ impl Shared {
                         shared: self.clone(),
                     });
                 }
+                return Ok(());
             }
             Event::Ack(id) => self.answer(state, id),
             Event::Data(id, data) => self.deliver(state, id, data)?,
@@ -375,21 +735,43 @@ impl Shared {
                                 format!("{}: window overflows", self.codec.name()),
                             )
                         })?;
-                    slot.wake();
+                    if !slot.write_blocked {
+                        if let Some(w) = slot.write_waker.take() {
+                            to_wake.push(w);
+                        }
+                    }
                 }
             }
             Event::Fin(id) => {
+                if self.closing != Closing::Half {
+                    state.clear_write_blocked(id);
+                }
                 if let Some(slot) = state.streams.get_mut(&id) {
                     slot.remote_fin = true;
-                    slot.wake();
+                    if let Some(w) = slot.read_waker.take() {
+                        to_wake.push(w);
+                    }
+                    if self.closing != Closing::Half {
+                        if let Some(w) = slot.write_waker.take() {
+                            to_wake.push(w);
+                        }
+                    }
                 }
             }
             Event::Reset(id) => {
+                state.clear_write_blocked(id);
+                state.data.purge_peer_ended(id, self.closing);
                 if let Some(slot) = state.streams.get_mut(&id) {
                     slot.reset = true;
-                    slot.wake();
+                    if let Some(w) = slot.read_waker.take() {
+                        to_wake.push(w);
+                    }
+                    if let Some(w) = slot.write_waker.take() {
+                        to_wake.push(w);
+                    }
                 }
                 self.answer(state, id);
+                state.collect_woken_writers(self.codec.max_data(), &mut to_wake);
             }
             Event::Ping(opaque) => {
                 if let Some(frame) = self.codec.ping(true, opaque) {
@@ -411,14 +793,26 @@ impl Shared {
             }
             Event::GoAway => state.going_away = true,
             Event::Refused(id, why) => {
+                state.clear_write_blocked(id);
+                state.data.purge_peer_ended(id, self.closing);
                 if let Some(slot) = state.streams.get_mut(&id) {
                     slot.refused = Some(why);
-                    slot.wake();
+                    if let Some(w) = slot.read_waker.take() {
+                        to_wake.push(w);
+                    }
+                    if let Some(w) = slot.write_waker.take() {
+                        to_wake.push(w);
+                    }
                 }
                 self.answer(state, id);
+                state.collect_woken_writers(self.codec.max_data(), &mut to_wake);
             }
             Event::Reply(frame) => self.control(state, frame)?,
             Event::Close(why) => return Err(io::Error::other(why)),
+        }
+        drop(guard);
+        for waker in to_wake {
+            waker.wake();
         }
         Ok(())
     }
@@ -499,6 +893,8 @@ impl Shared {
             return;
         }
         let mut stalled = Vec::new();
+        let mut to_wake = Vec::new();
+        let mut woke_unacked = false;
         for (id, slot) in state.streams.iter_mut() {
             if slot.inbox == 0 || slot.stalled || slot.parked > 0 {
                 continue;
@@ -535,24 +931,48 @@ impl Shared {
             if self.flow == Flow::Pause && slot.inbox >= self.tuning.inbox {
                 state.full -= 1;
             }
+            if slot.unacked {
+                slot.unacked = false;
+                state.unacked -= 1;
+                woke_unacked = true;
+            }
             state.grown -= u64::from(slot.window.saturating_sub(INITIAL_WINDOW));
             slot.window = slot.window.min(INITIAL_WINDOW);
             slot.recv.clear();
             slot.inbox = 0;
             slot.stalled = true;
-            slot.wake();
+            if let Some(w) = slot.read_waker.take() {
+                to_wake.push(w);
+            }
+            if let Some(w) = slot.write_waker.take() {
+                to_wake.push(w);
+            }
             stalled.push(*id);
         }
         if stalled.is_empty() {
             return;
         }
+        let mut needs_write = false;
         for id in stalled {
             self.counters.stalled();
-            state.data.push(self.codec.reset(id));
+            state.clear_write_blocked(id);
+            if state.data.abort_local(id, self.closing) {
+                state.data.push_end(id, self.codec.reset(id));
+                needs_write = true;
+            }
         }
+        state.collect_woken_writers(self.codec.max_data(), &mut to_wake);
         drop(guard);
+        for waker in to_wake {
+            waker.wake();
+        }
+        if woke_unacked {
+            self.answered.notify_waiters();
+        }
         self.reader.notify_one();
-        self.writer.notify_one();
+        if needs_write {
+            self.writer.notify_one();
+        }
     }
 
     /// The connection took some of what the writer has, or the writer
@@ -710,7 +1130,9 @@ impl Session {
                 streams: HashMap::new(),
                 ever_opened: false,
                 control: Out::default(),
-                data: Out::default(),
+                data: DataScheduler::default(),
+                in_flight_data_bytes: 0,
+                write_waiters: VecDeque::new(),
                 error: None,
                 going_away: false,
                 retired: false,
@@ -734,11 +1156,27 @@ impl Session {
             budget: OnceLock::new(),
             label: label.into(),
             counters,
+            open_streams: AtomicUsize::new(0),
+            closed: AtomicBool::new(false),
+            queued_send_bytes: AtomicUsize::new(0),
+            blocked_writers: AtomicUsize::new(0),
+            unacked_streams: AtomicUsize::new(0),
             writer: Notify::new(),
             reader: Notify::new(),
             answered: Notify::new(),
             task: Mutex::new(None),
         });
+        struct WriterGuard {
+            shared: Arc<Shared>,
+        }
+        impl Drop for WriterGuard {
+            fn drop(&mut self) {
+                let mut state = self.shared.lock();
+                state.in_flight_data_bytes = 0;
+                state.data.clear();
+                state.clear_all_write_waiters();
+            }
+        }
         // Read and written by one task: a connection's halves polled from
         // two tasks may each take the other's wakeup, as a TLS stream that
         // writes while it reads does.
@@ -746,6 +1184,9 @@ impl Session {
         let (driver, task) = abortable({
             let shared = shared.clone();
             async move {
+                let _writer_guard = WriterGuard {
+                    shared: shared.clone(),
+                };
                 let writer = write_loop(&shared, w);
                 tokio::pin!(writer);
                 let reason = tokio::select! {
@@ -836,7 +1277,7 @@ impl Session {
         state.streams.insert(id, slot);
         self.shared.counters.stream_opened(state.ever_opened);
         state.ever_opened = true;
-        state.data.push(self.shared.codec.open(id, first));
+        state.data.push_open(id, self.shared.codec.open(id, first));
         drop(state);
         self.shared.wake_writer();
         Ok(Some(Stream {
@@ -847,7 +1288,29 @@ impl Session {
 
     /// The streams open on the session.
     pub fn num_streams(&self) -> usize {
-        self.shared.lock().streams.len()
+        self.shared.open_streams.load(Ordering::Relaxed)
+    }
+
+    /// Outbound stream bytes queued on the session, including the write
+    /// batch currently being written and flushed to the underlying
+    /// connection, read without locking the session. Zero once the session's
+    /// writer has stopped.
+    pub fn queued_send_bytes(&self) -> usize {
+        self.shared.queued_send_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Streams currently waiting on the session's send-buffer limits, as
+    /// distinct from streams waiting only on their peer's receive window,
+    /// read without locking the session.
+    pub fn blocked_writers(&self) -> usize {
+        self.shared.blocked_writers.load(Ordering::Relaxed)
+    }
+
+    /// Streams opened by this end that are still waiting for the peer's
+    /// acknowledgement (at most `MAX_UNACKED`), read without locking the
+    /// session.
+    pub fn unacked_streams(&self) -> usize {
+        self.shared.unacked_streams.load(Ordering::Relaxed)
     }
 
     /// Stream data received, all told.
@@ -865,8 +1328,7 @@ impl Session {
 
     /// Whether the session has ended, or the peer takes no new streams.
     pub fn is_closed(&self) -> bool {
-        let state = self.shared.lock();
-        state.error.is_some() || state.going_away
+        self.shared.closed.load(Ordering::Relaxed)
     }
 
     /// Whether a new stream may go on the session: it is not closed, and
@@ -964,12 +1426,13 @@ async fn write_loop<W: AsyncWrite + Unpin>(shared: &Shared, mut w: W) -> String 
         let (ended, control, data) = {
             let mut guard = shared.lock();
             let state = &mut *guard;
-            batch.reserve((state.control.bytes + state.data.bytes).min(WRITE_BATCH));
+            batch.reserve((state.control.bytes + state.data.queued_bytes).min(WRITE_BATCH));
             let control = take(&mut state.control, &mut batch, shaped);
             let data = match shaped && control > 0 {
                 true => 0,
-                false => take(&mut state.data, &mut batch, shaped),
+                false => state.data.take(&mut batch, shaped),
             };
+            state.in_flight_data_bytes = data;
             (state.error.is_some(), control, data)
         };
         if batch.is_empty() {
@@ -1005,16 +1468,18 @@ async fn write_loop<W: AsyncWrite + Unpin>(shared: &Shared, mut w: W) -> String 
             return format!("write: {}", e);
         }
         trace!("{} wrote {} bytes", shared.codec.name(), control + data);
-        let mut state = shared.lock();
-        state.write_waiting = None;
-        state.control.bytes -= control;
-        state.data.bytes -= data;
-        if data > 0 && state.data.bytes < OUT_SOFT_LIMIT {
-            for slot in state.streams.values_mut() {
-                if let Some(w) = slot.write_waker.take() {
-                    w.wake();
-                }
+        let mut to_wake = Vec::new();
+        {
+            let mut state = shared.lock();
+            state.write_waiting = None;
+            state.control.bytes = state.control.bytes.saturating_sub(control);
+            state.in_flight_data_bytes = 0;
+            if data > 0 {
+                state.collect_woken_writers(shared.codec.max_data(), &mut to_wake);
             }
+        }
+        for waker in to_wake {
+            waker.wake();
         }
     }
 }
@@ -1294,38 +1759,56 @@ impl AsyncWrite for Stream {
         let mut guard = shared.lock();
         let state = &mut *guard;
         if state.error.is_some() {
+            state.clear_write_blocked(self.id);
             return Poll::Ready(Err(closed(shared, state)));
         }
-        let Some(slot) = state.streams.get_mut(&self.id) else {
+        let Some(slot) = state.streams.get(&self.id) else {
+            state.clear_write_blocked(self.id);
             return Poll::Ready(Err(closed(shared, state)));
         };
         if slot.stalled {
+            state.clear_write_blocked(self.id);
             return Poll::Ready(Err(stalled(shared)));
         }
-        if let Some(why) = &slot.refused {
-            return Poll::Ready(Err(refused(why)));
+        if let Some(why) = slot.refused.clone() {
+            state.clear_write_blocked(self.id);
+            return Poll::Ready(Err(refused(&why)));
         }
         if slot.reset {
+            state.clear_write_blocked(self.id);
             return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
         }
         // Without half-close, a stream the peer finished is closed.
         if slot.local_fin || (shared.closing != Closing::Half && slot.remote_fin) {
+            state.clear_write_blocked(self.id);
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         if buf.is_empty() {
+            state.clear_write_blocked(self.id);
             return Poll::Ready(Ok(0));
         }
         let windowed = shared.flow == Flow::Window;
-        if state.data.bytes >= OUT_SOFT_LIMIT || (windowed && slot.send_window == 0) {
-            slot.write_waker = Some(cx.waker().clone());
+        if windowed && slot.send_window == 0 {
+            state.clear_write_blocked(self.id);
+            if let Some(slot) = state.streams.get_mut(&self.id) {
+                slot.write_waker = Some(cx.waker().clone());
+            }
             return Poll::Pending;
         }
+        if !state.can_enqueue_data(self.id) {
+            state.set_write_blocked(self.id, cx.waker().clone());
+            return Poll::Pending;
+        }
+        state.clear_write_blocked(self.id);
         let mut n = buf.len().min(shared.codec.max_data());
         if windowed {
+            let slot = state.streams.get_mut(&self.id).expect("checked above");
             n = n.min(slot.send_window as usize);
             slot.send_window -= n as u32;
         }
-        state.data.push(shared.codec.data(self.id, &buf[..n]));
+        state
+            .data
+            .push_data(self.id, shared.codec.data(self.id, &buf[..n]));
         drop(guard);
         shared.wake_writer();
         Poll::Ready(Ok(n))
@@ -1340,20 +1823,32 @@ impl AsyncWrite for Stream {
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let mut guard = self.shared.lock();
         let state = &mut *guard;
+        state.clear_write_blocked(self.id);
         if state.error.is_some() {
             return Poll::Ready(Ok(()));
         }
+        let mut to_wake = None;
+        let mut send_fin = false;
         if let Some(slot) = state.streams.get_mut(&self.id) {
             if !slot.local_fin && !slot.reset && !slot.deaf(self.shared.closing) {
                 slot.local_fin = true;
                 // Over both ways: a read waiting sees the end.
                 if self.shared.closing == Closing::Whole {
-                    slot.wake();
+                    to_wake = slot.read_waker.take();
+                    slot.write_waker = None;
                 }
-                state.data.push(self.shared.codec.fin(self.id));
-                drop(guard);
-                self.shared.wake_writer();
+                send_fin = true;
             }
+        }
+        if send_fin {
+            state.data.push_end(self.id, self.shared.codec.fin(self.id));
+        }
+        drop(guard);
+        if let Some(waker) = to_wake {
+            waker.wake();
+        }
+        if send_fin {
+            self.shared.wake_writer();
         }
         Poll::Ready(Ok(()))
     }
@@ -1364,11 +1859,13 @@ impl Drop for Stream {
         let shared = &self.shared;
         let mut guard = shared.lock();
         let state = &mut *guard;
-        let Some(slot) = state.streams.remove(&self.id) else {
+        let Some(mut slot) = state.streams.remove(&self.id) else {
             return;
         };
+        if slot.write_blocked {
+            state.write_waiters.retain(|&w| w != self.id);
+        }
         shared.counters.stream_closed();
-        let mut slot = slot;
         shared.unpark(&mut slot);
         if slot.unacked {
             state.unacked -= 1;
@@ -1396,6 +1893,8 @@ impl Drop for Stream {
             shared.retire_abrupt(state, self.id);
         }
         let last = state.retired && state.streams.is_empty();
+        let mut wake_writer = false;
+        let mut to_wake = Vec::new();
         if state.error.is_none() && !slot.stalled && slot.refused.is_none() {
             let codec = &shared.codec;
             let frame = match shared.closing {
@@ -1403,17 +1902,31 @@ impl Drop for Stream {
                 Closing::Whole => None,
                 // Abandoned before the peer finished: reset, so that it
                 // stops sending, where Go's yamux `Close` sends a FIN and
-                // reads on. Otherwise finish, if not done yet.
-                Closing::Half if !slot.remote_fin && !slot.reset => Some(codec.reset(self.id)),
+                // reads on. When the write side was not shut down first,
+                // unsent queued data for this stream is discarded; if its
+                // opening frame had not left the queue yet, nothing needs
+                // to go on the wire.
+                Closing::Half if !slot.remote_fin && !slot.reset => {
+                    let send_reset =
+                        slot.local_fin || state.data.abort_local(self.id, Closing::Half);
+                    send_reset.then(|| codec.reset(self.id))
+                }
                 Closing::Half if !slot.local_fin && !slot.reset => Some(codec.fin(self.id)),
                 Closing::Half => None,
             };
             if let Some(frame) = frame {
-                state.data.push(frame);
-                shared.wake_writer();
+                state.data.push_end(self.id, frame);
+                wake_writer = true;
             }
+            state.collect_woken_writers(shared.codec.max_data(), &mut to_wake);
         }
         drop(guard);
+        for waker in to_wake {
+            waker.wake();
+        }
+        if wake_writer {
+            shared.wake_writer();
+        }
         if last {
             shared.fail("retired, and its last stream is done".to_string());
         }

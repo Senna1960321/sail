@@ -32,6 +32,9 @@
 //!   ends of itself.
 //! - Control frames -- acknowledgements, window updates, pings -- go out
 //!   ahead of data, in a queue of their own the reader never waits on.
+//! - Outbound stream frames stay ordered within each stream and share each
+//!   write batch across active streams by deficit round-robin, so one
+//!   heavy stream cannot hold a short one behind a megabyte of queued data.
 //! - Streams the peer opens are never turned away for being many at
 //!   once, only past `MAX_STREAMS`.
 //! - Where the peer acknowledges the streams this end opens (yamux), no

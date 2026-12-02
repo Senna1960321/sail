@@ -1126,13 +1126,26 @@ stream.write_all(&request).await?;
   the peer's. A stream dropped before the peer's FIN is reset, alone:
   the session and its other streams go on (where Go's yamux `Close`
   sends a FIN).
-- **Bounded.** No more than `MAX_UNACKED` (256) streams the peer has not
+- **Bounded and fair.** Active streams share each outbound write batch by
+  deficit round-robin (32 KiB quantum), so a saturated bulk stream neither
+  starves short interactive streams behind its backlog nor skews bandwidth
+  by write size. No more than `MAX_UNACKED` (256) streams the peer has not
   accepted wait at once: `open` waits for one of them, as
   hashicorp/yamux's backlog is that many. A session carries
   `MAX_STREAMS` (1024) at once; past that `open` fails. A stream's
   window starts at 256 KiB and grows, as it is read fast, to
   `Config::window_max` (16 MiB by default); a stream whose data nothing
   reads for `Config::stall_timeout` (60 s) is reset.
+- **Backpressure.** A host that pools sessions reads a session's send-side
+  load in `O(1)` without locking it: `session.queued_send_bytes()` reports
+  the stream bytes waiting to leave the connection (including the write
+  batch currently in flight to the underlying transport until its write and
+  flush finish, and zero once the session closes),
+  `session.blocked_writers()` counts streams waiting on the session's
+  send-buffer limits (excluding streams held only by their peer's per-stream
+  receive window), and `session.unacked_streams()` counts streams opened on
+  this end that the peer has not acknowledged yet (`num_streams()` and
+  `is_closed()` are lock-free loads as well).
 - **Errors.** `open` fails once the session has ended or the peer takes
   no more streams; a stream's reads and writes fail once it is reset or
   its session ends. Neither retries: the host makes a new session.
