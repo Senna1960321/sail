@@ -1169,9 +1169,10 @@ reason or treat all of a TLS record as padding.
 `sail::quiccore` (feature `quiccore`) provides the symmetric QUIC session
 layer over UDP, built on sail's QUIC stack: BBR congestion control,
 `RecvBackoff` against transient kernel `ENOMEM` / `ENOBUFS` receive errors,
-adaptive flow-control windows, stream-level stall resets, and 1-RTT TLS 1.3
-mutual authentication derived from 32-byte pre-shared keys (`Psk`) with no
-external CA or domain name.
+adaptive flow-control windows governed by `memory.transfer_budget` (credited
+on receipt so paused streams cannot starve sibling streams), stream-level
+stall resets, and 1-RTT TLS 1.3 mutual authentication derived from 32-byte
+pre-shared keys (`Psk`) with no external CA or domain name.
 
 ```rust
 use sail::quiccore::{Config, Endpoint, Psk};

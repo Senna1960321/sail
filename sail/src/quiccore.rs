@@ -306,13 +306,30 @@ impl Config {
             .stream_receive_window(to_varint(stream_init))
             .receive_window(to_varint(recv_init))
             .send_window(send_init)
-            .window_tuning(Some(quinn::WindowTuning::new(
-                to_varint(self.stream_window),
-                to_varint(self.receive_window),
-                self.send_window,
-            )))
+            .window_tuning(Some(
+                quinn::WindowTuning::new(
+                    to_varint(self.stream_window),
+                    to_varint(self.receive_window),
+                    self.send_window,
+                )
+                .budget(Arc::new(ProcessBudget))
+                .credit_on_receipt(true),
+            ))
             .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
         transport
+    }
+}
+
+/// Delegates QUIC window growth to the process's [`TransferBudget`](crate::runtime::transfer_budget::TransferBudget).
+struct ProcessBudget;
+
+impl quinn::WindowBudget for ProcessBudget {
+    fn try_grow(&self, bytes: u64) -> bool {
+        crate::runtime::transfer_budget::global().try_grow(bytes)
+    }
+
+    fn release(&self, bytes: u64) {
+        crate::runtime::transfer_budget::global().release(bytes)
     }
 }
 
@@ -936,7 +953,7 @@ impl SessionShared {
         recv: quinn::RecvStream,
     ) -> Stream {
         let id = send.id().index();
-        self.open_streams.fetch_add(1, Ordering::Relaxed);
+        self.open_streams.fetch_add(1, Ordering::SeqCst);
         let reused = self.ever_opened.swap(true, Ordering::Relaxed);
         self.counters.stream_opened(reused);
         let halves = Halves {
@@ -967,6 +984,12 @@ impl SessionShared {
             self.blocked_writers.fetch_sub(1, Ordering::Relaxed);
             *writer_blocked = false;
         }
+    }
+}
+
+impl Drop for SessionShared {
+    fn drop(&mut self) {
+        self.close_now(b"retired");
     }
 }
 
@@ -1150,9 +1173,9 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.shared.retired.store(true, Ordering::Relaxed);
+        self.shared.retired.store(true, Ordering::SeqCst);
         self.shared.conn.set_max_concurrent_bi_streams(0u32.into());
-        if self.shared.open_streams.load(Ordering::Acquire) == 0 {
+        if self.shared.open_streams.load(Ordering::SeqCst) == 0 {
             self.shared.close_now(b"retired");
         }
     }
@@ -1219,8 +1242,8 @@ impl Drop for Halves {
         self.shared
             .release_writer(&mut self.writer_blocked, &mut self.blocked_bytes);
         self.shared.counters.stream_closed();
-        let prev = self.shared.open_streams.fetch_sub(1, Ordering::AcqRel);
-        if prev == 1 && self.shared.retired.load(Ordering::Acquire) {
+        let prev = self.shared.open_streams.fetch_sub(1, Ordering::SeqCst);
+        if prev == 1 && self.shared.retired.load(Ordering::SeqCst) {
             self.shared.close_now(b"retired");
         }
     }
@@ -1465,30 +1488,51 @@ mod tests {
             Endpoint::bind_server(localhost(), std::slice::from_ref(&k_old), cfg.clone()).unwrap();
         let addr = server.local_addr().unwrap();
 
+        let server_accepted = Arc::new(AtomicUsize::new(0));
+        let server_denied = Arc::new(AtomicUsize::new(0));
+        let server_other_err = Arc::new(AtomicUsize::new(0));
+        let accepted_c = server_accepted.clone();
+        let denied_c = server_denied.clone();
+        let other_err_c = server_other_err.clone();
         let accept_ep = server.clone();
         let accept_loop = tokio::spawn(async move {
             while let Some(connecting) = accept_ep.accept().await {
+                let accepted_c = accepted_c.clone();
+                let denied_c = denied_c.clone();
+                let other_err_c = other_err_c.clone();
                 tokio::spawn(async move {
-                    if let Ok(session) = connecting.accept().await {
-                        while let Some(mut s) = session.accept().await {
-                            tokio::spawn(async move {
-                                let mut b = Vec::new();
-                                if s.read_to_end(&mut b).await.is_ok() {
-                                    let _ = s.write_all(&b).await;
-                                    let _ = s.shutdown().await;
-                                }
-                            });
+                    match connecting.accept().await {
+                        Ok(session) => {
+                            accepted_c.fetch_add(1, Ordering::SeqCst);
+                            while let Some(mut s) = session.accept().await {
+                                tokio::spawn(async move {
+                                    let mut b = Vec::new();
+                                    if s.read_to_end(&mut b).await.is_ok() {
+                                        let _ = s.write_all(&b).await;
+                                        let _ = s.shutdown().await;
+                                    }
+                                });
+                            }
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                            denied_c.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Err(_) => {
+                            other_err_c.fetch_add(1, Ordering::SeqCst);
                         }
                     }
                 });
             }
         });
 
-        // 1. Wrong PSK is rejected immediately with PermissionDenied.
+        // 1. Wrong PSK is rejected immediately with PermissionDenied on both sides.
         let bad_client = Endpoint::bind_client(localhost(), &[k_bad], cfg.clone()).unwrap();
         let err = bad_client.connect(addr).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
         bad_client.close();
+        wait_until(|| server_denied.load(Ordering::SeqCst) == 1).await;
+        assert_eq!(server_accepted.load(Ordering::SeqCst), 0);
+        assert_eq!(server_other_err.load(Ordering::SeqCst), 0);
 
         // 2. Unauthenticated TLS client (no client certificate) AND a client
         //    presenting a forged Ed25519 certificate for the exact derived SNI
@@ -1496,11 +1540,13 @@ mod tests {
         //    In QUIC 1-RTT TLS 1.3 (RFC 9001), the client finishes flight 2
         //    locally before the server verifies the client certificate, so
         //    rejection arrives either during `Connecting::await` or immediately
-        //    after via `CONNECTION_CLOSE(CRYPTO_ERROR)`.
+        //    after via `CONNECTION_CLOSE(CRYPTO_ERROR)`, while the server's own
+        //    `Connecting::accept()` returns `PermissionDenied` and admits no
+        //    session.
         {
             let derived = derive_key(&k_old, DEFAULT_ALPN).unwrap();
             let forged = derive_key(&Psk::new([0xdd; 32]), DEFAULT_ALPN).unwrap();
-            for present_forged in [false, true] {
+            for (idx, present_forged) in [false, true].into_iter().enumerate() {
                 let mut raw_tls = if present_forged {
                     (*forged.client_crypto).clone()
                 } else {
@@ -1539,6 +1585,9 @@ mod tests {
                     is_crypto_rejection(&close_err),
                     "client (forged_cert={present_forged}) must fail with CRYPTO_ERROR, got {close_err:?}"
                 );
+                wait_until(|| server_denied.load(Ordering::SeqCst) == 2 + idx).await;
+                assert_eq!(server_accepted.load(Ordering::SeqCst), 0);
+                assert_eq!(server_other_err.load(Ordering::SeqCst), 0);
                 raw_ep.close(0u32.into(), b"done");
             }
         }
@@ -1730,6 +1779,86 @@ mod tests {
         assert!(session.is_closed());
         assert_eq!(session.blocked_writers(), 0);
         assert_eq!(session.queued_send_bytes(), 0);
+        let server_session = server_task.await.unwrap();
+        wait_until(|| server_session.is_closed()).await;
+        client.close();
+    }
+
+    #[tokio::test]
+    async fn unread_streams_do_not_starve_sibling_streams_before_stall_timeout() {
+        let key = Psk::new([0x66; 32]);
+        // Cap per-stream window at `INITIAL_STREAM_WINDOW` (512 KiB) while
+        // allowing the connection receive window to grow up to 4 MiB on
+        // receipt (`INITIAL_RECEIVE_WINDOW` is 768 KiB).
+        let cfg = Config::new()
+            .stream_window(INITIAL_STREAM_WINDOW)
+            .receive_window(4 * 1024 * 1024)
+            .stall_timeout(Duration::from_secs(60));
+
+        let server =
+            Endpoint::bind_server(localhost(), std::slice::from_ref(&key), cfg.clone()).unwrap();
+        let addr = server.local_addr().unwrap();
+
+        let (hold_tx, mut hold_rx) = tokio::sync::mpsc::unbounded_channel();
+        let server_task = tokio::spawn(async move {
+            let session = server.accept().await.unwrap().accept().await.unwrap();
+            while let Some(stream) = session.accept().await {
+                let _ = hold_tx.send(stream);
+            }
+            session
+        });
+
+        let client = Endpoint::bind_client(localhost(), &[key], cfg).unwrap();
+        let session = client.connect(addr).await.unwrap();
+
+        // Fill two unread streams' 512 KiB per-stream windows (1 MiB unread in
+        // total, exceeding the 768 KiB initial connection receive window).
+        let mut unread_writers = Vec::new();
+        let mut held_unread = Vec::new();
+        for fill in [0x11u8, 0x22u8] {
+            let mut st = session.open().await.unwrap();
+            unread_writers.push(tokio::spawn(async move {
+                let _ = st.write_all(&vec![fill; 1024 * 1024]).await;
+            }));
+            held_unread.push(hold_rx.recv().await.unwrap());
+        }
+        wait_until(|| session.blocked_writers() == 2).await;
+
+        // With `credit_on_receipt(true)` + `ProcessBudget`, a third sibling
+        // stream transfers immediately without waiting for `stall_timeout`.
+        let mut healthy_client = session.open().await.unwrap();
+        let payload = vec![0x33u8; 128 * 1024];
+        let payload_expected = payload.clone();
+        let write_half = tokio::spawn(async move {
+            healthy_client.write_all(&payload).await.unwrap();
+            healthy_client.shutdown().await.unwrap();
+            let mut echoed = Vec::new();
+            healthy_client.read_to_end(&mut echoed).await.unwrap();
+            echoed
+        });
+        let mut healthy_server = tokio::time::timeout(Duration::from_secs(2), hold_rx.recv())
+            .await
+            .expect("healthy stream must arrive without connection flow-control deadlock")
+            .unwrap();
+        let echo_half = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            healthy_server.read_to_end(&mut buf).await.unwrap();
+            healthy_server.write_all(&buf).await.unwrap();
+            healthy_server.shutdown().await.unwrap();
+        });
+
+        let echoed = tokio::time::timeout(Duration::from_secs(2), write_half)
+            .await
+            .expect("healthy sibling stream must complete without waiting for stall_timeout")
+            .unwrap();
+        echo_half.await.unwrap();
+        assert_eq!(echoed, payload_expected);
+
+        for w in unread_writers {
+            w.abort();
+        }
+        drop(held_unread);
+        session.close();
         let server_session = server_task.await.unwrap();
         wait_until(|| server_session.is_closed()).await;
         client.close();
