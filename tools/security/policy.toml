@@ -18,7 +18,7 @@ rev = "fd5a6885388bb3a05ef4ec14ae1a920a31f0f8b5"
 
 [[git]]
 url = "https://github.com/peakpassvpn/quinn.git"
-rev = "e6762cebec8ceabb52b2ad20f9c7e3fc3893630e"
+rev = "5a638f32d0c8d4196323cdfc196a7a8dc6a9ef0b"
 
 [[git]]
 url = "https://github.com/peakpassvpn/quinn-btls.git"
