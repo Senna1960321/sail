@@ -80,6 +80,24 @@ impl<T: Stallable> Guarded<T> {
     /// `io`, watched while there is a runtime to watch it on; `label` says
     /// who it serves in logs.
     pub fn new(io: T, protocol: &'static str, timeout: Duration, label: Arc<str>) -> Self {
+        Self::build(io, protocol, timeout, label, false)
+    }
+
+    /// As [`Self::new`], for a stream of the host's own link: the watcher
+    /// runs on the host's tokio runtime rather than an instance's task
+    /// scope, so stopping an instance never ends it.
+    #[cfg(feature = "quiccore")]
+    pub fn new_host(io: T, protocol: &'static str, timeout: Duration, label: Arc<str>) -> Self {
+        Self::build(io, protocol, timeout, label, true)
+    }
+
+    fn build(
+        io: T,
+        protocol: &'static str,
+        timeout: Duration,
+        label: Arc<str>,
+        host: bool,
+    ) -> Self {
         let entry = Arc::new(Mutex::new(Entry {
             io,
             progress: Instant::now(),
@@ -88,10 +106,13 @@ impl<T: Stallable> Guarded<T> {
             stalled: false,
         }));
         if tokio::runtime::Handle::try_current().is_ok() {
-            crate::runtime::scope::spawn(
-                "stall watch",
-                watch(Arc::downgrade(&entry), protocol, timeout, label),
-            );
+            let fut = watch(Arc::downgrade(&entry), protocol, timeout, label);
+            if host {
+                #[allow(clippy::disallowed_methods)]
+                tokio::spawn(fut);
+            } else {
+                crate::runtime::scope::spawn("stall watch", fut);
+            }
         }
         Guarded { entry, timeout }
     }

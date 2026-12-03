@@ -34,7 +34,7 @@ CARGO_TEST = [
     "-p",
     "sail",
     "--features",
-    "auto-reload,inbound-sail,outbound-sail",
+    "auto-reload,muxcore,quiccore,inbound-sail,outbound-sail",
 ]
 BUILD = CARGO_TEST + ["--test", "*", "--no-run", "--message-format=json-render-diagnostics"]
 

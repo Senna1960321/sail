@@ -281,7 +281,7 @@ jobs:
         run: cargo fmt --all --check
 
       - name: lint
-        run: cargo clippy --workspace --all-targets --features sail/muxcore -- -D warnings
+        run: cargo clippy --workspace --all-targets --features sail/muxcore,sail/quiccore -- -D warnings
 
       - name: BoringSSL linked
         run: scripts/prebuilt-boringssl.sh --check "$(rustc -vV | sed -n 's/^host:[[:space:]]*//p')"
@@ -386,6 +386,8 @@ jobs:
           echo "::endgroup::"
           for features in \
             muxcore \
+            quiccore \
+            muxcore,quiccore \
             internal-diagnostics \
             internal-diagnostics,inbound-tun,outbound-direct \
             internal-udp-target-diagnostics \
@@ -458,7 +460,7 @@ jobs:
       # info, which only costs compile and link time and cache space here.
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       SAIL_SCOPE_STRICT: "1"
-      L1_FEATURES: sail/auto-reload,sail/plugin,sail/muxcore,sail/inbound-sail,sail/outbound-sail
+      L1_FEATURES: sail/auto-reload,sail/plugin,sail/muxcore,sail/quiccore,sail/inbound-sail,sail/outbound-sail
     steps:
       - name: checkout
         uses: actions/checkout@v4

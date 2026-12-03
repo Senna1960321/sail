@@ -248,11 +248,15 @@ impl InboundManager {
             .filter_map(|tag| self.network_listeners.get(tag))
             .map(|listener| listener.address)
             .collect();
-        let addresses: HashMap<String, SocketAddr> =
-            plan_listeners(&fresh, &handlers, &dependencies)?
-                .into_iter()
-                .map(|(inbound, address)| (inbound.tag.clone(), address))
-                .collect();
+        let addresses: HashMap<String, SocketAddr> = plan_listeners(
+            &fresh,
+            &handlers,
+            &dependencies,
+            &self.dispatcher.env().host.kinds,
+        )?
+        .into_iter()
+        .map(|(inbound, address)| (inbound.tag.clone(), address))
+        .collect();
         let mut new = Vec::new();
         for inbound in fresh {
             let resource = if resource::supported(&inbound, &self.dispatcher.env().host.kinds)

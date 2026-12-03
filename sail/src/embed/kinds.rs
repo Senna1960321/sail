@@ -129,7 +129,7 @@ impl HostKinds {
     }
 
     /// `kinds` with the inbound kind `name` added.
-    pub(super) fn with_inbound(
+    pub(crate) fn with_inbound(
         &self,
         name: &'static str,
         factory: InboundKindFactory,
@@ -536,7 +536,14 @@ pub trait HostInbound: Send + Sync + 'static {
     /// instance's, of the connection: a panic ends it alone. It is
     /// dropped when the connection's handshake runs out of time, the
     /// inbound is removed, or the instance stops.
-    fn serve(&self, connection: Accepted) -> BoxFuture<'static, io::Result<()>>;
+    ///
+    /// A host inbound configured without `listen_port`, fed through
+    /// [`Instance::sessions`](super::Instance::sessions) alone, never
+    /// calls this.
+    fn serve(&self, connection: Accepted) -> BoxFuture<'static, io::Result<()>> {
+        let _ = connection;
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// A connection a host inbound's listener accepted.

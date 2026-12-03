@@ -49,6 +49,8 @@ pub mod muxcore;
 pub mod net;
 pub mod platform;
 pub mod protocol;
+#[cfg(feature = "quiccore")]
+pub mod quiccore;
 pub mod runtime;
 pub mod session;
 pub mod sniff;

@@ -3,7 +3,7 @@
 `sail::embed` runs sail inside a host's own process, as a library. An
 in-process engine, a desktop service or a command-line tool links the
 `sail` crate and drives instances through it. It is the only stable part of
-the crate, with `sail::muxcore` (A host's own links). The C ABI (`sail-ffi`, docs/ffi.md) is built on it, so the two
+the crate, with `sail::muxcore` and `sail::quiccore` (A host's own links). The C ABI (`sail-ffi`, docs/ffi.md) is built on it, so the two
 behave the same.
 
 ```rust
@@ -27,8 +27,8 @@ instance.stop().await?;
 - **Breaking changes.** Before 1.0 a breaking change raises the minor
   version (0.16 → 0.17) and is listed in the release notes, so a host
   should pin the version it builds with.
-- **`sail::muxcore`** (feature `muxcore`, A host's own links) follows the
-  same rules.
+- **`sail::muxcore` and `sail::quiccore`** (features `muxcore` and
+  `quiccore`, A host's own links) follow the same rules.
 - **Everything else.** Every other module of the crate is public only for
   sail's own crates. It is hidden from the docs and changes without notice.
 - **Configuration.** sing-box's JSON is the configuration contract. Clash
@@ -1166,6 +1166,54 @@ the bytes consumed so far, rather than its advertised length. This is a
 receive-side measurement; it does not infer a remote client's reconnect
 reason or treat all of a TLS record as padding.
 
+`sail::quiccore` (feature `quiccore`) provides the symmetric QUIC session
+layer over UDP, built on sail's QUIC stack: BBR congestion control,
+`RecvBackoff` against transient kernel `ENOMEM` / `ENOBUFS` receive errors,
+adaptive flow-control windows, stream-level stall resets, and 1-RTT TLS 1.3
+mutual authentication derived from 32-byte pre-shared keys (`Psk`) with no
+external CA or domain name.
+
+```rust
+use sail::quiccore::{Config, Endpoint, Psk};
+
+let server = Endpoint::bind_server(listen_addr, &keys, Config::new())?;
+while let Some(connecting) = server.accept().await {
+    tokio::spawn(async move {
+        let session = connecting.accept().await?;
+        while let Some(stream) = session.accept().await {
+            tokio::spawn(serve(stream));
+        }
+        Ok::<_, std::io::Error>(())
+    });
+}
+
+let client = Endpoint::bind_client(bind_addr, &keys, Config::new().label("node-2"))?;
+let session = client.connect(peer_addr).await?;
+let mut stream = session.open().await?;
+```
+
+- **Mutual PSK authentication and zero-downtime rotation.** Each `Psk`
+  deterministically derives role-separated Ed25519 client and server
+  identities via HKDF-SHA256, verified in constant time during the 1-RTT
+  TLS 1.3 handshake with TLS session tickets disabled. `Endpoint::set_keys`
+  swaps the active key ring atomically without rebinding the socket or
+  dropping open sessions: `connect` tries the primary key first and falls
+  back across secondary keys only on a TLS cryptographic rejection, while
+  `accept` admits any key currently in the ring and refuses revoked keys at
+  once.
+- **Same stream and lifecycle rules as `muxcore`.** Tasks run on the host's
+  tokio runtime, never scoped to an `Instance`. `Stream` implements
+  `AsyncRead + AsyncWrite + Unpin + Send + 'static` with per-stream
+  `Config::stall_timeout` protection and reports under `"quiccore"` in
+  `sail::quiccore::stats()` (`sail::muxcore::stats()`). Dropping a `Session`
+  stops accepting new streams while open streams finish, closing the QUIC
+  connection once the last stream drops; `Session::close()` ends everything
+  immediately.
+- **Health and backpressure.** `Session` exposes lock-free `is_closed()`,
+  `num_streams()`, `queued_send_bytes()` and `blocked_writers()` alongside
+  `rtt()`, `min_rtt()` and `cwnd()`, plus unreliable QUIC datagrams
+  (`max_datagram_size()`, `send_datagram()`, `recv_datagram()`).
+
 ## Host kinds
 
 A host registers inbound and outbound kinds of its own on `Options`, each
@@ -1224,15 +1272,20 @@ let options = Options::new()
 - **Sessions with no listener.** A host that takes streams off a link of
   its own, a peer node's, submits them to `Instance::sessions(tag)`, as
   sessions of the inbound `tag`, any of the configuration's
-  (`NotFound` for none). They are a host inbound's sessions in every way
-  above: routed by the rules for that inbound and their user, held to the
-  user's limits and rates, counted, numbered and recorded under the
-  inbound, dialled with the outbound's bind address. sail relays the
-  host's stream to the outbound's directly, one copy, in a task of the
-  instance's, whichever executor submits it. With no listener, admission
-  refuses them only under hard memory pressure (`Refused::Pressure`), as
-  it refuses every new connection then; a reload that takes the inbound
-  out, or the instance stopping, refuses them as `Closed`.
+  (`NotFound` for none). A host inbound may omit `listen_port` when fed
+  through `Instance::sessions(tag)` alone (its `HostInbound::serve` has a
+  default body), or set `listen` and `listen_port` to serve TCP through
+  sail's listener while the host binds UDP (`sail::quiccore`) on the same
+  port and submits both into the same `tag`. They are a host inbound's
+  sessions in every way above: routed by the rules for that inbound and
+  their user (or with no user for transit links), held to the user's limits
+  and rates, counted, numbered and recorded under the inbound, dialled with
+  the outbound's bind address. sail relays the host's stream to the
+  outbound's directly, one copy, in a task of the instance's, whichever
+  executor submits it. With no listener, admission refuses them only under
+  hard memory pressure (`Refused::Pressure`), as it refuses every new
+  connection then; a reload that takes the inbound out, or the instance
+  stopping, refuses them as `Closed`.
 - **Users.** `Instance::user(name)`, or `KindContext::user` while a kind
   builds, gives a user of sail's one namespace, which `user_limits`, the
   management API and the traffic counts use.

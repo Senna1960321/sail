@@ -134,7 +134,9 @@ impl InboundManager {
         }
 
         let mut network_listeners: HashMap<String, NetworkInboundListener> = HashMap::new();
-        for (inbound, address) in plan_listeners(inbounds, &handlers, &dependencies)? {
+        for (inbound, address) in
+            plan_listeners(inbounds, &handlers, &dependencies, &env.host.kinds)?
+        {
             let mut listener = NetworkInboundListener::new(
                 address,
                 inbound.tcp_keep_alive(),
@@ -439,7 +441,12 @@ impl InboundManager {
         } else {
             None
         };
-        let planned = plan_listeners(std::slice::from_ref(inbound), &handlers, &dependencies)?;
+        let planned = plan_listeners(
+            std::slice::from_ref(inbound),
+            &handlers,
+            &dependencies,
+            &self.dispatcher.env().host.kinds,
+        )?;
         if let Some((_, address)) = planned.first() {
             let mut listener = NetworkInboundListener::new(
                 *address,
@@ -541,12 +548,14 @@ impl InboundManager {
 /// Fails when two of them would bind the same port on the same network --
 /// the second bind would fail, and only at startup -- when an inbound
 /// served by a listener of its own (tun, cat) is misconfigured: given an
-/// address, or given twice; and when an inbound has no port and no other
-/// inbound in `dependencies` leads to it, which nothing would ever reach.
+/// address, or given twice; and when an inbound has no port and neither
+/// another inbound in `dependencies` leads to it nor is it a host inbound
+/// fed through `Instance::sessions`.
 pub(crate) fn plan_listeners<'a>(
     inbounds: &'a [config::Inbound],
     handlers: &HashMap<String, AnyInboundHandler>,
     dependencies: &HashMap<String, Vec<String>>,
+    kinds: &crate::embed::kinds::HostKinds,
 ) -> Result<Vec<(&'a config::Inbound, SocketAddr)>> {
     let mut planned: Vec<(&config::Inbound, SocketAddr, bool, bool)> = Vec::new();
     let mut own_listeners: Vec<&config::Inbound> = Vec::new();
@@ -595,14 +604,33 @@ pub(crate) fn plan_listeners<'a>(
             continue;
         }
         // Without a port an inbound does not listen: only one that another
-        // leads to (a detour's) is reached at all.
+        // leads to (a detour's) or a host inbound fed through
+        // `Instance::sessions` is reached at all.
         let Some(port) = inbound.listen_port else {
             if dependencies.values().any(|deps| deps.contains(tag)) {
                 continue;
             }
+            if kinds.inbound_name(&inbound.protocol).is_some() {
+                let given = [
+                    ("listen", inbound.listen.is_some()),
+                    ("tcp_keep_alive", inbound.tcp_keep_alive.is_some()),
+                    (
+                        "tcp_keep_alive_interval",
+                        inbound.tcp_keep_alive_interval.is_some(),
+                    ),
+                    ("disable_tcp_keep_alive", inbound.disable_tcp_keep_alive),
+                    ("tcp_fast_open", inbound.tcp_fast_open),
+                    ("udp_fragment", inbound.udp_fragment.is_some()),
+                ];
+                if let Some((field, _)) = given.iter().find(|(_, set)| *set) {
+                    return Err(anyhow!("[{}] inbound: {}: needs listen_port", tag, field));
+                }
+                continue;
+            }
             return Err(anyhow!(
                 "[{}] inbound: listen_port: missing; without it the inbound listens on nothing \
-                 (only one another inbound leads to may leave it out)",
+                 (only one another inbound leads to, or a host inbound fed through \
+                 Instance::sessions, may leave it out)",
                 tag
             ));
         };
@@ -931,24 +959,35 @@ mod tests {
         assert!(!accepted(&live, &wire).await); // Old lifetime is still held by this connection.
     }
 
-    fn plan(json: &str) -> Result<Vec<(String, SocketAddr)>> {
+    fn plan_for(
+        json: &str,
+        kinds: crate::embed::kinds::HostKinds,
+    ) -> Result<Vec<(String, SocketAddr)>> {
         let config = config::Config::from_json(json)?;
+        let mut env = crate::runtime::RuntimeEnv::default();
+        env.host.kinds = kinds;
         let mut handlers = HashMap::new();
         let mut dependencies = HashMap::new();
         registry::build_inbounds(
             &include::INBOUNDS,
             &config.inbounds,
             include::LISTENER_INBOUNDS,
-            &crate::runtime::RuntimeEnv::default(),
+            &env,
             &Default::default(),
             &mut handlers,
             &mut dependencies,
             &mut HashMap::new(),
         )?;
-        Ok(plan_listeners(&config.inbounds, &handlers, &dependencies)?
-            .into_iter()
-            .map(|(inbound, address)| (inbound.tag.clone(), address))
-            .collect())
+        Ok(
+            plan_listeners(&config.inbounds, &handlers, &dependencies, &env.host.kinds)?
+                .into_iter()
+                .map(|(inbound, address)| (inbound.tag.clone(), address))
+                .collect(),
+        )
+    }
+
+    fn plan(json: &str) -> Result<Vec<(String, SocketAddr)>> {
+        plan_for(json, Default::default())
     }
 
     /// One inbound of `protocol` with one more `field`, planned on its own.
@@ -1165,5 +1204,48 @@ mod tests {
             err.to_string(),
             "[t2] inbound: there can be only one tun inbound, and [t1] is one"
         );
+    }
+
+    #[test]
+    fn a_host_inbound_may_omit_listen_port_for_session_submission() {
+        struct NoListenerHostInbound;
+        impl crate::embed::HostInbound for NoListenerHostInbound {}
+
+        let kinds = crate::embed::kinds::HostKinds::default()
+            .with_inbound(
+                "link-test",
+                Arc::new(|_| Ok(Arc::new(NoListenerHostInbound))),
+            )
+            .unwrap();
+
+        let planned = plan_for(
+            r#"{ "inbounds": [
+                { "type": "link-test", "tag": "submitted", "udp_timeout": "5m" },
+                { "type": "link-test", "tag": "listening", "listen_port": 8443 }
+            ] }"#,
+            kinds.clone(),
+        )
+        .unwrap();
+        assert_eq!(planned.len(), 1);
+        assert_eq!(planned[0].0, "listening");
+        assert_eq!(planned[0].1, "127.0.0.1:8443".parse().unwrap());
+
+        for (field, json_field) in [
+            ("listen", r#""listen": "127.0.0.1""#),
+            ("tcp_keep_alive", r#""tcp_keep_alive": "5m""#),
+            ("tcp_fast_open", r#""tcp_fast_open": true"#),
+        ] {
+            let err = plan_for(
+                &format!(
+                    r#"{{ "inbounds": [ {{ "type": "link-test", "tag": "x", {json_field} }} ] }}"#
+                ),
+                kinds.clone(),
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("[x] inbound: {field}: needs listen_port")
+            );
+        }
     }
 }

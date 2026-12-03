@@ -443,3 +443,259 @@ async fn dialled_datagrams_are_the_outbounds_own() {
     let report = instance.stop_report().expect("a report after a stop");
     assert!(report.clean(), "{:?}", report);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_inbound_without_listen_port_routes_and_records_submitted_sessions() {
+    struct PassiveInbound;
+    impl sail::embed::HostInbound for PassiveInbound {}
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct TransitHop(u32);
+
+    type HopRecord = (Option<String>, Option<u32>, String);
+    let seen_hops: Arc<Mutex<Vec<HopRecord>>> = Arc::default();
+    let seen_out = seen_hops.clone();
+    struct HopOutbound(Arc<Mutex<Vec<HopRecord>>>);
+    impl HostOutbound for HopOutbound {
+        fn stream<'a>(
+            &'a self,
+            session: &'a SessionInfo,
+            via: &'a Via,
+        ) -> BoxFuture<'a, io::Result<HostStream>> {
+            self.0.lock().unwrap().push((
+                session.user.clone(),
+                session.extensions.get::<TransitHop>().map(|h| h.0),
+                session.inbound_tag.clone(),
+            ));
+            Box::pin(async move { via.stream("direct", session).await })
+        }
+    }
+
+    let options = Options::new()
+        .threads(Threads::Workers(2, 2 << 20))
+        .connection_records_lossless(256)
+        .inbound_kind("host-link", |_| Ok(Arc::new(PassiveInbound)))
+        .unwrap()
+        .outbound_kind("hop-out", move |_| {
+            Ok(Arc::new(HopOutbound(seen_out.clone())))
+        })
+        .unwrap();
+    let instance = Instance::new(options).unwrap();
+    let mut records = instance.connection_records().unwrap();
+
+    let config = serde_json::json!({
+        "inbounds": [{
+            "type": "host-link",
+            "tag": "transit-in",
+            "udp_timeout": "5m",
+            "users": [{ "name": "alice" }],
+        }],
+        "outbounds": [
+            { "type": "direct", "tag": "direct" },
+            { "type": "hop-out", "tag": "hop" },
+        ],
+        "route": {
+            "rules": [{ "inbound": ["transit-in"], "outbound": "hop" }],
+            "final": "direct",
+        },
+    });
+    instance
+        .start(Config::Json(config.to_string()))
+        .await
+        .unwrap();
+
+    let info = instance.inbounds().unwrap();
+    assert_eq!(info.len(), 1);
+    assert_eq!(info[0].tag, "transit-in");
+    assert_eq!(info[0].listen_port, None);
+
+    let (echo, serve) = common::run_tcp_echo_server("127.0.0.1:0").await.unwrap();
+    tokio::spawn(serve);
+    let sessions = instance.sessions("transit-in").unwrap();
+
+    // Anonymous transit session (no local user) carrying a host extension.
+    let (mut client, ours) = tokio::io::duplex(4096);
+    let id = sessions
+        .tcp(
+            NewSession::new(Address::from(echo)).extension(TransitHop(77)),
+            ours,
+        )
+        .await
+        .unwrap();
+    client.write_all(b"transit-payload").await.unwrap();
+    client.shutdown().await.unwrap();
+    assert_eq!(read_all(&mut client).await, "transit-payload");
+    drop(client);
+
+    let record = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let rec = records.next().await;
+            if rec.id == id && matches!(rec.kind, RecordKind::Closed(_)) {
+                return rec;
+            }
+        }
+    })
+    .await
+    .expect("closed lossless record for submitted transit session");
+    assert_eq!(record.inbound, "transit-in");
+    assert_eq!(record.user, None);
+    assert_eq!(
+        (record.up_total, record.down_total),
+        (
+            b"transit-payload".len() as u64,
+            b"transit-payload".len() as u64
+        )
+    );
+    assert_eq!(
+        seen_hops.lock().unwrap().as_slice(),
+        &[(None, Some(77), "transit-in".to_string())]
+    );
+
+    // Removing the no-listener inbound refuses further submissions as Closed.
+    instance.remove_inbound("transit-in").await.unwrap();
+    let (_c2, ours2) = tokio::io::duplex(64);
+    assert_eq!(
+        sessions
+            .tcp(NewSession::new(Address::from(echo)), ours2)
+            .await,
+        Err(Refused::Closed)
+    );
+    instance.stop().await.unwrap();
+}
+
+#[cfg(all(feature = "muxcore", feature = "quiccore"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dual_stack_muxcore_tcp_and_quiccore_udp_share_one_host_inbound_port() {
+    use sail::muxcore::{Config as MuxConfig, Protocol, Session as MuxSession};
+    use sail::quiccore::{Config as QuicConfig, Endpoint as QuicEndpoint, Psk};
+
+    async fn forward_framed<S>(mut stream: S, sessions: sail::embed::Sessions) -> io::Result<()>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+    {
+        let port = stream.read_u16().await?;
+        let dest = Address::from(SocketAddr::from(([127, 0, 0, 1], port)));
+        sessions
+            .tcp(NewSession::new(dest), stream)
+            .await
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        Ok(())
+    }
+
+    struct DualStackTcpInbound;
+    impl sail::embed::HostInbound for DualStackTcpInbound {
+        fn serve(&self, accepted: sail::embed::Accepted) -> BoxFuture<'static, io::Result<()>> {
+            Box::pin(async move {
+                accepted.sessions.established();
+                let (_srv, mut incoming) =
+                    MuxSession::server(accepted.stream, MuxConfig::new(Protocol::Yamux));
+                while let Some(stream) = incoming.accept().await {
+                    let sessions = accepted.sessions.clone();
+                    sail::embed::spawn("muxcore stream", async move {
+                        let _ = forward_framed(stream, sessions).await;
+                    });
+                }
+                Ok(())
+            })
+        }
+    }
+
+    let options = Options::new()
+        .threads(Threads::Workers(2, 2 << 20))
+        .connection_records_lossless(256)
+        .inbound_kind("dual-link", |_| Ok(Arc::new(DualStackTcpInbound)))
+        .unwrap();
+    let instance = Instance::new(options).unwrap();
+    let mut records = instance.connection_records().unwrap();
+
+    // Bind UDP first on a free port, then tell Sail's host inbound to listen
+    // on TCP at the exact same `127.0.0.1:<port>`.
+    let key = Psk::new([0x33; 32]);
+    let quic_server = QuicEndpoint::bind_server(
+        "127.0.0.1:0".parse().unwrap(),
+        std::slice::from_ref(&key),
+        QuicConfig::new(),
+    )
+    .unwrap();
+    let shared_addr = quic_server.local_addr().unwrap();
+
+    let config = serde_json::json!({
+        "inbounds": [{
+            "type": "dual-link",
+            "tag": "peer-in",
+            "listen": "127.0.0.1",
+            "listen_port": shared_addr.port(),
+        }],
+        "outbounds": [{ "type": "direct", "tag": "direct" }],
+        "route": { "final": "direct" },
+    });
+    instance
+        .start(Config::Json(config.to_string()))
+        .await
+        .unwrap();
+
+    let udp_sessions = instance.sessions("peer-in").unwrap();
+    let quic_accept = tokio::spawn({
+        let server = quic_server.clone();
+        async move {
+            while let Some(connecting) = server.accept().await {
+                let sessions = udp_sessions.clone();
+                tokio::spawn(async move {
+                    if let Ok(session) = connecting.accept().await {
+                        while let Some(stream) = session.accept().await {
+                            let sessions = sessions.clone();
+                            tokio::spawn(async move {
+                                let _ = forward_framed(stream, sessions).await;
+                            });
+                        }
+                    }
+                });
+            }
+        }
+    });
+
+    let (echo, serve) = common::run_tcp_echo_server("127.0.0.1:0").await.unwrap();
+    tokio::spawn(serve);
+
+    // 1. TCP `muxcore` stream into `shared_addr`.
+    let tcp_conn = tokio::net::TcpStream::connect(shared_addr).await.unwrap();
+    let mux_client = MuxSession::client(tcp_conn, MuxConfig::new(Protocol::Yamux));
+    let mut s_tcp = mux_client.open().await.unwrap();
+    s_tcp.write_u16(echo.port()).await.unwrap();
+    s_tcp.write_all(b"over-tcp").await.unwrap();
+    s_tcp.shutdown().await.unwrap();
+    assert_eq!(read_all(&mut s_tcp).await, "over-tcp");
+    drop(s_tcp);
+    mux_client.close();
+
+    // 2. UDP `quiccore` stream into the exact same `shared_addr`.
+    let quic_client =
+        QuicEndpoint::bind_client("127.0.0.1:0".parse().unwrap(), &[key], QuicConfig::new())
+            .unwrap();
+    let quic_session = quic_client.connect(shared_addr).await.unwrap();
+    let mut s_quic = quic_session.open().await.unwrap();
+    s_quic.write_u16(echo.port()).await.unwrap();
+    s_quic.write_all(b"over-quic").await.unwrap();
+    s_quic.shutdown().await.unwrap();
+    assert_eq!(read_all(&mut s_quic).await, "over-quic");
+    drop(s_quic);
+    quic_session.close();
+
+    // Both streams produced lossless closed records under `"peer-in"`.
+    let mut closed_totals = Vec::new();
+    while closed_totals.len() < 2 {
+        let rec = tokio::time::timeout(Duration::from_secs(5), records.next())
+            .await
+            .expect("closed record");
+        if matches!(rec.kind, RecordKind::Closed(_)) && rec.inbound == "peer-in" {
+            closed_totals.push((rec.up_total, rec.down_total));
+        }
+    }
+    closed_totals.sort();
+    assert_eq!(closed_totals, vec![(8, 8), (9, 9)]);
+
+    quic_client.close();
+    quic_server.close();
+    quic_accept.abort();
+    instance.stop().await.unwrap();
+}

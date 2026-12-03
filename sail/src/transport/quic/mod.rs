@@ -8,6 +8,8 @@ mod silence;
 
 pub use common::*;
 pub use detour::DetourSocket;
+#[cfg(feature = "quiccore")]
+pub(crate) use recv_backoff::RecvBackoff;
 #[cfg(any(feature = "outbound-hysteria2", feature = "outbound-tuic"))]
 pub use silence::Silence;
 

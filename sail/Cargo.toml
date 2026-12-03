@@ -210,6 +210,9 @@ mux = ["h2", "http"]
 # sail::muxcore, for a host's own links: yamux sessions over any
 # connection (docs/embed.md).
 muxcore = []
+# sail::quiccore, for a host's own links: QUIC sessions over UDP,
+# authenticated by pre-shared keys (docs/embed.md).
+quiccore = ["quic", "hkdf"]
 
 plugin = ["async-ffi", "libloading"]
 api = ["axum", "hyper-util"]

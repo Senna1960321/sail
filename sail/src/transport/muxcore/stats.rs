@@ -24,16 +24,16 @@ pub struct Counters {
 }
 
 impl Counters {
-    pub(super) fn session_opened(&self) {
+    pub(crate) fn session_opened(&self) {
         self.sessions.fetch_add(1, Ordering::Relaxed);
         self.sessions_created.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub(super) fn session_closed(&self) {
+    pub(crate) fn session_closed(&self) {
         self.sessions.fetch_sub(1, Ordering::Relaxed);
     }
 
-    pub(super) fn stream_opened(&self, reused: bool) {
+    pub(crate) fn stream_opened(&self, reused: bool) {
         self.streams.fetch_add(1, Ordering::Relaxed);
         self.streams_opened.fetch_add(1, Ordering::Relaxed);
         if reused {
@@ -41,7 +41,7 @@ impl Counters {
         }
     }
 
-    pub(super) fn stream_closed(&self) {
+    pub(crate) fn stream_closed(&self) {
         self.streams.fetch_sub(1, Ordering::Relaxed);
     }
 
