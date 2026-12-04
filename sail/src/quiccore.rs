@@ -116,7 +116,7 @@ const INITIAL_STREAM_WINDOW: u64 = 512 << 10;
 const INITIAL_RECEIVE_WINDOW: u64 = 768 << 10;
 const INITIAL_SEND_WINDOW: u64 = 1 << 20;
 const MIN_WINDOW: u64 = 64 << 10;
-const DEFAULT_UDP_RECV_BUFFER: usize = 7 << 20;
+const DEFAULT_UDP_BUFFER: usize = 7 << 20;
 const HKDF_SALT: &[u8] = b"sail-quiccore-v1";
 const PKCS8_ED25519_PREFIX: [u8; 16] = [
     0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
@@ -174,7 +174,7 @@ impl Default for Config {
 impl Config {
     /// BBR congestion control, adaptive flow-control windows up to 16 MiB per
     /// stream and 64 MiB per session, 15 s keep-alives, 60 s idle and stall
-    /// timeouts, and a 7 MiB UDP receive buffer request.
+    /// timeouts, and 7 MiB UDP receive and send buffer requests.
     pub fn new() -> Self {
         Self {
             max_streams: MAX_STREAMS,
@@ -188,8 +188,8 @@ impl Config {
             packet_threshold: 3,
             stall_timeout: STALL_TIMEOUT,
             udp_buffers: UdpBuffers {
-                receive: DEFAULT_UDP_RECV_BUFFER,
-                send: 0,
+                receive: DEFAULT_UDP_BUFFER,
+                send: DEFAULT_UDP_BUFFER,
                 receive_batch: 0,
             },
             alpn: DEFAULT_ALPN.to_vec(),
@@ -264,7 +264,8 @@ impl Config {
     }
 
     /// Kernel UDP receive and send buffer sizes (`SO_RCVBUF` / `SO_SNDBUF`)
-    /// requested on the underlying socket; `0` leaves the system default.
+    /// requested on the underlying socket; `0` or a socket that already holds
+    /// at least as much leaves what it has.
     pub fn udp_buffers(mut self, receive: usize, send: usize) -> Self {
         self.udp_buffers.receive = receive;
         self.udp_buffers.send = send;
@@ -1363,6 +1364,26 @@ mod tests {
     fn config_clamps_bounds_and_psk_redacts_debug() {
         let key = Psk::from([0x42; PSK_LEN]);
         assert_eq!(format!("{key:?}"), "Psk(..)");
+
+        let defaults = Config::new();
+        assert_eq!(
+            defaults.udp_buffers,
+            UdpBuffers {
+                receive: 7 << 20,
+                send: 7 << 20,
+                receive_batch: 0,
+            }
+        );
+
+        let zero_buffers = Config::new().udp_buffers(0, 0);
+        assert_eq!(
+            zero_buffers.udp_buffers,
+            UdpBuffers {
+                receive: 0,
+                send: 0,
+                receive_batch: 0,
+            }
+        );
 
         let cfg = Config::new()
             .max_streams(0)

@@ -402,17 +402,19 @@ pub struct Quic {
     /// The receive buffer (`SO_RCVBUF`) asked for the UDP socket of a QUIC
     /// endpoint (Hysteria2, TUIC, the quic transport, DNS over QUIC), in
     /// KiB: the datagrams the system holds while sail is busy, and drops
-    /// beyond. Zero leaves the system's, 64 KiB on Windows and about
+    /// beyond. Zero, or a socket that already holds at least as much,
+    /// leaves what it has; the system's is 64 KiB on Windows and about
     /// 200 KiB on Linux. The system may give less than is asked: Linux
     /// keeps twice the number for its own bookkeeping and stops at
     /// `net.core.rmem_max`, past which sail is given more only with
     /// CAP_NET_ADMIN. sing-box's QUIC (quic-go) asks for 7 MiB, Chromium
     /// for 1 MiB.
     pub udp_receive_buffer: usize,
-    /// The send buffer (`SO_SNDBUF`) of the same sockets, in KiB; zero
-    /// leaves the system's. On Linux, twice the number and no more than
-    /// `net.core.wmem_max` unless sail has CAP_NET_ADMIN. quic-go asks
-    /// for 7 MiB here too.
+    /// The send buffer (`SO_SNDBUF`) of the same sockets, in KiB; zero, or
+    /// a socket that already holds at least as much, leaves what it has
+    /// (7 MiB on the server profile, zero on the others). On Linux, twice
+    /// the number and no more than `net.core.wmem_max` unless sail has
+    /// CAP_NET_ADMIN. quic-go asks for 7 MiB here too.
     pub udp_send_buffer: usize,
     /// The datagrams a QUIC endpoint takes from its UDP socket in one
     /// system call, at most 32; zero for quinn's 32. The endpoint keeps
@@ -1027,6 +1029,12 @@ impl RuntimeOptions {
                 },
                 quic: Quic {
                     max_concurrent_streams: 4096,
+                    // A server's QUIC inbound (Hysteria2, TUIC, quic) sends
+                    // every client's downlink bursts through one shared UDP
+                    // socket; Linux's 208 KiB default (`net.core.wmem_default`)
+                    // fills under GSO batches and drops into send backpressure.
+                    // 7 MiB matches `udp_receive_buffer` and quic-go's.
+                    udp_send_buffer: 7168,
                     ..desktop.quic
                 },
                 memory: Memory {
@@ -1231,22 +1239,23 @@ mod tests {
     }
 
     /// A QUIC socket asks for room to receive in, more where the links
-    /// are fast, and keeps the system's to send from; a router's endpoint
-    /// takes fewer datagrams at a time, for less memory.
+    /// are fast, and 7 MiB to send from on a server (keeping the system's
+    /// elsewhere); a router's endpoint takes fewer datagrams at a time,
+    /// for less memory.
     #[test]
     fn quic_sockets_ask_for_a_receive_buffer_by_profile() {
-        for (profile, receive, receive_batch) in [
-            (Profile::Mobile, 1 << 20, 0),
-            (Profile::Desktop, 7 << 20, 0),
-            (Profile::Server, 7 << 20, 0),
-            (Profile::Router, 1 << 20, 8),
+        for (profile, receive, send, receive_batch) in [
+            (Profile::Mobile, 1 << 20, 0, 0),
+            (Profile::Desktop, 7 << 20, 0, 0),
+            (Profile::Server, 7 << 20, 7 << 20, 0),
+            (Profile::Router, 1 << 20, 0, 8),
         ] {
             let quic = RuntimeOptions::profile(profile).quic;
             assert_eq!(
                 quic.udp_buffers(),
                 UdpBuffers {
                     receive,
-                    send: 0,
+                    send,
                     receive_batch
                 },
                 "{:?}",

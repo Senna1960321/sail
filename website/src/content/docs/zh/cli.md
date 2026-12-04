@@ -86,14 +86,14 @@ sail -c config.json --profile server \
 
 API 的 `/api/v1/runtime/stat/mux` 按协议给出会话数、流数和被重置的停滞流数。
 
-QUIC（Hysteria2、TUIC、`quic` 传输、DNS over QUIC）的 UDP 套接字使用其中两项，各配置档相同：
+QUIC（Hysteria2、TUIC、`quic` 传输、DNS over QUIC）的 UDP 套接字使用其中两项：
 
 | 参数 | 默认值 | 含义 |
 | --- | --- | --- |
 | `quic.udp_receive_buffer` | `7168`（KiB）；移动档与路由器档为 `1024` | 为每个套接字申请的接收缓冲区（`SO_RCVBUF`）：sail 来不及读时系统替它保留的数据报，超出即丢弃。 |
-| `quic.udp_send_buffer` | `0`（KiB，交给系统） | 同一批套接字的发送缓冲区（`SO_SNDBUF`）。 |
+| `quic.udp_send_buffer` | `0`（KiB，交给系统）；服务端档为 `7168` | 同一批套接字的发送缓冲区（`SO_SNDBUF`）。 |
 
-`0` 表示沿用系统自己的大小：Windows 为 64 KiB，Linux 约 200 KiB。作为对照，sing-box 的 QUIC 申请 7 MiB（`7168`），Chromium 申请 1 MiB（`1024`）。200 KiB 装不下高速发送方的数据：在 50 ms 与 150 ms、不限速的链路上，两个 sail 之间的 Hysteria2 传输有四分之一的数据报丢在这里，速率只有 7 MiB 时的三分之一。系统给的可能比申请的少：Linux 实际保留申请值的两倍，且不超过 `net.core.rmem_max` 与 `net.core.wmem_max`。超过这两项时，只有具备 `CAP_NET_ADMIN`（以 root 运行，或作为可以配置 TUN 的服务运行）sail 才能拿到申请的大小；没有这项权限时（多数容器如此，打包的 systemd 服务也如此），需先调高上限：`sysctl -w net.core.rmem_max=7340032`（写入 `/etc/sysctl.d` 下的文件以长期生效）。实测 2 MiB 在上述链路上已不再丢包，更大的值效果相同；取 7 MiB 而不是 2 MiB 是留余量的判断值，移动档与路由器档的 1 MiB 同样是判断值，未经实测。套接字实际拿到的大小记录在 `debug` 日志里；因上限而没有拿足时，在 `info` 日志里说明一次；系统拒绝时只给出警告，不算错误。经 `detour` 走的 QUIC 连接没有自己的套接字，不受这两项影响。
+`0` 或套接字原有缓冲区已不小于请求值时，保留原有大小；系统默认大小在 Windows 上为 64 KiB，Linux 上约 200 KiB。作为对照，sing-box 的 QUIC 申请 7 MiB（`7168`），Chromium 申请 1 MiB（`1024`）。200 KiB 装不下高速发送方的数据：在 50 ms 与 150 ms、不限速的链路上，两个 sail 之间的 Hysteria2 传输有四分之一的数据报丢在这里，速率只有 7 MiB 时的三分之一。系统给的可能比申请的少：Linux 实际保留申请值的两倍，且不超过 `net.core.rmem_max` 与 `net.core.wmem_max`。超过这两项时，只有具备 `CAP_NET_ADMIN`（以 root 运行，或作为可以配置 TUN 的服务运行）sail 才能拿到申请的大小；没有这项权限时（多数容器如此，打包的 systemd 服务也如此），需先调高上限：`sysctl -w net.core.rmem_max=7340032 net.core.wmem_max=7340032`（写入 `/etc/sysctl.d` 下的文件以长期生效）。实测 2 MiB 在上述链路上已不再丢包，更大的值效果相同；取 7 MiB 而不是 2 MiB 是留余量的判断值，移动档与路由器档的 1 MiB 同样是判断值，未经实测。套接字实际拿到的大小记录在 `debug` 日志里；因上限而没有拿足时，在 `info` 日志里说明一次；系统拒绝时只给出警告，不算错误。经 `detour` 走的 QUIC 连接没有自己的套接字，不受这两项影响。
 
 QUIC 的套接字参数只有这两项。Windows 的 UDP 接收合并（URO，`UDP_RECV_MAX_COALESCED_SIZE`）是有意不提供的，也不应作为优化加进来：在部分 Windows 11 系统上它会悄悄损坏数据报。
 

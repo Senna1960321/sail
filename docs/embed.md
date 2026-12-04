@@ -1214,6 +1214,12 @@ let mut stream = session.open().await?;
   `num_streams()`, `queued_send_bytes()` and `blocked_writers()` alongside
   `rtt()`, `min_rtt()` and `cwnd()`, plus unreliable QUIC datagrams
   (`max_datagram_size()`, `send_datagram()`, `recv_datagram()`).
+- **Socket buffers.** `Config::new()` asks the kernel for 7 MiB UDP receive
+  and send buffers (`SO_RCVBUF` / `SO_SNDBUF`, using `SO_RCVBUFFORCE` /
+  `SO_SNDBUFFORCE` on Linux when the process holds `CAP_NET_ADMIN`). Sizing
+  only grows a socket's buffers: a socket handed to `Endpoint::client` or
+  `Endpoint::server` that already holds a larger buffer keeps it, and
+  `Config::udp_buffers(0, 0)` leaves what the socket has.
 
 ## Host kinds
 

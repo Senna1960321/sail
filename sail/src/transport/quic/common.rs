@@ -721,11 +721,12 @@ impl AsyncUdpSocket for Batched {
     }
 }
 
-/// Asks the system for `buffers` on `socket`, a zero leaving what it has.
-/// What the system gives is its own to decide (Linux doubles the number
-/// and stops at `net.core.rmem_max` and `wmem_max` without an error, past
-/// which only a privileged process is given more), so it is read back and
-/// logged; a refusal is no reason not to connect.
+/// Asks the system for `buffers` on `socket`, a zero or a socket that
+/// already holds at least as much leaving what it has. What the system
+/// gives is its own to decide (Linux doubles the number and stops at
+/// `net.core.rmem_max` and `wmem_max` without an error, past which only a
+/// privileged process is given more), so it is read back and logged; a
+/// refusal is no reason not to connect.
 ///
 /// The buffers and no more. Windows' receive coalescing (URO,
 /// `UDP_RECV_MAX_COALESCED_SIZE`) is left out on purpose: on some
@@ -750,6 +751,15 @@ fn size_buffers(socket: &std::net::UdpSocket, buffers: UdpBuffers) {
     ];
     for (which, asked, set, get) in sizes {
         if asked == 0 {
+            continue;
+        }
+        if let Some(got) = get(&socket).ok().filter(|got| !below_asked(asked, *got)) {
+            tracing::debug!(
+                "quic: UDP {} buffer: asked {} bytes, keeping existing {}",
+                which,
+                asked,
+                got
+            );
             continue;
         }
         if let Err(e) = set(&socket, asked) {
@@ -789,6 +799,20 @@ fn size_buffers(socket: &std::net::UdpSocket, buffers: UdpBuffers) {
                 e
             ),
         }
+    }
+}
+
+/// Whether the system's `reported` buffer size falls short of `asked`.
+/// Linux and Android double a buffer request for kernel bookkeeping and
+/// report that doubled figure back from `getsockopt`.
+fn below_asked(asked: usize, reported: usize) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        cut_short(asked, reported)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        reported < asked
     }
 }
 
@@ -1166,6 +1190,58 @@ mod tests {
     fn no_buffer_asked_leaves_the_systems() {
         let (system, sized) = buffers_of(UdpBuffers::default());
         assert_eq!(sized, system);
+    }
+
+    #[test]
+    fn below_asked_accounts_for_platform_reporting() {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            assert!(below_asked(7168 << 10, 2 * 212_992));
+            assert!(below_asked(300 << 10, 2 * 212_992));
+            assert!(!below_asked(7168 << 10, 2 * (7168 << 10)));
+            assert!(!below_asked(7168 << 10, 2 * (16 << 20)));
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            assert!(below_asked(7168 << 10, 212_992));
+            assert!(below_asked(300 << 10, 212_992));
+            assert!(!below_asked(7168 << 10, 7168 << 10));
+            assert!(!below_asked(7168 << 10, 16 << 20));
+        }
+    }
+
+    #[test]
+    fn larger_existing_buffers_are_not_shrunk() {
+        let sizes = |socket: &std::net::UdpSocket| {
+            let socket = socket2::SockRef::from(socket);
+            (
+                socket.recv_buffer_size().unwrap(),
+                socket.send_buffer_size().unwrap(),
+            )
+        };
+        let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        size_buffers(
+            &socket,
+            UdpBuffers {
+                receive: ASKED,
+                send: ASKED,
+                ..UdpBuffers::default()
+            },
+        );
+        let grown = sizes(&socket);
+        let smaller = 64 << 10;
+        assert!(!below_asked(smaller, grown.0), "{:?}", grown);
+        assert!(!below_asked(smaller, grown.1), "{:?}", grown);
+
+        size_buffers(
+            &socket,
+            UdpBuffers {
+                receive: smaller,
+                send: smaller,
+                ..UdpBuffers::default()
+            },
+        );
+        assert_eq!(sizes(&socket), grown);
     }
 
     /// The endpoint is told the batch asked for, through the receive
