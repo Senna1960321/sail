@@ -2330,7 +2330,7 @@ checksum = "33cb294fe86a74cbcf50d4445b37da762029549ebeea341421c7c70370f86cac"
 [[package]]
 name = "quinn"
 version = "0.11.12"
-source = "git+https://github.com/peakpassvpn/quinn.git?rev=5a638f32d0c8d4196323cdfc196a7a8dc6a9ef0b#5a638f32d0c8d4196323cdfc196a7a8dc6a9ef0b"
+source = "git+https://github.com/peakpassvpn/quinn.git?rev=67825e940db0e6e2734abc59ff553d1f8b1608ab#67825e940db0e6e2734abc59ff553d1f8b1608ab"
 dependencies = [
  "bytes",
  "cfg_aliases",
@@ -2366,7 +2366,7 @@ dependencies = [
 [[package]]
 name = "quinn-proto"
 version = "0.11.19"
-source = "git+https://github.com/peakpassvpn/quinn.git?rev=5a638f32d0c8d4196323cdfc196a7a8dc6a9ef0b#5a638f32d0c8d4196323cdfc196a7a8dc6a9ef0b"
+source = "git+https://github.com/peakpassvpn/quinn.git?rev=67825e940db0e6e2734abc59ff553d1f8b1608ab#67825e940db0e6e2734abc59ff553d1f8b1608ab"
 dependencies = [
  "bytes",
  "getrandom 0.4.3",
@@ -2386,7 +2386,7 @@ dependencies = [
 [[package]]
 name = "quinn-udp"
 version = "0.5.16"
-source = "git+https://github.com/peakpassvpn/quinn.git?rev=5a638f32d0c8d4196323cdfc196a7a8dc6a9ef0b#5a638f32d0c8d4196323cdfc196a7a8dc6a9ef0b"
+source = "git+https://github.com/peakpassvpn/quinn.git?rev=67825e940db0e6e2734abc59ff553d1f8b1608ab#67825e940db0e6e2734abc59ff553d1f8b1608ab"
 dependencies = [
  "cfg_aliases",
  "libc",

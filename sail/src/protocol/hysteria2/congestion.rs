@@ -77,6 +77,17 @@ impl Controller for Switch {
         self.bbr.on_packet_sent(now, bytes, packet_number, space);
     }
 
+    fn on_packets_flushed(
+        &mut self,
+        now: Instant,
+        first_packet_number: u64,
+        other_in_flight: u64,
+        flushed_bytes: u64,
+    ) {
+        self.bbr
+            .on_packets_flushed(now, first_packet_number, other_in_flight, flushed_bytes);
+    }
+
     fn on_ack(
         &mut self,
         now: Instant,
@@ -114,6 +125,10 @@ impl Controller for Switch {
         self.bbr
             .on_congestion_event(now, sent, is_persistent_congestion, lost_bytes);
         self.brutal.on_loss(now, lost_bytes);
+    }
+
+    fn on_spurious_congestion_event(&mut self) {
+        self.bbr.on_spurious_congestion_event();
     }
 
     fn on_packet_lost(
