@@ -21,7 +21,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
@@ -48,6 +48,15 @@ pub const MAX_STREAMS: usize = muxcore::MAX_STREAMS;
 /// How long a client waits for a `SYNACK` on a reused session before it
 /// takes the session to be stuck, as the reference client does.
 const SYNACK_TIMEOUT: Duration = Duration::from_secs(3);
+/// Silence since the last received frame at or past which opening a new
+/// stream piggybacks a `CMD_HEART_REQUEST` in the same write batch and
+/// checks single-hop liveness before waiting the full `SYNACK_TIMEOUT`.
+pub(crate) const STALE_IDLE_THRESHOLD: Duration = Duration::from_secs(15);
+/// Default liveness probe timeout before a single-hop SRTT is known.
+const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_millis(800);
+/// Bounds on `3 * srtt` for the stale-session liveness check.
+const MIN_PROBE_TIMEOUT: Duration = Duration::from_millis(600);
+const MAX_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// Which end a session is, with its padding scheme.
 enum Role {
@@ -65,8 +74,107 @@ struct Proto {
     /// The stream whose `SYNACK` did not come in time, which closed the
     /// session: 0 for none.
     synack_missed: AtomicU32,
+    /// Monotonic origin for `last_recv_ms` and single-hop RTT timestamps.
+    created_at: Instant,
+    /// Milliseconds since `created_at` when the last valid frame or payload
+    /// chunk arrived from the peer.
+    last_recv_ms: AtomicU64,
+    /// Monotonic count of inbound frames/chunks decoded from the peer.
+    recv_generation: AtomicU64,
+    /// Armed start timestamp (`micros + 1`, 0 for none) for measuring
+    /// single-hop control-frame RTT (`CMD_SETTINGS` or `CMD_HEART_REQUEST`
+    /// to first inbound frame).
+    pending_rtt_us: AtomicU64,
+    /// Smoothed single-hop RTT in microseconds (0 until first sample).
+    srtt_us: AtomicU64,
     /// The client's settings, sent with its first stream.
     settings: Mutex<Option<BytesMut>>,
+}
+
+impl Proto {
+    fn new(role: Role, settings: Option<BytesMut>) -> Arc<Self> {
+        Arc::new(Proto {
+            role,
+            peer_version: AtomicU8::new(0),
+            synack_generation: AtomicU64::new(0),
+            synack_missed: AtomicU32::new(0),
+            created_at: Instant::now(),
+            last_recv_ms: AtomicU64::new(0),
+            recv_generation: AtomicU64::new(0),
+            pending_rtt_us: AtomicU64::new(0),
+            srtt_us: AtomicU64::new(0),
+            settings: Mutex::new(settings),
+        })
+    }
+
+    fn now_us(&self) -> u64 {
+        self.created_at
+            .elapsed()
+            .as_micros()
+            .min(u64::MAX as u128 - 1) as u64
+            + 1
+    }
+
+    fn arm_rtt_sample(&self) {
+        let _ = self.pending_rtt_us.compare_exchange(
+            0,
+            self.now_us(),
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
+    }
+
+    fn update_srtt(&self, sample_us: u64) {
+        let sample_us = sample_us.max(1);
+        let mut prev = self.srtt_us.load(Ordering::Relaxed);
+        loop {
+            let next = if prev == 0 {
+                sample_us
+            } else {
+                (prev.saturating_mul(3).saturating_add(sample_us)) / 4
+            };
+            match self.srtt_us.compare_exchange_weak(
+                prev,
+                next,
+                Ordering::Release,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => prev = actual,
+            }
+        }
+    }
+
+    fn record_recv(&self) {
+        let elapsed = self.created_at.elapsed();
+        let now_ms = elapsed.as_millis().min(u64::MAX as u128) as u64;
+        self.last_recv_ms.store(now_ms, Ordering::Release);
+        self.recv_generation.fetch_add(1, Ordering::AcqRel);
+        if self.pending_rtt_us.load(Ordering::Relaxed) != 0 {
+            let sent_us = self.pending_rtt_us.swap(0, Ordering::AcqRel);
+            if sent_us != 0 {
+                let now_us = elapsed.as_micros().min(u64::MAX as u128 - 1) as u64 + 1;
+                let rtt_us = now_us.saturating_sub(sent_us);
+                if rtt_us <= SYNACK_TIMEOUT.as_micros() as u64 {
+                    self.update_srtt(rtt_us.max(1));
+                }
+            }
+        }
+    }
+
+    fn idle_since_recv(&self) -> Duration {
+        let now_ms = self.created_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let last_ms = self.last_recv_ms.load(Ordering::Acquire);
+        Duration::from_millis(now_ms.saturating_sub(last_ms))
+    }
+
+    fn probe_timeout(&self) -> Duration {
+        let srtt_us = self.srtt_us.load(Ordering::Acquire);
+        if srtt_us == 0 {
+            return DEFAULT_PROBE_TIMEOUT;
+        }
+        Duration::from_micros(srtt_us.saturating_mul(3)).clamp(MIN_PROBE_TIMEOUT, MAX_PROBE_TIMEOUT)
+    }
 }
 
 /// AnyTLS's frames, for the core.
@@ -107,6 +215,9 @@ impl Codec for AnyTls {
             .ok()
             .and_then(|mut s| s.take())
             .unwrap_or_default();
+        if !unit.is_empty() {
+            self.0.arm_rtt_sample();
+        }
         frame::put(&mut unit, CMD_SYN, id, &[]);
         frame::put(&mut unit, CMD_PSH, id, first);
         unit.freeze()
@@ -184,7 +295,7 @@ impl AnyTlsDecoder {
                 }
                 if let Some(v) = settings.get("v").and_then(|v| v.parse::<u8>().ok()) {
                     if v >= 2 {
-                        self.proto.peer_version.store(v, Ordering::Relaxed);
+                        self.proto.peer_version.store(v, Ordering::Release);
                         let settings = frame::settings(&[("v", &VERSION.to_string())]);
                         self.events.push_back(Event::Reply(
                             frame::encode(CMD_SERVER_SETTINGS, 0, &settings).freeze(),
@@ -217,7 +328,7 @@ impl AnyTlsDecoder {
             (CMD_SERVER_SETTINGS, Role::Client { .. }) => {
                 let settings = string_map(data);
                 if let Some(v) = settings.get("v").and_then(|v| v.parse::<u8>().ok()) {
-                    self.proto.peer_version.store(v, Ordering::Relaxed);
+                    self.proto.peer_version.store(v, Ordering::Release);
                 }
                 None
             }
@@ -231,6 +342,9 @@ impl Decoder for AnyTlsDecoder {
         loop {
             if self.padding_left > 0 {
                 let consumed = buf.len().min(self.padding_left);
+                if consumed > 0 {
+                    self.proto.record_recv();
+                }
                 self.counters.padding_received(consumed);
                 buf.advance(consumed);
                 self.padding_left -= consumed;
@@ -242,6 +356,9 @@ impl Decoder for AnyTlsDecoder {
                 return Ok(Some(event));
             }
             if let Some(next) = self.framing.next(buf) {
+                if next.is_some() {
+                    self.proto.record_recv();
+                }
                 return Ok(next);
             }
             if buf.len() < HEADER_LEN {
@@ -265,15 +382,18 @@ impl Decoder for AnyTlsDecoder {
             match header.cmd {
                 CMD_PSH => {
                     buf.advance(HEADER_LEN);
+                    self.proto.record_recv();
                     self.framing.frame(&[], Some((sid, len)), &[]);
                 }
                 CMD_WASTE => {
                     buf.advance(HEADER_LEN);
+                    self.proto.record_recv();
                     self.counters.padding_received(HEADER_LEN);
                     self.padding_left = len;
                 }
                 CMD_SYN => {
                     buf.advance(HEADER_LEN);
+                    self.proto.record_recv();
                     if let Role::Server { .. } = self.proto.role {
                         if !self.settings_received {
                             let why = "client did not send its settings";
@@ -288,43 +408,49 @@ impl Decoder for AnyTlsDecoder {
                 }
                 CMD_FIN => {
                     buf.advance(HEADER_LEN);
+                    self.proto.record_recv();
                     self.events.push_back(Event::Fin(sid));
                 }
                 CMD_HEART_REQUEST => {
                     buf.advance(HEADER_LEN);
+                    self.proto.record_recv();
                     self.events.push_back(Event::Reply(
                         frame::encode(CMD_HEART_RESPONSE, sid, &[]).freeze(),
                     ));
+                }
+                CMD_HEART_RESPONSE => {
+                    buf.advance(HEADER_LEN);
+                    self.proto.record_recv();
                 }
                 CMD_SYNACK
                 | CMD_SETTINGS
                 | CMD_ALERT
                 | CMD_UPDATE_PADDING_SCHEME
                 | CMD_SERVER_SETTINGS => {
+                    // Whole, and small: a frame's length is 16 bits.
+                    if len > 0 && buf.len() < HEADER_LEN + len {
+                        return Ok(None);
+                    }
                     // A `SYNACK` is the server's to send: a server reads
                     // one and drops it.
                     if header.cmd == CMD_SYNACK && matches!(self.proto.role, Role::Client { .. }) {
-                        self.proto.synack_generation.fetch_add(1, Ordering::Relaxed);
-                    }
-                    if len == 0 {
-                        buf.advance(HEADER_LEN);
-                        continue;
-                    }
-                    // Whole, and small: a frame's length is 16 bits.
-                    if buf.len() < HEADER_LEN + len {
-                        return Ok(None);
+                        self.proto.synack_generation.fetch_add(1, Ordering::AcqRel);
                     }
                     buf.advance(HEADER_LEN);
+                    self.proto.record_recv();
+                    if len == 0 {
+                        continue;
+                    }
                     let data = buf.split_to(len);
                     if let Some(event) = self.control(header.cmd, sid, &data) {
                         self.events.push_back(event);
                     }
                 }
-                // Heartbeat answers carry no data (checked above). An
-                // unknown command's data, if it has any, is skipped, so
+                // An unknown command's data, if it has any, is skipped, so
                 // that the frames after it are read as frames.
                 _ => {
                     buf.advance(HEADER_LEN);
+                    self.proto.record_recv();
                     self.framing.skip(len);
                 }
             }
@@ -464,13 +590,7 @@ impl Session {
         Option<mpsc::UnboundedReceiver<muxcore::Stream>>,
     ) {
         let server = matches!(role, Role::Server { .. });
-        let proto = Arc::new(Proto {
-            role,
-            peer_version: AtomicU8::new(0),
-            synack_generation: AtomicU64::new(0),
-            synack_missed: AtomicU32::new(0),
-            settings: Mutex::new(settings),
-        });
+        let proto = Proto::new(role, settings);
         let (core, accept) =
             muxcore::Session::new(conn, Arc::new(AnyTls(proto.clone())), server, tuning, label);
         (Arc::new(Session { core, proto }), accept)
@@ -490,6 +610,12 @@ impl Session {
         self.core.close();
     }
 
+    /// Time elapsed since the last valid frame or payload chunk was decoded
+    /// from the peer.
+    pub fn idle_since_recv(&self) -> Duration {
+        self.proto.idle_since_recv()
+    }
+
     /// A stream the client opened, as the server hands it out.
     pub fn stream(self: &Arc<Self>, inner: muxcore::Stream) -> Stream {
         Stream {
@@ -502,31 +628,88 @@ impl Session {
     /// Opens a stream whose first data is `first`: the destination, and
     /// whatever else is known to follow it.
     pub async fn open_stream(self: &Arc<Self>, first: &[u8]) -> io::Result<Stream> {
-        let inner = self.core.open_with(first).await?;
-        if inner.id() >= 2 && self.proto.peer_version.load(Ordering::Relaxed) >= 2 {
-            self.watch_synack(inner.id());
+        self.open_stream_with_stale_threshold(first, STALE_IDLE_THRESHOLD)
+            .await
+    }
+
+    /// Opens a stream, coalescing a `CMD_HEART_REQUEST` into the same write
+    /// unit and arming a single-hop liveness check when a v2 session has
+    /// received nothing from the peer for at least `stale_after`.
+    pub(crate) async fn open_stream_with_stale_threshold(
+        self: &Arc<Self>,
+        first: &[u8],
+        stale_after: Duration,
+    ) -> io::Result<Stream> {
+        let peer_v2 = self.proto.peer_version.load(Ordering::Acquire) >= 2;
+        let stale_probe = if peer_v2 && self.idle_since_recv() >= stale_after {
+            let gen_before = self.proto.recv_generation.load(Ordering::Acquire);
+            let timeout = self.proto.probe_timeout();
+            self.proto.arm_rtt_sample();
+            Some((gen_before, timeout))
+        } else {
+            None
+        };
+        let inner = match stale_probe {
+            Some(_) => {
+                let ping = frame::encode(CMD_HEART_REQUEST, 0, &[]);
+                self.core.open_with_prefix(&ping, first).await?
+            }
+            None => self.core.open_with(first).await?,
+        };
+        if inner.id() >= 2 && (peer_v2 || self.proto.peer_version.load(Ordering::Acquire) >= 2) {
+            self.watch_synack(inner.id(), stale_probe);
         }
         Ok(self.stream(inner))
     }
 
     /// Closes the session unless a `SYNACK` arrives in time: a reused
-    /// session that has gone quiet is taken to be stuck. Stream `id`, which
-    /// waits for it, hears that it was why (`Stream::synack_missed`).
-    fn watch_synack(self: &Arc<Self>, id: u32) {
+    /// session that has gone quiet is taken to be stuck. When `probe` is
+    /// set (a session reused after `stale_after`), first verifies within
+    /// `probe_timeout` (`(3 * srtt).clamp(600ms, 1500ms)`) that at least
+    /// one inbound frame arrived from the entry peer (`CMD_HEART_RESPONSE`
+    /// or `CMD_SYNACK`), then allows the remainder of `SYNACK_TIMEOUT` for
+    /// slow target dials. Stream `id`, which waits for it, hears that it
+    /// was why (`Stream::synack_missed`).
+    fn watch_synack(self: &Arc<Self>, id: u32, probe: Option<(u64, Duration)>) {
         let generation = self
             .proto
             .synack_generation
-            .fetch_add(1, Ordering::Relaxed)
+            .fetch_add(1, Ordering::AcqRel)
             .wrapping_add(1);
         let session = Arc::downgrade(self);
         crate::runtime::scope::spawn("anytls synack watch", async move {
-            tokio::time::sleep(SYNACK_TIMEOUT).await;
-            if let Some(session) = session.upgrade() {
-                let current = session.proto.synack_generation.load(Ordering::Relaxed);
-                if current == generation && !session.is_closed() {
+            let remaining = match probe {
+                Some((gen_before, probe_timeout)) => {
+                    tokio::time::sleep(probe_timeout).await;
+                    let Some(live) = session.upgrade() else {
+                        return;
+                    };
+                    if live.is_closed()
+                        || live.proto.synack_generation.load(Ordering::Acquire) != generation
+                    {
+                        return;
+                    }
+                    if live.proto.recv_generation.load(Ordering::Acquire) == gen_before {
+                        debug!(
+                            "anytls reused session got no peer frame within {:?}, closing it",
+                            probe_timeout
+                        );
+                        live.proto.synack_missed.store(id, Ordering::Release);
+                        live.close();
+                        return;
+                    }
+                    drop(live);
+                    SYNACK_TIMEOUT.saturating_sub(probe_timeout)
+                }
+                None => SYNACK_TIMEOUT,
+            };
+            tokio::time::sleep(remaining).await;
+            if let Some(live) = session.upgrade() {
+                let current = live.proto.synack_generation.load(Ordering::Acquire);
+                if current == generation && !live.is_closed() {
                     debug!("anytls session got no SYNACK in time, closing it");
-                    session.proto.synack_missed.store(id, Ordering::Relaxed);
-                    session.close();
+                    live.proto.synack_missed.store(id, Ordering::Release);
+                    live.close();
                 }
             }
         });
@@ -564,13 +747,13 @@ impl Stream {
     /// Whether the session was closed because this stream's `SYNACK` did
     /// not come in time.
     pub fn synack_missed(&self) -> bool {
-        self.session.proto.synack_missed.load(Ordering::Relaxed) == self.id()
+        self.session.proto.synack_missed.load(Ordering::Acquire) == self.id()
     }
 
     /// Tells a version 2 client whether the stream opened: `None` for
     /// success, or the error.
     pub async fn report(&self, error: Option<&str>) -> io::Result<()> {
-        if self.session.proto.peer_version.load(Ordering::Relaxed) < 2 {
+        if self.session.proto.peer_version.load(Ordering::Acquire) < 2 {
             return Ok(());
         }
         let data = error.map(str::as_bytes).unwrap_or_default();
@@ -679,13 +862,7 @@ pub(crate) fn fuzz(data: &[u8]) {
                 padding: Arc::new(RwLock::new(Arc::new(PaddingScheme::default_scheme()))),
             }
         };
-        let proto = Arc::new(Proto {
-            role,
-            peer_version: AtomicU8::new(0),
-            synack_generation: AtomicU64::new(0),
-            synack_missed: AtomicU32::new(0),
-            settings: Mutex::new(None),
-        });
+        let proto = Proto::new(role, None);
         let mut decoder = AnyTls(proto).decoder(server);
         let mut buf = BytesMut::new();
         'feed: for chunk in data.chunks(step) {
@@ -732,28 +909,18 @@ mod tests {
                 padding: padding.clone(),
             }
         };
-        AnyTls(Arc::new(Proto {
-            role,
-            peer_version: AtomicU8::new(0),
-            synack_generation: AtomicU64::new(0),
-            synack_missed: AtomicU32::new(0),
-            settings: Mutex::new(None),
-        }))
-        .decoder(server)
+        AnyTls(Proto::new(role, None)).decoder(server)
     }
 
     #[test]
     fn padding_counts_only_consumed_bytes_across_fragmented_frames() {
         let counters = Arc::new(crate::transport::muxcore::stats::Counters::default());
-        let proto = Arc::new(Proto {
-            role: Role::Server {
+        let proto = Proto::new(
+            Role::Server {
                 padding: Arc::new(PaddingScheme::default_scheme()),
             },
-            peer_version: AtomicU8::new(0),
-            synack_generation: AtomicU64::new(0),
-            synack_missed: AtomicU32::new(0),
-            settings: Mutex::new(None),
-        });
+            None,
+        );
         let mut decoder = AnyTlsDecoder {
             proto,
             counters: counters.clone(),
@@ -1056,6 +1223,152 @@ mod tests {
             assert_eq!(n, 3000);
             assert!(buf[..1000].iter().all(|b| *b == 0));
             assert!(buf[2000..3000].iter().all(|b| *b == 2));
+        });
+    }
+
+    #[test]
+    fn probe_timeout_adapts_to_single_hop_srtt_and_clamps() {
+        let proto = Proto::new(Role::Client { padding: cell() }, None);
+        assert_eq!(proto.probe_timeout(), Duration::from_millis(800));
+
+        proto.update_srtt(25_000);
+        assert_eq!(proto.probe_timeout(), Duration::from_millis(600));
+
+        proto.srtt_us.store(0, Ordering::Relaxed);
+        proto.update_srtt(320_000);
+        assert_eq!(proto.probe_timeout(), Duration::from_millis(960));
+
+        proto.srtt_us.store(0, Ordering::Relaxed);
+        proto.update_srtt(700_000);
+        assert_eq!(proto.probe_timeout(), Duration::from_millis(1500));
+
+        proto.srtt_us.store(0, Ordering::Relaxed);
+        proto.update_srtt(200_000);
+        proto.update_srtt(400_000);
+        // EWMA: (3 * 200ms + 400ms) / 4 = 250ms -> 3 * 250ms = 750ms.
+        assert_eq!(proto.probe_timeout(), Duration::from_millis(750));
+    }
+
+    /// A session silent past `stale_after` coalesces `CMD_HEART_REQUEST +
+    /// CMD_SYN + CMD_PSH(first)` into one single write, emits zero bytes
+    /// while idle, and skips the heartbeat when reused while still warm.
+    #[test]
+    fn stale_reuse_coalesces_heart_request_into_single_open_write() {
+        struct RecordWrites<S> {
+            inner: S,
+            writes: Arc<Mutex<Vec<Vec<u8>>>>,
+        }
+        impl<S: AsyncRead + Unpin> AsyncRead for RecordWrites<S> {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+        impl<S: AsyncWrite + Unpin> AsyncWrite for RecordWrites<S> {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                let poll = Pin::new(&mut self.inner).poll_write(cx, buf);
+                if let Poll::Ready(Ok(n)) = poll {
+                    self.writes.lock().unwrap().push(buf[..n].to_vec());
+                }
+                poll
+            }
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        runtime().block_on(async {
+            let (a, b) = tokio::io::duplex(64 * 1024);
+            let writes = Arc::new(Mutex::new(Vec::new()));
+            let recorded = RecordWrites {
+                inner: a,
+                writes: writes.clone(),
+            };
+            let scheme = Arc::new(PaddingScheme::parse(b"stop=1").unwrap());
+            let padding = Arc::new(RwLock::new(scheme.clone()));
+            let (server, mut accept) = Session::server(Box::new(b), scheme, Tuning::default(), "s");
+            let srv = server.clone();
+            tokio::spawn(async move {
+                while let Some(inner) = accept.recv().await {
+                    let mut s = srv.stream(inner);
+                    s.report(None).await.unwrap();
+                    let mut req = [0u8; 4];
+                    s.read_exact(&mut req).await.unwrap();
+                    s.write_all(&req).await.unwrap();
+                    s.shutdown().await.unwrap();
+                }
+            });
+
+            let client = Session::client(Box::new(recorded), padding, Tuning::default(), "c");
+            // Stream 1: establishes v2 session and samples initial 1-hop SRTT.
+            let mut s1 = client.open_stream(b"one!").await.unwrap();
+            let mut ans = Vec::new();
+            s1.read_to_end(&mut ans).await.unwrap();
+            assert_eq!(ans, b"one!");
+            drop(s1);
+            assert!(client.proto.srtt_us.load(Ordering::Acquire) > 0);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+
+            // Stream 2 while warm (< 5s): no CMD_HEART_REQUEST prepended.
+            writes.lock().unwrap().clear();
+            let mut s2 = client
+                .open_stream_with_stale_threshold(b"two!", Duration::from_secs(5))
+                .await
+                .unwrap();
+            ans.clear();
+            s2.read_to_end(&mut ans).await.unwrap();
+            assert_eq!(ans, b"two!");
+            drop(s2);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            {
+                let captured = writes.lock().unwrap();
+                assert_eq!(captured[0][0], CMD_SYN, "warm open must not send heartbeat");
+            }
+
+            // Idle for 60ms (>= 40ms threshold): zero bytes sent while idle.
+            writes.lock().unwrap().clear();
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            assert!(
+                writes.lock().unwrap().is_empty(),
+                "idle session must emit zero bytes"
+            );
+
+            // Stream 3 when stale: single coalesced write of CMD_HEART_REQUEST + CMD_SYN + CMD_PSH.
+            let mut s3 = client
+                .open_stream_with_stale_threshold(b"tre!", Duration::from_millis(40))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            {
+                let captured = writes.lock().unwrap();
+                assert_eq!(
+                    captured.len(),
+                    1,
+                    "expected 1 coalesced open write, got {:?}",
+                    captured.iter().map(Vec::len).collect::<Vec<_>>()
+                );
+                let mut expected = BytesMut::new();
+                frame::put(&mut expected, CMD_HEART_REQUEST, 0, &[]);
+                frame::put(&mut expected, CMD_SYN, 3, &[]);
+                frame::put(&mut expected, CMD_PSH, 3, b"tre!");
+                assert_eq!(captured[0].as_slice(), &expected[..]);
+            }
+            ans.clear();
+            s3.read_to_end(&mut ans).await.unwrap();
+            assert_eq!(ans, b"tre!");
         });
     }
 }

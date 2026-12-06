@@ -36,7 +36,7 @@ use crate::transport::layers::Connector;
 use crate::transport::muxcore::Tuning;
 
 use super::super::padding::PaddingScheme;
-use super::super::session::{auth, PaddingCell, Session, Stream};
+use super::super::session::{auth, PaddingCell, Session, Stream, STALE_IDLE_THRESHOLD};
 
 /// Idle sessions kept at most. One is kept for each stream that was open at
 /// once, so this only bounds a burst.
@@ -79,6 +79,7 @@ pub struct Client {
     /// Idle sessions by their sequence number, newest last.
     idle: Mutex<BTreeMap<u64, Idle<Pooled>>>,
     next_seq: AtomicU64,
+    stale_idle_threshold_ms: AtomicU64,
     /// The check, until the first session starts it: building an outbound
     /// happens outside a runtime.
     cleanup: Mutex<Option<BoxFuture<'static, ()>>>,
@@ -102,6 +103,7 @@ impl Client {
             options,
             idle: Mutex::new(BTreeMap::new()),
             next_seq: AtomicU64::new(0),
+            stale_idle_threshold_ms: AtomicU64::new(STALE_IDLE_THRESHOLD.as_millis() as u64),
             cleanup: Mutex::new(None),
         });
         let weak = Arc::downgrade(&client);
@@ -137,7 +139,12 @@ impl Client {
                 event.carrier_reused = true;
                 trace.emit(event);
             }
-            let opened = pooled.session.open_stream(first).await;
+            let stale_after =
+                Duration::from_millis(self.stale_idle_threshold_ms.load(Ordering::Relaxed));
+            let opened = pooled
+                .session
+                .open_stream_with_stale_threshold(first, stale_after)
+                .await;
             #[cfg(feature = "internal-udp-target-diagnostics")]
             if let Some(trace) = crate::app::udp_target_diagnostics::current() {
                 let mut event = trace.event(crate::app::udp_target_diagnostics::OPEN);
@@ -779,6 +786,224 @@ mod tests {
         let mut idle = pool(&[(1, 1), (2, 1)], now);
         let expired = expire(&mut idle, now, Duration::from_secs(30), 5, |s| *s == 2);
         assert_eq!(expired, vec![2]);
+    }
+
+    struct BlackholeStream {
+        inner: AnyStream,
+        blackhole: Arc<std::sync::atomic::AtomicBool>,
+        tx_bytes: Arc<AtomicU64>,
+    }
+
+    impl AsyncRead for BlackholeStream {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if self.blackhole.load(Ordering::Acquire) {
+                return Poll::Pending;
+            }
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for BlackholeStream {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.blackhole.load(Ordering::Acquire) {
+                return Poll::Ready(Ok(buf.len()));
+            }
+            let poll = Pin::new(&mut self.inner).poll_write(cx, buf);
+            if let Poll::Ready(Ok(n)) = poll {
+                self.tx_bytes.fetch_add(n as u64, Ordering::Relaxed);
+            }
+            poll
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if self.blackhole.load(Ordering::Acquire) {
+                return Poll::Ready(Ok(()));
+            }
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if self.blackhole.load(Ordering::Acquire) {
+                return Poll::Ready(Ok(()));
+            }
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    struct ControllableDirect {
+        port: u16,
+        blackhole_first: Arc<std::sync::atomic::AtomicBool>,
+        first_tx_bytes: Arc<AtomicU64>,
+        dials: Arc<AtomicU64>,
+    }
+
+    #[async_trait]
+    impl OutboundStreamHandler for ControllableDirect {
+        fn connect_addr(&self) -> OutboundConnect {
+            OutboundConnect::Proxy(
+                Network::Tcp,
+                "127.0.0.1".to_string(),
+                self.port,
+                crate::net::Dialer::system(),
+            )
+        }
+
+        async fn handle<'a>(
+            &'a self,
+            _sess: &'a ProxySession,
+            _lhs: Option<&mut AnyStream>,
+            stream: Option<AnyStream>,
+        ) -> io::Result<AnyStream> {
+            let stream = stream.ok_or_else(|| io::Error::other("nothing dialled"))?;
+            let n = self.dials.fetch_add(1, Ordering::AcqRel) + 1;
+            if n == 1 {
+                Ok(Box::new(BlackholeStream {
+                    inner: stream,
+                    blackhole: self.blackhole_first.clone(),
+                    tx_bytes: self.first_tx_bytes.clone(),
+                }))
+            } else {
+                Ok(stream)
+            }
+        }
+    }
+
+    /// Reusing a session silent past the stale threshold that has been
+    /// silently blackholed (no RST/FIN) fails the piggybacked 1-RTT
+    /// liveness check in ~600 ms (far below 3.0 s) and transparently
+    /// reopens on a new connection with the caller's initial writes.
+    #[tokio::test]
+    async fn stale_blackholed_session_reopens_on_fast_probe_timeout() {
+        let (port, mut streams) = server().await;
+        let blackhole = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let tx_bytes = Arc::new(AtomicU64::new(0));
+        let dials = Arc::new(AtomicU64::new(0));
+        let client = client_over(
+            port,
+            Arc::new(ControllableDirect {
+                port,
+                blackhole_first: blackhole.clone(),
+                first_tx_bytes: tx_bytes.clone(),
+                dials: dials.clone(),
+            }),
+        );
+        client.stale_idle_threshold_ms.store(50, Ordering::Relaxed);
+
+        let sess = ProxySession::default();
+        let mut first = client.open_stream(&sess, b"D").await.unwrap();
+        let (conn, mut served) = accept(&mut streams, b"D").await;
+        assert_eq!(conn, 1);
+        served.write_all(b"ok").await.unwrap();
+        served.shutdown().await.unwrap();
+        read_end(&mut first, b"ok").await;
+        drop(first);
+
+        // Let FIN flush, then verify zero bytes are sent while idle.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let idle_tx_before = tx_bytes.load(Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        assert_eq!(
+            tx_bytes.load(Ordering::Relaxed),
+            idle_tx_before,
+            "idle pool must send zero bytes"
+        );
+
+        // Silently drop packets on connection 1 (CGNAT expiry, no RST).
+        blackhole.store(true, Ordering::Release);
+        let start = Instant::now();
+        let mut second = client.open_stream(&sess, b"D").await.unwrap();
+        second.write_all(b"hello").await.unwrap();
+        let reader = tokio::spawn(async move {
+            let mut got = Vec::new();
+            let res = second.read_to_end(&mut got).await;
+            (res, got)
+        });
+        let (conn, mut served) = accept(&mut streams, b"Dhello").await;
+        assert_eq!(conn, 2);
+        served.write_all(b"recovered").await.unwrap();
+        served.shutdown().await.unwrap();
+        let (res, got) = tokio::time::timeout(Duration::from_secs(5), reader)
+            .await
+            .expect("reopened stream did not finish")
+            .unwrap();
+        let elapsed = start.elapsed();
+        res.expect("caller saw stuck session instead of transparent reopen");
+        assert_eq!(got, b"recovered");
+        assert_eq!(dials.load(Ordering::Acquire), 2);
+        assert!(
+            elapsed >= Duration::from_millis(550) && elapsed < Duration::from_millis(1400),
+            "expected fast probe reopen around 600ms (<< 3.0s), took {:?}",
+            elapsed
+        );
+    }
+
+    /// When a session silent past the stale threshold is still alive, the
+    /// server immediately answers the piggybacked `CMD_HEART_REQUEST` with
+    /// `CMD_HEART_RESPONSE`, advancing `recv_generation`. Even if the
+    /// server delays `CMD_SYNACK` by 1.5 s (a slow target dial), the
+    /// session is NOT falsely killed or reopened.
+    #[tokio::test]
+    async fn stale_live_session_survives_slow_target_synack_without_reopen() {
+        let (port, mut streams) = server().await;
+        let dials = Arc::new(AtomicU64::new(0));
+        let client = client_over(
+            port,
+            Arc::new(ControllableDirect {
+                port,
+                blackhole_first: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                first_tx_bytes: Arc::new(AtomicU64::new(0)),
+                dials: dials.clone(),
+            }),
+        );
+        client.stale_idle_threshold_ms.store(50, Ordering::Relaxed);
+
+        let sess = ProxySession::default();
+        let mut first = client.open_stream(&sess, b"D").await.unwrap();
+        let (conn, mut served) = accept(&mut streams, b"D").await;
+        assert_eq!(conn, 1);
+        served.write_all(b"ok").await.unwrap();
+        served.shutdown().await.unwrap();
+        read_end(&mut first, b"ok").await;
+        drop(first);
+
+        // Sit idle past the stale threshold so stream 2 piggybacks CMD_HEART_REQUEST
+        // and arms the ~600 ms liveness check.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let mut second = client.open_stream(&sess, b"D").await.unwrap();
+        second.write_all(b"payload").await.unwrap();
+        let (conn, mut served) = tokio::time::timeout(Duration::from_secs(5), streams.recv())
+            .await
+            .expect("no stream came")
+            .unwrap();
+        assert_eq!(conn, 1);
+
+        // `Session::server` already answered `CMD_HEART_REQUEST` in its decoder,
+        // while the stream handler simulates a slow target dial by delaying
+        // `CMD_SYNACK` for 1.5 s (> 600 ms probe_timeout, < 3.0 s SYNACK_TIMEOUT).
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        served.report(None).await.unwrap();
+        let mut got_req = [0u8; 8];
+        served.read_exact(&mut got_req).await.unwrap();
+        assert_eq!(&got_req, b"Dpayload");
+        served.write_all(b"slow-target-ok").await.unwrap();
+        served.shutdown().await.unwrap();
+
+        read_end(&mut second, b"slow-target-ok").await;
+        assert_eq!(
+            dials.load(Ordering::Acquire),
+            1,
+            "live session with slow target SYNACK must not reopen or replay"
+        );
+        assert!(streams.try_recv().is_err());
     }
     #[cfg(feature = "internal-udp-target-diagnostics")]
     #[tokio::test]

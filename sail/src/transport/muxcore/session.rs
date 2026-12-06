@@ -1220,11 +1220,18 @@ impl Session {
     /// Opens a stream whose first data, sent with what opens it, is
     /// `first`: no more than `INITIAL_WINDOW`.
     pub(crate) async fn open_with(&self, first: &[u8]) -> io::Result<Stream> {
+        self.open_with_prefix(&[], first).await
+    }
+
+    /// Opens a stream, prepending `prefix` to the codec's opening frame unit
+    /// in a single queued write so both travel in the same transport/TLS
+    /// record without waking the writer twice.
+    pub(crate) async fn open_with_prefix(&self, prefix: &[u8], first: &[u8]) -> io::Result<Stream> {
         loop {
             let answered = self.shared.answered.notified();
             tokio::pin!(answered);
             answered.as_mut().enable();
-            if let Some(stream) = self.try_open(first)? {
+            if let Some(stream) = self.try_open(prefix, first)? {
                 return Ok(stream);
             }
             answered.await;
@@ -1232,7 +1239,7 @@ impl Session {
     }
 
     /// Opens a stream, or `None` while `MAX_UNACKED` are unacknowledged.
-    fn try_open(&self, first: &[u8]) -> io::Result<Option<Stream>> {
+    fn try_open(&self, prefix: &[u8], first: &[u8]) -> io::Result<Option<Stream>> {
         let name = self.shared.codec.name();
         let mut state = self.shared.lock();
         if let Some(e) = &state.error {
@@ -1277,7 +1284,16 @@ impl Session {
         state.streams.insert(id, slot);
         self.shared.counters.stream_opened(state.ever_opened);
         state.ever_opened = true;
-        state.data.push_open(id, self.shared.codec.open(id, first));
+        let open = self.shared.codec.open(id, first);
+        let unit = if prefix.is_empty() {
+            open
+        } else {
+            let mut buf = BytesMut::with_capacity(prefix.len() + open.len());
+            buf.extend_from_slice(prefix);
+            buf.extend_from_slice(&open);
+            buf.freeze()
+        };
+        state.data.push_open(id, unit);
         drop(state);
         self.shared.wake_writer();
         Ok(Some(Stream {
