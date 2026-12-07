@@ -19,6 +19,15 @@ struct MptpInboundOptions {}
 
 fn build(ctx: &InboundContext<'_>) -> Result<AnyInboundHandler> {
     let MptpInboundOptions {} = ctx.options()?;
+    if let Some(addr) = ctx.listen {
+        if !addr.ip().is_loopback() {
+            tracing::warn!(
+                "[{}] inbound: mptp has no built-in authentication and is listening on non-loopback address {}",
+                ctx.tag,
+                addr
+            );
+        }
+    }
     let stream = Arc::new(stream::Handler::new());
     Ok(Arc::new(Handler::new(
         ctx.tag.to_owned(),

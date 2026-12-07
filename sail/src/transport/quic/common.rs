@@ -26,7 +26,7 @@ use crate::runtime::options::UdpBuffers;
 use crate::runtime::RuntimeEnv;
 use crate::transport::layers::{trusted_certificate, InboundTls, Listable, OutboundTls};
 use crate::transport::muxcore::stall::{Guarded, Stallable, STALL_TIMEOUT};
-use crate::transport::tls::client::{load_certificates, load_private_key, Identity};
+use crate::transport::tls::client::{load_certificates, load_private_key, trust_store, Identity};
 use crate::transport::tls::ech::decode_ech_config_list;
 
 /// The ALPNs of a `tls` block's `alpn`, or `default` when it lists none.
@@ -38,32 +38,27 @@ pub fn alpn_protocols(alpn: Option<&Listable>, default: &[&str]) -> Vec<Vec<u8>>
 }
 
 /// A client TLS configuration trusting `certificate` (inline PEM or a
-/// path) instead of the bundled roots, or any server if `insecure`, and
-/// offering `alpns`, if any.
+/// path) instead of `roots`, or any server if `insecure`, and offering
+/// `alpns`, if any.
 pub fn client_crypto(
     certificate: Option<&str>,
     insecure: bool,
     alpns: &[Vec<u8>],
     roots: &crate::transport::tls::roots::Roots,
 ) -> Result<quinn_btls::ClientConfig> {
-    use quinn_btls::QuicSslContext;
     let mut crypto =
         quinn_btls::ClientConfig::new().map_err(|e| anyhow!("quic client config: {}", e))?;
     if insecure {
         crypto.verify_peer(false);
     } else {
-        crate::transport::tls::configure_quic(
-            &mut crypto,
-            crate::transport::tls::verify_at_instance_time,
-        );
-        let certs = match certificate {
-            Some(certificate) => load_certificates(certificate)?,
-            None => roots.certs().to_vec(),
-        };
-        let store = crypto.ctx_mut().cert_store_mut();
-        for cert in certs {
-            store.add_cert(cert)?;
-        }
+        let custom = certificate.map(trust_store).transpose()?;
+        crate::transport::tls::configure_quic(&mut crypto, |builder| {
+            crate::transport::tls::verify_at_instance_time(builder);
+            match custom {
+                Some(store) => builder.set_cert_store(store),
+                None => builder.set_cert_store_ref(roots.store()),
+            }
+        });
     }
     if !alpns.is_empty() {
         crypto
@@ -248,6 +243,7 @@ pub fn server_crypto(
     let mut crypto =
         quinn_btls::ServerConfig::new().map_err(|e| anyhow!("quic server config: {}", e))?;
     let ctx = crypto.ctx_mut();
+    ctx.enable_early_data(false);
     let leaf = certs
         .next()
         .ok_or_else(|| anyhow!("no certificate found"))?;
@@ -983,9 +979,8 @@ impl Stallable for Halves {
         self.send.id().index()
     }
 
-    /// quinn does not say.
     fn buffered(&mut self) -> Option<usize> {
-        None
+        self.recv.buffered_bytes()
     }
 
     /// STOP_SENDING and RESET_STREAM: what the stream holds is dropped,
@@ -2253,5 +2248,120 @@ mod tests {
         .await
         .expect("the handshake fails, not hangs");
         assert!(result.is_err(), "{:?}", result);
+    }
+
+    #[tokio::test]
+    async fn client_crypto_isolates_custom_ca_and_none_store_while_honoring_roots() {
+        let server_cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let server_pem = server_cert.cert.pem();
+        let other_cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let other_pem = other_cert.cert.pem();
+
+        let server =
+            server_crypto(&server_pem, &server_cert.key_pair.serialize_pem(), &[]).unwrap();
+        let server = endpoint(
+            std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(),
+            Some(server_config(server).unwrap()),
+            Default::default(),
+        )
+        .unwrap();
+
+        // `roots_with_server` trusts `server_pem`, as a configured root store would.
+        let roots_with_server = crate::transport::tls::roots::Roots::configured(
+            &crate::config::model::CertificateOptions {
+                store: crate::config::model::CertificateStore::None,
+                certificate: vec![server_pem.clone()],
+                ..Default::default()
+            },
+            &crate::runtime::RuntimeEnv::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            dial(
+                &server,
+                client_crypto(None, false, &[], &roots_with_server).unwrap(),
+                "localhost",
+            )
+            .await
+            .unwrap(),
+            Some("localhost".into())
+        );
+
+        // An outbound-specific `certificate` (`other_pem`) replaces `roots`
+        // completely rather than trusting `roots` or host system defaults.
+        let wrong_ca = client_crypto(Some(&other_pem), false, &[], &roots_with_server).unwrap();
+        assert!(dial(&server, wrong_ca, "localhost").await.is_err());
+
+        // `store: "none"` with no certificates trusts nothing at all.
+        let empty_roots =
+            crate::transport::tls::roots::Roots::of(crate::config::model::CertificateStore::None)
+                .unwrap();
+        let none_client = client_crypto(None, false, &[], &empty_roots).unwrap();
+        assert!(dial(&server, none_client, "localhost").await.is_err());
+
+        // Default `"system"` store still loads non-empty trust roots.
+        let system_roots =
+            crate::transport::tls::roots::Roots::of(crate::config::model::CertificateStore::System)
+                .unwrap();
+        assert!(!system_roots.certs().is_empty());
+    }
+
+    #[tokio::test]
+    async fn server_crypto_disables_early_data_by_default() {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let pem = cert.cert.pem();
+        let server_tls =
+            server_crypto(&pem, &cert.key_pair.serialize_pem(), &[b"h3".to_vec()]).unwrap();
+        let server = endpoint(
+            std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(),
+            Some(server_config(server_tls).unwrap()),
+            Default::default(),
+        )
+        .unwrap();
+
+        let empty_roots =
+            crate::transport::tls::roots::Roots::of(crate::config::model::CertificateStore::None)
+                .unwrap();
+        let mut client_tls =
+            client_crypto(Some(&pem), false, &[b"h3".to_vec()], &empty_roots).unwrap();
+        let cache = Arc::new(quinn_btls::SimpleCache::new(32));
+        client_tls.set_session_cache(cache);
+        let client_cfg = quinn::ClientConfig::new(Arc::new(client_tls));
+
+        let client = endpoint(
+            std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(),
+            None,
+            Default::default(),
+        )
+        .unwrap();
+
+        // Initial 1-RTT connection issues a session ticket.
+        let addr = server.local_addr().unwrap();
+        let c1 = client
+            .connect_with(client_cfg.clone(), addr, "localhost")
+            .unwrap();
+        let (s1, c1) = tokio::join!(async { server.accept().await.unwrap().await.unwrap() }, c1);
+        let c1 = c1.unwrap();
+        // Give post-handshake NewSessionTicket time to arrive.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        c1.close(0u32.into(), b"done");
+        drop(s1);
+
+        // Resumed connection attempting 0-RTT must have early data rejected by `server_crypto`.
+        let connecting = client.connect_with(client_cfg, addr, "localhost").unwrap();
+        let accept_task =
+            tokio::spawn(async move { server.accept().await.unwrap().await.unwrap() });
+        match connecting.into_0rtt() {
+            Ok((conn, zero_rtt_accepted)) => {
+                let accepted = zero_rtt_accepted.await;
+                assert!(!accepted, "server_crypto must reject 0-RTT by default");
+                conn.close(0u32.into(), b"done");
+            }
+            Err(connecting) => {
+                let conn = connecting.await.unwrap();
+                conn.close(0u32.into(), b"done");
+            }
+        }
+        let _ = accept_task.await;
     }
 }

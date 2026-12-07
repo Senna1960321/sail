@@ -420,6 +420,9 @@ where
                     let dec = me.dec.as_mut().ok_or_else(crypto_err)?;
                     dec.open(&mut chunk)?;
                     let len = u16::from_be_bytes([chunk[0], chunk[1]]) as usize;
+                    if len == 0 {
+                        return Poll::Ready(Err(bad("zero-length chunk")));
+                    }
                     me.read_state = ReadState::Data(len);
                 }
                 ReadState::Data(n) => {
@@ -714,6 +717,69 @@ mod tests {
             let mut got = [0u8; 1];
             let err = client.read_exact(&mut got).await.err().unwrap();
             assert!(err.to_string().contains("request salt"), "{}", err);
+        });
+    }
+
+    #[test]
+    fn zero_length_data_chunk_rejected_while_empty_response_header_allowed() {
+        rt().block_on(async {
+            let method = Method::Aes128Gcm;
+            let config = server(method, None);
+            let dest = SocksAddr::try_from(("example.com", 80)).unwrap();
+            let (mut raw_client, s) = duplex(1 << 16);
+
+            // Manually build a valid client request followed by a zero-length chunk in ReadState::Length.
+            let req_salt = [0x33u8; 16];
+            let mut client_enc =
+                ChunkAead::new(method, &session_subkey(&config.psk, &req_salt)).unwrap();
+            let mut req_wire = req_salt.to_vec();
+            let mut addr = BytesMut::new();
+            dest.write_buf(&mut addr, SocksAddrWireType::PortLast);
+            let var_len = addr.len() + 2 + 1;
+            let start = req_wire.len();
+            req_wire.push(HEADER_TYPE_CLIENT);
+            req_wire.extend_from_slice(&now_secs().to_be_bytes());
+            req_wire.extend_from_slice(&(var_len as u16).to_be_bytes());
+            client_enc.seal(&mut req_wire, start).unwrap();
+            let start = req_wire.len();
+            req_wire.extend_from_slice(&addr);
+            req_wire.extend_from_slice(&1u16.to_be_bytes());
+            req_wire.push(0);
+            client_enc.seal(&mut req_wire, start).unwrap();
+            // Inject zero-length chunk in ReadState::Length:
+            let start = req_wire.len();
+            req_wire.extend_from_slice(&0u16.to_be_bytes());
+            client_enc.seal(&mut req_wire, start).unwrap();
+            raw_client.write_all(&req_wire).await.unwrap();
+
+            let mut accepted = accept(s, &config).await.unwrap();
+            let mut buf = [0u8; 8];
+            let err = accepted.stream.read(&mut buf).await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(err.to_string().contains("zero-length chunk"), "{}", err);
+
+            // Meanwhile, a server ResponseHeader with len == 0 transitions cleanly to ReadState::Length.
+            let (c2, mut raw_server) = duplex(1 << 16);
+            let mut client2 = connect(c2, method, std::slice::from_ref(&config.psk), &dest, b"x")
+                .await
+                .unwrap();
+            let mut req_head = vec![0u8; 16];
+            raw_server.read_exact(&mut req_head).await.unwrap();
+            let resp_salt = [0x44u8; 16];
+            let mut server_enc =
+                ChunkAead::new(method, &session_subkey(&config.psk, &resp_salt)).unwrap();
+            let mut resp_wire = resp_salt.to_vec();
+            let start = resp_wire.len();
+            resp_wire.push(HEADER_TYPE_SERVER);
+            resp_wire.extend_from_slice(&now_secs().to_be_bytes());
+            resp_wire.extend_from_slice(&req_head);
+            resp_wire.extend_from_slice(&0u16.to_be_bytes()); // len == 0 in ResponseHeader!
+            server_enc.seal(&mut resp_wire, start).unwrap();
+            seal_chunk(&mut resp_wire, &mut server_enc, b"ok").unwrap();
+            raw_server.write_all(&resp_wire).await.unwrap();
+            let mut got2 = [0u8; 2];
+            client2.read_exact(&mut got2).await.unwrap();
+            assert_eq!(&got2, b"ok");
         });
     }
 }

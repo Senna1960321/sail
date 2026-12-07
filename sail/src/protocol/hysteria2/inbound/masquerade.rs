@@ -199,6 +199,7 @@ impl Masquerade {
         fields: Vec<Field>,
         mut send: quinn::SendStream,
         mut recv: quinn::RecvStream,
+        handshake_timeout: Duration,
     ) -> io::Result<()> {
         let (status, headers, body) = match self {
             Masquerade::NotFound => (404, Vec::new(), Vec::new()),
@@ -208,7 +209,12 @@ impl Masquerade {
                 content,
             } => (*status, headers.clone(), content.clone().into_bytes()),
             Masquerade::Proxy { .. } => {
-                let body = h3::read_body(&mut recv, MAX_REQUEST_BODY).await?;
+                let body = timeout(
+                    handshake_timeout,
+                    h3::read_body(&mut recv, MAX_REQUEST_BODY),
+                )
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "request body"))??;
                 match timeout(PROXY_TIMEOUT, self.forward(&fields, &body)).await {
                     Ok(Ok(response)) => response,
                     _ => (502, Vec::new(), Vec::new()),
@@ -267,8 +273,10 @@ impl Masquerade {
         } else {
             asked
         };
-        // What goes into the request head must not break out of it.
-        if !method.bytes().all(|b| b.is_ascii_alphabetic())
+        // What goes into the request head must not break out of it or smuggle
+        // an authority / scheme form in `:path`.
+        if !path.starts_with('/')
+            || !method.bytes().all(|b| b.is_ascii_alphabetic())
             || [path, host_header].iter().any(|s| {
                 s.bytes()
                     .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
@@ -360,9 +368,8 @@ impl Request<'_> {
                 let _ = connection.await;
             },
         ));
-        let mut request = http::Request::builder()
-            .method(self.method)
-            .uri(format!("https://{}{}", self.host, self.target));
+        let uri = build_h2_uri(self.host, &self.target)?;
+        let mut request = http::Request::builder().method(self.method).uri(uri);
         for (name, value) in &self.headers {
             request = request.header(name, value);
         }
@@ -402,6 +409,20 @@ impl Request<'_> {
         }
         Ok((head.status.as_u16(), without_hop_by_hop(headers), data))
     }
+}
+
+/// Builds an `https://` HTTP/2 request URI component-by-component so `:path`
+/// can never reinterpret `host` as userinfo or override the authority.
+fn build_h2_uri(host: &str, target: &str) -> io::Result<http::Uri> {
+    if !target.starts_with('/') {
+        return Err(io::Error::other("invalid request path"));
+    }
+    http::Uri::builder()
+        .scheme("https")
+        .authority(host)
+        .path_and_query(target)
+        .build()
+        .map_err(io::Error::other)
 }
 
 /// Stops the task when dropped.
@@ -662,5 +683,22 @@ mod tests {
         let (status, _, _) = m.forward(&[], b"").await.unwrap();
         assert_eq!(status, 204);
         assert_eq!(protected.count(), 1);
+    }
+
+    #[tokio::test]
+    async fn path_validation_blocks_authority_injection_and_preserves_query_at_sign() {
+        let uri = build_h2_uri("example.com:8443", "/base/p?u=@alice").unwrap();
+        assert_eq!(uri.authority().unwrap().as_str(), "example.com:8443");
+        assert_eq!(uri.path_and_query().unwrap().as_str(), "/base/p?u=@alice");
+
+        for bad in ["@evil.com/x", "https://evil.com/x", "*", "relative"] {
+            assert!(build_h2_uri("example.com", bad).is_err(), "{bad}");
+            let m = proxy("http://127.0.0.1:9/").unwrap();
+            let err = m
+                .forward(&fields(&[(":path", bad)]), b"")
+                .await
+                .unwrap_err();
+            assert_eq!(err.to_string(), "invalid request line", "{bad}");
+        }
     }
 }

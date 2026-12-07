@@ -3,6 +3,7 @@ use std::io;
 use crate::protocol::mptp::mptp_conn::protocol::{
     Address, HandshakeRequest, CMD_CONNECT, CMD_UDP, VER,
 };
+use crate::protocol::mptp::mptp_conn::stream::MAX_SUB_CONNECTIONS;
 use crate::protocol::mptp::mptp_conn::{MptpDatagram, MptpStream};
 use async_trait::async_trait;
 use bytes::BytesMut;
@@ -34,7 +35,7 @@ impl Handler {
         sess: &Session,
         cmd: u8,
     ) -> io::Result<MptpStream<AnyStream>> {
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(MAX_SUB_CONNECTIONS);
         let cid = Uuid::new_v4();
 
         debug!("cid={} cmd={}", &cid, cmd);
@@ -53,8 +54,8 @@ impl Handler {
         };
         let target_port = sess.destination.port();
 
-        // 1. Establish sub-connections in parallel
-        for (i, actor) in self.actors.iter().enumerate() {
+        // 1. Establish up to MAX_SUB_CONNECTIONS sub-connections in parallel
+        for (i, actor) in self.actors.iter().take(MAX_SUB_CONNECTIONS).enumerate() {
             let actor = actor.clone();
             let server_sess = server_sess.clone();
             let dns_client = self.dns_client.clone();
@@ -111,7 +112,7 @@ impl Handler {
                                     return;
                                 }
 
-                                let _ = tx.send((stream, Some(cid)));
+                                let _ = tx.send((stream, Some(cid))).await;
                             }
                             Err(e) => {
                                 tracing::warn!("Failed to handle sub {}: {}", i, e);

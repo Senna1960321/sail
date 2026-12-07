@@ -1227,7 +1227,7 @@ impl Stallable for Halves {
     }
 
     fn buffered(&mut self) -> Option<usize> {
-        None
+        self.recv.buffered_bytes()
     }
 
     fn reset(&mut self) {
@@ -1879,6 +1879,78 @@ mod tests {
             w.abort();
         }
         drop(held_unread);
+        session.close();
+        let server_session = server_task.await.unwrap();
+        wait_until(|| server_session.is_closed()).await;
+        client.close();
+    }
+
+    #[tokio::test]
+    async fn zero_buffered_stream_is_not_killed_while_unread_backlog_wakes_blocked_writer() {
+        let key = Psk::new([0x77; 32]);
+        let cfg = Config::new()
+            .stream_window(64 * 1024)
+            .receive_window(128 * 1024)
+            .send_window(64 * 1024)
+            .stall_timeout(Duration::from_millis(600));
+
+        let server =
+            Endpoint::bind_server(localhost(), std::slice::from_ref(&key), cfg.clone()).unwrap();
+        let addr = server.local_addr().unwrap();
+        let (srv_tx, mut srv_rx) = tokio::sync::mpsc::unbounded_channel();
+        let server_task = tokio::spawn(async move {
+            let session = server.accept().await.unwrap().accept().await.unwrap();
+            while let Some(stream) = session.accept().await {
+                let _ = srv_tx.send(stream);
+            }
+            session
+        });
+
+        let client = Endpoint::bind_client(localhost(), &[key], cfg).unwrap();
+        let session = client.connect(addr).await.unwrap();
+
+        // 1. Stream A reads its initial byte so `reading` becomes `false` and
+        //    its receive buffer drains to `Some(0)`. It must NOT be reset past
+        //    `stall_timeout`.
+        let mut client_a = session.open().await.unwrap();
+        client_a.write_all(b"a").await.unwrap();
+        let mut server_a = srv_rx.recv().await.unwrap();
+        let mut one = [0u8; 1];
+        server_a.read_exact(&mut one).await.unwrap();
+        assert_eq!(&one, b"a");
+        server_a.write_all(b"b").await.unwrap();
+        client_a.read_exact(&mut one).await.unwrap();
+        assert_eq!(&one, b"b");
+
+        tokio::time::sleep(Duration::from_millis(950)).await;
+        client_a.write_all(b"c").await.unwrap();
+        server_a.read_exact(&mut one).await.unwrap();
+        assert_eq!(&one, b"c");
+
+        // 2. Stream B accumulates unread receive bytes on `server_b` while
+        //    `server_b` is blocked in `write_all` (because `client_b` never
+        //    reads either). When `stall_timeout` fires on `server_b`, its
+        //    blocked writer wakes immediately and exits with an error.
+        let mut client_b = session.open().await.unwrap();
+        client_b.write_all(&[0x55; 4096]).await.unwrap();
+        let mut server_b = srv_rx.recv().await.unwrap();
+        server_b.read_exact(&mut one).await.unwrap();
+        // `server_b` still has 4,095 unread bytes buffered, and now blocks on
+        // writing a large payload that `client_b` never drains.
+        let blocked_write =
+            tokio::spawn(async move { server_b.write_all(&vec![0xAA; 2 * 1024 * 1024]).await });
+        let write_res = tokio::time::timeout(Duration::from_secs(3), blocked_write)
+            .await
+            .expect("stalled stream with unread backlog must wake blocked writer")
+            .unwrap();
+        assert!(write_res.is_err(), "stalled stream write must fail");
+
+        // Stream A on the same session remains healthy.
+        client_a.write_all(b"d").await.unwrap();
+        server_a.read_exact(&mut one).await.unwrap();
+        assert_eq!(&one, b"d");
+
+        drop((client_a, server_a, client_b));
         session.close();
         let server_session = server_task.await.unwrap();
         wait_until(|| server_session.is_closed()).await;

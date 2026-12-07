@@ -2262,7 +2262,9 @@ pub fn inbound(
                 Some(alpn) => alpn.clone().into_vec(),
                 None => default_inbound_alpn(blocks.transport.as_ref()),
             };
-            under_mux.push(tls_inbound(tag, tls, alpn, env, ctx.dial, ctx.state)?);
+            under_mux.push(tls_inbound_on(
+                tag, tls, alpn, env, ctx.dial, ctx.state, ctx.listen,
+            )?);
         }
         if let Some(InboundTransport::Ws {
             path,
@@ -2402,7 +2404,7 @@ fn default_inbound_alpn(transport: Option<&InboundTransport>) -> Vec<String> {
     }
 }
 
-#[allow(unused_variables)]
+#[cfg(test)]
 pub(crate) fn tls_inbound(
     tag: &str,
     tls: &InboundTls,
@@ -2410,6 +2412,19 @@ pub(crate) fn tls_inbound(
     env: &RuntimeEnv,
     dial: &InstanceDial,
     state: &crate::adapter::registry::InboundState,
+) -> Result<AnyInboundHandler> {
+    tls_inbound_on(tag, tls, alpn, env, dial, state, None)
+}
+
+#[allow(unused_variables)]
+fn tls_inbound_on(
+    tag: &str,
+    tls: &InboundTls,
+    alpn: Vec<String>,
+    env: &RuntimeEnv,
+    dial: &InstanceDial,
+    state: &crate::adapter::registry::InboundState,
+    listen: Option<std::net::SocketAddr>,
 ) -> Result<AnyInboundHandler> {
     if let Some(reality) = tls.reality.as_ref().filter(|r| r.enabled) {
         if tls.self_signed {
@@ -2436,7 +2451,7 @@ pub(crate) fn tls_inbound(
                 field
             ));
         }
-        return reality_inbound(tag, tls, reality, env, dial);
+        return reality_inbound(tag, tls, reality, env, dial, state, listen);
     }
     // `server_name` is for REALITY and `self_signed`; without them, it is
     // ignored, as sing-box sets it where Go's TLS server never reads it,
@@ -2475,6 +2490,8 @@ fn reality_inbound(
     reality: &InboundReality,
     env: &RuntimeEnv,
     dial: &InstanceDial,
+    state: &crate::adapter::registry::InboundState,
+    listen: Option<std::net::SocketAddr>,
 ) -> Result<AnyInboundHandler> {
     if tls.certificate.is_some()
         || tls.certificate_path.is_some()
@@ -2513,6 +2530,10 @@ fn reality_inbound(
                 tag
             ));
         }
+        let replay = state
+            .reality_replay
+            .get_or_init(|| Arc::new(crate::common::replay::ReplayCache::new()))
+            .clone();
         let handler = crate::transport::reality::inbound::Handler::new(
             server_names,
             &reality.private_key,
@@ -2525,6 +2546,8 @@ fn reality_inbound(
             reality.handshake.dialer(tag, dial)?,
             env.options.relay.clone(),
         )
+        .and_then(|h| h.with_listen(listen))
+        .map(|h| h.with_replay(replay))
         .map_err(|e| anyhow!("[{}] inbound: tls.reality: {}", tag, e))?;
         Ok(Arc::new(crate::adapter::inbound::Handler::new(
             format!("{}/reality", tag),

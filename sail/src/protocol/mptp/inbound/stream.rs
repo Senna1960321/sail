@@ -1,17 +1,19 @@
 use std::collections::HashMap;
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll};
 
 use crate::protocol::mptp::mptp_conn::{
     protocol::{Address, HandshakeRequest, CMD_UDP},
+    stream::MAX_SUB_CONNECTIONS,
     MptpDatagram, MptpStream,
 };
 use async_trait::async_trait;
 use bytes::{Buf, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
-use tokio::sync::mpsc::{self, UnboundedSender};
+use tokio::sync::mpsc::{self, Sender};
 use uuid::Uuid;
 
 use crate::{
@@ -19,14 +21,31 @@ use crate::{
     session::{DatagramSource, Session, SocksAddr, StreamId},
 };
 
+/// Maximum buffered bytes while parsing an MPTP handshake header (the longest
+/// valid `HandshakeRequest` is 277 bytes).
+const MAX_HANDSHAKE_BYTES: usize = 512;
+
+struct SubPermit(Arc<AtomicUsize>);
+
+impl Drop for SubPermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 struct PrefixedStream<S> {
     stream: S,
     prefix: BytesMut,
+    _permit: SubPermit,
 }
 
 impl<S> PrefixedStream<S> {
-    fn new(stream: S, prefix: BytesMut) -> Self {
-        Self { stream, prefix }
+    fn new(stream: S, prefix: BytesMut, permit: SubPermit) -> Self {
+        Self {
+            stream,
+            prefix,
+            _permit: permit,
+        }
     }
 }
 
@@ -64,8 +83,22 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
     }
 }
 
+struct SessionEntry<S> {
+    tx: Sender<(S, Option<Uuid>)>,
+    active_subs: Arc<AtomicUsize>,
+}
+
+impl<S> Clone for SessionEntry<S> {
+    fn clone(&self) -> Self {
+        Self {
+            tx: self.tx.clone(),
+            active_subs: self.active_subs.clone(),
+        }
+    }
+}
+
 /// The live sessions by connection ID, each with where its sub-connections go.
-type Sessions<S> = Arc<RwLock<HashMap<Uuid, UnboundedSender<(S, Option<Uuid>)>>>>;
+type Sessions<S> = Arc<RwLock<HashMap<Uuid, SessionEntry<S>>>>;
 
 struct TrackedMptpStream<S> {
     inner: MptpStream<S>,
@@ -136,12 +169,19 @@ impl InboundStreamHandler for Handler {
         mut stream: AnyStream,
     ) -> io::Result<AnyInboundTransport> {
         tracing::trace!("handling inbound stream");
-        let mut buf = BytesMut::with_capacity(1024);
+        let mut buf = BytesMut::with_capacity(MAX_HANDSHAKE_BYTES + 1);
 
-        // Read handshake
-        // We need to loop until we have enough data or EOF
+        // Read handshake bounded to MAX_HANDSHAKE_BYTES + 1 so an uncompleted
+        // header over 512 bytes is rejected immediately as InvalidData.
         loop {
-            let n = stream.read_buf(&mut buf).await?;
+            let limit = (MAX_HANDSHAKE_BYTES + 1).saturating_sub(buf.len());
+            if limit == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "MPTP handshake header exceeds 512 bytes",
+                ));
+            }
+            let n = (&mut stream).take(limit as u64).read_buf(&mut buf).await?;
             if n == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
@@ -153,41 +193,66 @@ impl InboundStreamHandler for Handler {
             let mut buf_copy = buf.clone();
             match HandshakeRequest::decode(&mut buf_copy) {
                 Ok(Some(req)) => {
-                    // Success
-                    // buf_copy has advanced, so we know how much was consumed.
-                    // Actually HandshakeRequest::decode advances the buffer.
-                    // So we can determine the consumed amount by comparing lengths.
                     let consumed = buf.len() - buf_copy.len();
                     buf.advance(consumed);
 
                     let remaining = buf; // This is the prefix for the stream
-
-                    let prefixed_stream = PrefixedStream::new(stream, remaining);
 
                     let mut sessions = self
                         .sessions
                         .write()
                         .map_err(|_| io::Error::other("Lock poisoned"))?;
 
-                    if let Some(tx) = sessions.get(&req.cid).cloned() {
+                    if let Some(entry) = sessions.get(&req.cid).cloned() {
                         drop(sessions);
-                        tracing::debug!("Joining existing MPTP session: {}", req.cid);
-                        if tx.send((prefixed_stream, Some(req.cid))).is_err() {
-                            tracing::warn!("MPTP session {} channel closed", req.cid);
+                        if entry
+                            .active_subs
+                            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                                (cur < MAX_SUB_CONNECTIONS).then_some(cur + 1)
+                            })
+                            .is_err()
+                        {
                             return Err(io::Error::new(
-                                io::ErrorKind::ConnectionAborted,
-                                "Session closed",
+                                io::ErrorKind::ConnectionRefused,
+                                "MPTP session sub-connection limit exceeded",
                             ));
                         }
-                        return Ok(InboundTransport::Empty);
+                        let permit = SubPermit(entry.active_subs.clone());
+                        let prefixed_stream = PrefixedStream::new(stream, remaining, permit);
+                        tracing::debug!("Joining existing MPTP session: {}", req.cid);
+                        match entry.tx.try_send((prefixed_stream, Some(req.cid))) {
+                            Ok(()) => return Ok(InboundTransport::Empty),
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::ConnectionRefused,
+                                    "MPTP session sub-connection queue full",
+                                ));
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                                tracing::warn!("MPTP session {} channel closed", req.cid);
+                                return Err(io::Error::new(
+                                    io::ErrorKind::ConnectionAborted,
+                                    "Session closed",
+                                ));
+                            }
+                        }
                     }
 
                     tracing::info!("New MPTP session: {}", req.cid);
-                    let (tx, rx) = mpsc::unbounded_channel();
-                    sessions.insert(req.cid, tx.clone());
+                    let (tx, rx) = mpsc::channel(MAX_SUB_CONNECTIONS);
+                    let active_subs = Arc::new(AtomicUsize::new(1));
+                    sessions.insert(
+                        req.cid,
+                        SessionEntry {
+                            tx: tx.clone(),
+                            active_subs: active_subs.clone(),
+                        },
+                    );
                     drop(sessions);
 
-                    let _ = tx.send((prefixed_stream, Some(req.cid)));
+                    let permit = SubPermit(active_subs);
+                    let prefixed_stream = PrefixedStream::new(stream, remaining, permit);
+                    let _ = tx.try_send((prefixed_stream, Some(req.cid)));
 
                     let mptp_stream = MptpStream::new_with_receiver(rx);
                     let tracked_stream = TrackedMptpStream {
@@ -223,7 +288,12 @@ impl InboundStreamHandler for Handler {
                     return Ok(InboundTransport::Stream(Box::new(tracked_stream), sess));
                 }
                 Ok(None) => {
-                    // Need more data
+                    if buf.len() > MAX_HANDSHAKE_BYTES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "MPTP handshake header exceeds 512 bytes",
+                        ));
+                    }
                     continue;
                 }
                 Err(e) => {
@@ -231,5 +301,73 @@ impl InboundStreamHandler for Handler {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::mptp::mptp_conn::protocol::{CMD_CONNECT, VER};
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn rejects_oversize_incomplete_handshake_and_caps_sub_connections_at_16() {
+        let handler = Handler::new();
+
+        // 1. >512B malformed/oversize handshake payload -> `InvalidData`
+        let (mut bad_client, bad_server) = tokio::io::duplex(2048);
+        let raw = vec![0x99u8; 600];
+        bad_client.write_all(&raw).await.unwrap();
+        let err = match handler
+            .handle(Session::default(), Box::new(bad_server))
+            .await
+        {
+            Ok(_) => panic!("expected InvalidData"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // 2. Single session accepts up to 16 sub-connections and rejects the 17th.
+        let cid = Uuid::new_v4();
+        let make_handshake = || {
+            let req = HandshakeRequest {
+                ver: VER,
+                cid,
+                cmd: CMD_CONNECT,
+                dst_addr: Address::Ipv4("127.0.0.1".parse().unwrap()),
+                dst_port: 80,
+            };
+            let mut b = BytesMut::new();
+            req.encode(&mut b);
+            b.freeze()
+        };
+        let hs = make_handshake();
+        let mut client_ends = Vec::new();
+        let mut primary = None;
+        for i in 0..MAX_SUB_CONNECTIONS {
+            let (mut c, s) = tokio::io::duplex(1024);
+            c.write_all(&hs).await.unwrap();
+            client_ends.push(c);
+            let res = handler
+                .handle(Session::default(), Box::new(s))
+                .await
+                .unwrap();
+            if i == 0 {
+                match res {
+                    InboundTransport::Stream(st, _) => primary = Some(st),
+                    _ => panic!("expected primary stream"),
+                }
+            } else {
+                assert!(matches!(res, InboundTransport::Empty));
+            }
+        }
+        let (mut c17, s17) = tokio::io::duplex(1024);
+        c17.write_all(&hs).await.unwrap();
+        let err17 = match handler.handle(Session::default(), Box::new(s17)).await {
+            Ok(_) => panic!("17th sub-connection must be rejected"),
+            Err(e) => e,
+        };
+        assert_eq!(err17.kind(), io::ErrorKind::ConnectionRefused);
+        drop((primary, client_ends));
     }
 }

@@ -13,6 +13,13 @@ use tokio::sync::mpsc;
 
 /// The most packets ahead of the next one that the reader keeps.
 const REORDER_LIMIT: usize = 1024;
+/// Maximum payload bytes emitted per `MTYP_DATA` frame in `poll_write`.
+pub const MAX_WRITE_FRAME_LEN: usize = 64 * 1024;
+/// Maximum accepted payload bytes in a received `MTYP_DATA` frame (accommodates
+/// maximum encapsulated UDP datagrams ~65.8 KiB while bounding allocations).
+pub const MAX_DATA_FRAME_LEN: usize = 256 * 1024;
+/// Maximum active sub-connections per MPTP session.
+pub const MAX_SUB_CONNECTIONS: usize = 16;
 
 struct SubConnection<S> {
     stream: S,
@@ -38,7 +45,7 @@ impl<S> SubConnection<S> {
 
 pub struct MptpStream<S> {
     subs: Vec<SubConnection<S>>,
-    new_subs_rx: Option<mpsc::UnboundedReceiver<(S, Option<uuid::Uuid>)>>, // Allow passing CID
+    new_subs_rx: Option<mpsc::Receiver<(S, Option<uuid::Uuid>)>>, // Allow passing CID
     read_buffer: BytesMut,
     next_pn: u64,
 
@@ -54,7 +61,11 @@ pub struct MptpStream<S> {
 
 impl<S: AsyncRead + AsyncWrite + Unpin> MptpStream<S> {
     pub fn new(streams: Vec<S>) -> Self {
-        let subs = streams.into_iter().map(|s| SubConnection::new(s)).collect();
+        let subs = streams
+            .into_iter()
+            .take(MAX_SUB_CONNECTIONS)
+            .map(|s| SubConnection::new(s))
+            .collect();
         Self {
             subs,
             new_subs_rx: None,
@@ -67,7 +78,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> MptpStream<S> {
         }
     }
 
-    pub fn new_with_receiver(rx: mpsc::UnboundedReceiver<(S, Option<uuid::Uuid>)>) -> Self {
+    pub fn new_with_receiver(rx: mpsc::Receiver<(S, Option<uuid::Uuid>)>) -> Self {
         Self {
             subs: Vec::new(),
             new_subs_rx: Some(rx),
@@ -82,9 +93,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> MptpStream<S> {
 
     pub fn new_with_receiver_and_initial(
         streams: Vec<S>,
-        rx: mpsc::UnboundedReceiver<(S, Option<uuid::Uuid>)>,
+        rx: mpsc::Receiver<(S, Option<uuid::Uuid>)>,
     ) -> Self {
-        let subs = streams.into_iter().map(|s| SubConnection::new(s)).collect();
+        let subs = streams
+            .into_iter()
+            .take(MAX_SUB_CONNECTIONS)
+            .map(|s| SubConnection::new(s))
+            .collect();
         Self {
             subs,
             new_subs_rx: Some(rx),
@@ -103,8 +118,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> MptpStream<S> {
     }
 
     fn poll_new_subs(&mut self, cx: &mut Context<'_>) {
+        // Reclaim closed sub-connections without buffered unread frames so new
+        // sub-connections can take their slots up to `MAX_SUB_CONNECTIONS`.
+        self.subs.retain(|s| !s.closed || !s.read_buf.is_empty());
+
         if let Some(rx) = &mut self.new_subs_rx {
             loop {
+                let active = self.subs.iter().filter(|s| !s.closed).count();
+                if active >= MAX_SUB_CONNECTIONS {
+                    break;
+                }
                 match rx.poll_recv(cx) {
                     Poll::Ready(Some((stream, _))) => {
                         self.subs.push(SubConnection::new(stream));
@@ -117,11 +140,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> MptpStream<S> {
                     Poll::Pending => break,
                 }
             }
-        }
-
-        // Periodically cleanup closed subs if the list gets too long
-        if self.subs.len() > 16 {
-            self.subs.retain(|s| !s.closed);
         }
     }
 }
@@ -241,14 +259,25 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for MptpStream<S> {
                         } else {
                             let mut slice = &sub.read_buf[1 + 8..]; // Skip MTYP+PN
                             let len = slice.get_u32() as usize;
+                            if len > MAX_DATA_FRAME_LEN {
+                                return Poll::Ready(Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!(
+                                        "MPTP data frame length {} exceeds limit {}",
+                                        len, MAX_DATA_FRAME_LEN
+                                    ),
+                                )));
+                            }
                             DATA_HEADER_LEN + len
                         }
                     }
                     MTYP_FIN => FIN_LEN,
                     MTYP_RST | MTYP_PING | MTYP_PONG => 1,
                     _ => {
-                        error!("unknown MTYP: {}", mtyp);
-                        1 // Consume 1 byte to maybe recover? Or Error?
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("unknown MPTP frame type: {:#x}", mtyp),
+                        )));
                     }
                 };
 
@@ -380,6 +409,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for MptpStream<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
 
         // Check for new sub-connections
         this.poll_new_subs(cx);
@@ -434,12 +466,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for MptpStream<S> {
             // If not full anymore, continue to write!
         }
 
+        let chunk_len = buf.len().min(MAX_WRITE_FRAME_LEN);
         let pn = this.next_pn;
         this.next_pn += 1;
 
         let frame = Frame::Data {
             pn,
-            payload: Bytes::copy_from_slice(buf),
+            payload: Bytes::copy_from_slice(&buf[..chunk_len]),
         };
 
         let mut encoded = BytesMut::new();
@@ -463,7 +496,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for MptpStream<S> {
         // Try flush immediately
         let _ = Pin::new(&mut *this).poll_flush(cx);
 
-        Poll::Ready(Ok(buf.len()))
+        Poll::Ready(Ok(chunk_len))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -657,9 +690,9 @@ mod tests {
     #[tokio::test]
     async fn test_dynamic_add() {
         let (c1, mut s1) = tokio::io::duplex(1024);
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(MAX_SUB_CONNECTIONS);
         let mut mptp = MptpStream::new_with_receiver(rx);
-        tx.send((c1, None)).unwrap();
+        tx.send((c1, None)).await.unwrap();
 
         // Write to mptp (should go to s1)
         mptp.write_all(b"hello").await.unwrap();
@@ -913,5 +946,38 @@ mod tests {
         result.unwrap();
         assert_eq!(received.len(), expected.len());
         assert!(received == expected);
+    }
+
+    #[tokio::test]
+    async fn large_writes_chunk_to_64k_and_oversize_or_unknown_frames_fail_invalid_data() {
+        // 1. A single write > 64 KiB (including ~65.8 KiB UDP datagram payloads)
+        //    is segmented into <= 64 KiB `MTYP_DATA` frames and reassembled cleanly.
+        let (c1, s1) = tokio::io::duplex(512 * 1024);
+        let mut writer = MptpStream::new(vec![c1]);
+        let mut reader = MptpStream::new(vec![s1]);
+        let large: Vec<u8> = (0..150_000u32).map(|i| (i % 251) as u8).collect();
+        writer.write_all(&large).await.unwrap();
+        writer.shutdown().await.unwrap();
+        let mut got = Vec::new();
+        reader.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, large);
+
+        // 2. Receiving an `MTYP_DATA` frame > 256 KiB fails immediately with `InvalidData`.
+        let (c2, mut s2) = tokio::io::duplex(1024);
+        let mut reader2 = MptpStream::new(vec![c2]);
+        let mut bad_data = BytesMut::new();
+        bad_data.extend_from_slice(&[MTYP_DATA]);
+        bad_data.extend_from_slice(&1u64.to_be_bytes());
+        bad_data.extend_from_slice(&((MAX_DATA_FRAME_LEN as u32) + 1).to_be_bytes());
+        s2.write_all(&bad_data).await.unwrap();
+        let err = reader2.read(&mut [0u8; 32]).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // 3. Receiving an unknown `mtyp` fails immediately with `InvalidData`.
+        let (c3, mut s3) = tokio::io::duplex(1024);
+        let mut reader3 = MptpStream::new(vec![c3]);
+        s3.write_all(&[0xfe]).await.unwrap();
+        let err = reader3.read(&mut [0u8; 32]).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

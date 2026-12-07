@@ -413,6 +413,7 @@ impl Handler {
             )
             .expect("the defaults"),
             stall_timeout,
+            handshake_timeout: options.inbound.handshake_timeout,
         });
         self
     }

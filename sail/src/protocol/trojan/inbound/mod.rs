@@ -62,8 +62,9 @@ fn build(ctx: &InboundContext<'_>) -> Result<AnyInboundHandler> {
             ));
         }
     }
-    let fallback = fallback::Fallback::new(
+    let fallback = fallback::Fallback::new_for_listen(
         ctx.tag,
+        ctx.listen,
         options.fallback,
         options.fallback_for_alpn,
         ctx.dial.default_dialer(),

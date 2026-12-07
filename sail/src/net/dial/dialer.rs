@@ -235,6 +235,29 @@ impl InboundDialer {
     pub async fn tcp(&self, host: &str, port: u16) -> io::Result<TcpStream> {
         self.dialer().tcp(&self.0.instance.dns, host, port).await
     }
+
+    /// Like [`Self::tcp`], checking every resolved address with `check`
+    /// before opening a socket (preventing self-loops and DNS-rebinding SSRF).
+    #[cfg_attr(
+        not(any(
+            feature = "inbound-anytls",
+            feature = "inbound-reality",
+            feature = "inbound-shadowtls",
+            feature = "inbound-trojan",
+            feature = "inbound-vless",
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) async fn tcp_checked(
+        &self,
+        host: &str,
+        port: u16,
+        check: impl Fn(SocketAddr) -> io::Result<()>,
+    ) -> io::Result<TcpStream> {
+        self.dialer()
+            .tcp_checked(&self.0.instance.dns, host, port, check)
+            .await
+    }
 }
 
 impl std::fmt::Debug for InboundDialer {
@@ -644,7 +667,31 @@ impl Dialer {
     /// its two families raced (Happy Eyeballs), or, with TCP Fast Open,
     /// its addresses tried one by one. A dialer with a detour has none.
     pub async fn tcp(&self, dns: &SyncDnsClient, host: &str, port: u16) -> io::Result<TcpStream> {
-        self.tcp_out(dns, host, port)
+        self.tcp_out_checked(dns, host, port, |_| Ok(()))
+            .await
+            .map(|(stream, _)| stream)
+    }
+
+    /// Like [`Self::tcp`], checking every resolved address with `check`
+    /// before opening any socket.
+    #[cfg_attr(
+        not(any(
+            feature = "inbound-anytls",
+            feature = "inbound-reality",
+            feature = "inbound-shadowtls",
+            feature = "inbound-trojan",
+            feature = "inbound-vless",
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) async fn tcp_checked(
+        &self,
+        dns: &SyncDnsClient,
+        host: &str,
+        port: u16,
+        check: impl Fn(SocketAddr) -> io::Result<()>,
+    ) -> io::Result<TcpStream> {
+        self.tcp_out_checked(dns, host, port, check)
             .await
             .map(|(stream, _)| stream)
     }
@@ -671,6 +718,16 @@ impl Dialer {
         host: &str,
         port: u16,
     ) -> io::Result<(TcpStream, Egress)> {
+        self.tcp_out_checked(dns, host, port, |_| Ok(())).await
+    }
+
+    async fn tcp_out_checked(
+        &self,
+        dns: &SyncDnsClient,
+        host: &str,
+        port: u16,
+        check: impl Fn(SocketAddr) -> io::Result<()>,
+    ) -> io::Result<(TcpStream, Egress)> {
         let SocketDialer { spec, resolve, .. } = self.socket()?;
         let addrs: Vec<SocketAddr> = Resolver::new(dns.clone(), host, port, resolve)
             .await
@@ -681,6 +738,9 @@ impl Dialer {
                 io::ErrorKind::InvalidInput,
                 "could not resolve to any address",
             ));
+        }
+        for &addr in &addrs {
+            check(addr)?;
         }
         let order = Order {
             // A Fast Open connect completes before the server answers, so

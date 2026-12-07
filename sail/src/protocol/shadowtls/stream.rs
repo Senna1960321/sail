@@ -85,7 +85,10 @@ impl<S> VerifiedStream<S> {
                 }
                 self.verify.update(&record[TAGGED_HEADER_LEN..]);
                 let tag = tag(&self.verify);
-                if tag != record[HEADER_LEN..TAGGED_HEADER_LEN] {
+                if !crate::common::secret::constant_time_eq(
+                    &tag,
+                    &record[HEADER_LEN..TAGGED_HEADER_LEN],
+                ) {
                     return Err(invalid("a data record failed its HMAC"));
                 }
                 self.verify.update(&tag);

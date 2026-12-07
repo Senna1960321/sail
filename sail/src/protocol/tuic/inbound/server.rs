@@ -91,8 +91,47 @@ impl Server {
         heartbeat: Duration,
         tuning: &crate::runtime::options::Quic,
     ) -> Result<Self> {
+        use btls::ssl::SelectCertError;
+        use foreign_types::ForeignTypeRef;
         use quinn_btls::QuicSslContext;
+        use rand::RngCore;
+        use sha2::{Digest, Sha256};
+
         crypto.ctx_mut().enable_early_data(zero_rtt);
+        if zero_rtt {
+            let mut nonce = [0u8; 32];
+            rand::rngs::OsRng.fill_bytes(&mut nonce);
+            let mut hasher = Sha256::new();
+            hasher.update(b"sail-tuic-0rtt\0");
+            hasher.update(tag.as_bytes());
+            hasher.update([0]);
+            hasher.update(nonce);
+            let early_ctx: [u8; 32] = hasher.finalize().into();
+            crate::transport::tls::configure_quic_server(&mut crypto, move |builder| {
+                builder.set_session_id_context(&early_ctx)?;
+                builder.set_select_certificate_callback(move |mut client_hello| {
+                    crate::transport::tls::guarded(
+                        || Err(SelectCertError::ERROR),
+                        || {
+                            let ssl = client_hello.ssl_mut();
+                            let ok = unsafe {
+                                btls_sys::SSL_set_quic_early_data_context(
+                                    ssl.as_ptr(),
+                                    early_ctx.as_ptr(),
+                                    early_ctx.len(),
+                                )
+                            };
+                            if ok == 1 {
+                                Ok(())
+                            } else {
+                                Err(SelectCertError::ERROR)
+                            }
+                        },
+                    )
+                });
+                Ok::<(), btls::error::ErrorStack>(())
+            })?;
+        }
         let mut server_config = server_config(crypto)?;
         server_config.transport_config(Arc::new(transport_config(
             congestion,

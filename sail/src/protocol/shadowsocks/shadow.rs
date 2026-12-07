@@ -1,4 +1,4 @@
-use std::{cmp::min, io, pin::Pin};
+use std::{cmp::min, io, pin::Pin, sync::Arc};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures::{
@@ -9,9 +9,12 @@ use rand::{rngs::StdRng, RngCore, SeedableRng};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tracing::debug;
 
-use crate::common::crypto::{
-    aead::{AeadCipher, AeadDecryptor, AeadEncryptor},
-    Cipher, Decryptor, Encryptor, SizedCipher,
+use crate::common::{
+    crypto::{
+        aead::{AeadCipher, AeadDecryptor, AeadEncryptor},
+        Cipher, Decryptor, Encryptor, SizedCipher,
+    },
+    replay::ReplayCache,
 };
 
 use super::crypto::{hkdf_sha1, kdf, ShadowsocksNonceSequence};
@@ -52,6 +55,8 @@ pub struct ShadowedStream<T> {
     read_state: ReadState,
     write_state: WriteState,
     prefix: Option<Box<[u8]>>,
+    replay: Option<Arc<ReplayCache>>,
+    pending_salt: Option<[u8; 32]>,
 }
 
 impl<T> ShadowedStream<T> {
@@ -61,17 +66,31 @@ impl<T> ShadowedStream<T> {
     }
 
     pub fn new(s: T, cipher: &str, password: &str, prefix: Option<Box<[u8]>>) -> io::Result<Self> {
+        Self::with_replay(s, cipher, password, prefix, None)
+    }
+
+    pub(crate) fn with_replay(
+        s: T,
+        cipher: &str,
+        password: &str,
+        prefix: Option<Box<[u8]>>,
+        replay: Option<Arc<ReplayCache>>,
+    ) -> io::Result<Self> {
         let cipher = AeadCipher::new(cipher)
             .map_err(|e| io::Error::other(format!("create AEAD cipher failed: {}", e)))?;
         let psk = kdf(password, cipher.key_len())
             .map_err(|e| io::Error::other(format!("derive key failed: {}", e)))?;
+        let max_prefix = cipher.key_len() / 2;
         if let Some(prefix) = prefix.as_ref() {
-            if prefix.len() > cipher.key_len() {
-                return Err(io::Error::other(format!(
-                    "prefix length exceeding cipher key length: {} > {}",
-                    prefix.len(),
-                    cipher.key_len()
-                )));
+            if prefix.len() > max_prefix {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "prefix length exceeding half of cipher salt length: {} > {}",
+                        prefix.len(),
+                        max_prefix
+                    ),
+                ));
             }
         }
         Ok(ShadowedStream {
@@ -88,6 +107,8 @@ impl<T> ShadowedStream<T> {
             read_state: ReadState::Salt,
             write_state: WriteState::WaitingSalt,
             prefix,
+            replay,
+            pending_salt: None,
         })
     }
 }
@@ -186,6 +207,10 @@ where
                 ReadState::Salt => {
                     // read salt and create decryptor
                     let salt = me.read_buf.split_to(need);
+                    let mut salt_key = [0u8; 32];
+                    let copy_len = salt.len().min(salt_key.len());
+                    salt_key[..copy_len].copy_from_slice(&salt[..copy_len]);
+                    me.pending_salt = Some(salt_key);
                     let key = hkdf_sha1(
                         &me.psk,
                         &salt,
@@ -203,7 +228,23 @@ where
                     let mut length = me.read_buf.split_to(need);
                     let dec = me.dec.as_mut().expect("the salt state sets the decryptor");
                     dec.decrypt(&mut length).map_err(|_| crypto_err())?;
+                    if let Some(salt_key) = me.pending_salt.take() {
+                        if let Some(replay) = me.replay.as_ref() {
+                            if !replay.check_and_insert(salt_key, None) {
+                                return Poll::Ready(Err(io::Error::new(
+                                    io::ErrorKind::PermissionDenied,
+                                    "shadowsocks: replayed salt",
+                                )));
+                            }
+                        }
+                    }
                     let payload_len = u16::from_be_bytes([length[0], length[1]]) as usize;
+                    if !(1..=MAX_CHUNK).contains(&payload_len) {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("shadowsocks: invalid chunk length {}", payload_len),
+                        )));
+                    }
                     me.read_state = ReadState::Data(payload_len);
                 }
                 ReadState::Data(n) => {
@@ -436,6 +477,7 @@ impl ShadowedDatagram {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
     fn test_datagram_round_trip() {
@@ -447,5 +489,97 @@ mod tests {
         assert_eq!(sealed.len(), 16 + 12 + 16);
         let opened = datagram.decrypt(BytesMut::from(&sealed[..])).unwrap();
         assert_eq!(&opened[..], b"hello, world");
+    }
+
+    #[test]
+    fn prefix_is_capped_at_half_salt_length_for_outline_compatibility() {
+        // 32-byte salt ciphers accept up to 16-byte Outline prefixes.
+        for cipher in ["chacha20-ietf-poly1305", "aes-256-gcm"] {
+            assert!(ShadowedStream::new(
+                tokio::io::empty(),
+                cipher,
+                "pw",
+                Some(vec![0x16; 16].into_boxed_slice()),
+            )
+            .is_ok());
+            assert!(ShadowedStream::new(
+                tokio::io::empty(),
+                cipher,
+                "pw",
+                Some(vec![0x16; 17].into_boxed_slice()),
+            )
+            .is_err());
+        }
+        // 16-byte salt cipher accepts up to 8-byte prefix.
+        assert!(ShadowedStream::new(
+            tokio::io::empty(),
+            "aes-128-gcm",
+            "pw",
+            Some(vec![0x16; 8].into_boxed_slice()),
+        )
+        .is_ok());
+        assert!(ShadowedStream::new(
+            tokio::io::empty(),
+            "aes-128-gcm",
+            "pw",
+            Some(vec![0x16; 9].into_boxed_slice()),
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn tcp_salt_replay_and_invalid_chunk_lengths_are_rejected() {
+        let replay = Arc::new(ReplayCache::new());
+        let mut wire = Vec::new();
+        {
+            let mut writer = ShadowedStream::new(&mut wire, "aes-256-gcm", "pw", None).unwrap();
+            writer.write_all(b"ping").await.unwrap();
+            writer.flush().await.unwrap();
+        }
+
+        // Unauthenticated garbage with the same salt does not pollute the replay cache.
+        let mut corrupted = wire.clone();
+        corrupted[32] ^= 0xff;
+        let mut bad_reader = ShadowedStream::with_replay(
+            &corrupted[..],
+            "aes-256-gcm",
+            "pw",
+            None,
+            Some(replay.clone()),
+        )
+        .unwrap();
+        let mut out = [0u8; 4];
+        assert!(bad_reader.read_exact(&mut out).await.is_err());
+
+        // Authentic stream opens once.
+        let mut ok_reader =
+            ShadowedStream::with_replay(&wire[..], "aes-256-gcm", "pw", None, Some(replay.clone()))
+                .unwrap();
+        ok_reader.read_exact(&mut out).await.unwrap();
+        assert_eq!(&out, b"ping");
+
+        // Replaying the same salt is rejected.
+        let mut replayed =
+            ShadowedStream::with_replay(&wire[..], "aes-256-gcm", "pw", None, Some(replay))
+                .unwrap();
+        let err = replayed.read_exact(&mut out).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        // Forged chunk lengths 0 and > 0x3fff are rejected.
+        let cipher = AeadCipher::new("aes-128-gcm").unwrap();
+        let psk = kdf("pw", cipher.key_len()).unwrap();
+        for bad_len in [0u16, 0x4000u16, 0xffffu16] {
+            let salt = [0x42u8; 16];
+            let key = hkdf_sha1(&psk, &salt, b"ss-subkey".to_vec(), cipher.key_len()).unwrap();
+            let nonce = ShadowsocksNonceSequence::new(cipher.nonce_len());
+            let mut enc = cipher.encryptor(&key, nonce).unwrap();
+            let mut frame = BytesMut::from(&salt[..]);
+            let mut len_block = BytesMut::from(&bad_len.to_be_bytes()[..]);
+            enc.encrypt(&mut len_block).unwrap();
+            frame.unsplit(len_block);
+            let mut reader = ShadowedStream::new(&frame[..], "aes-128-gcm", "pw", None).unwrap();
+            let err = reader.read(&mut out).await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        }
     }
 }

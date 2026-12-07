@@ -220,6 +220,7 @@ fn build(ctx: &InboundContext<'_>) -> Result<AnyInboundHandler> {
                 ctx.env.options.profile,
             )?,
             stall_timeout: crate::transport::muxcore::Tuning::from(&ctx.env.options).stall_timeout,
+            handshake_timeout: ctx.env.options.inbound.handshake_timeout,
         }),
         false => None,
     };

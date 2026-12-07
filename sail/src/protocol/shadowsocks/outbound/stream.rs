@@ -1,13 +1,18 @@
 use std::io;
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use bytes::BufMut;
 use bytes::BytesMut;
 use tokio::io::AsyncWriteExt;
 
 use super::shadow::ShadowedStream;
-use crate::{adapter::*, net::*, session::*};
+use crate::{
+    adapter::*,
+    common::crypto::{aead::AeadCipher, SizedCipher},
+    net::*,
+    session::*,
+};
 
 pub struct Handler {
     pub address: String,
@@ -27,11 +32,22 @@ impl Handler {
         prefix: Option<String>,
         dialer: Dialer,
     ) -> Result<Self> {
-        let prefix = prefix
-            .as_ref()
-            .map(|x| percent_encoding::percent_decode(x.as_bytes()).decode_utf8())
-            .transpose()?
-            .map(|x| x.to_string().into_bytes().into_boxed_slice());
+        let aead = AeadCipher::new(&cipher)?;
+        let max_prefix = aead.key_len() / 2;
+        let prefix = match prefix.as_deref() {
+            None => None,
+            Some(raw) => {
+                let decoded: Vec<u8> = percent_encoding::percent_decode_str(raw).collect();
+                if decoded.len() > max_prefix {
+                    return Err(anyhow!(
+                        "prefix length ({}) exceeds half of cipher salt length ({})",
+                        decoded.len(),
+                        max_prefix
+                    ));
+                }
+                Some(decoded.into_boxed_slice())
+            }
+        };
         Ok(Self {
             address,
             port,

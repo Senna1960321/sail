@@ -1,10 +1,11 @@
-use std::{io, pin::Pin, time::Duration};
+use std::{future::Future, io, pin::Pin, time::Duration};
 
 use futures::stream::{FuturesUnordered, Stream};
 use futures::{
     future::BoxFuture,
     task::{Context, Poll},
 };
+use tokio::time::{sleep_until, Instant, Sleep};
 use tracing::debug;
 
 use crate::adapter::*;
@@ -43,11 +44,16 @@ impl From<&crate::runtime::options::Inbound> for Accept {
 }
 
 pub struct Incoming {
-    incoming: AnyIncomingTransport,
+    incoming: Option<AnyIncomingTransport>,
     actors: Vec<AnyInboundHandler>,
     accept: Accept,
     pending: FuturesUnordered<BoxFuture<'static, io::Result<AnyBaseInboundTransport>>>,
     state: State,
+    /// True once at least one stream has completed the post-carrier `actors`
+    /// authentication chain (or when there are no post-carrier actors).
+    authenticated: bool,
+    first_auth_deadline: Option<Instant>,
+    first_auth_timer: Option<Pin<Box<Sleep>>>,
 }
 
 impl Incoming {
@@ -56,12 +62,18 @@ impl Incoming {
         actors: Vec<AnyInboundHandler>,
         accept: Accept,
     ) -> Self {
+        let authenticated = actors.is_empty();
+        let first_auth_deadline =
+            (!authenticated).then(|| Instant::now() + accept.handshake_timeout);
         Incoming {
-            incoming,
+            incoming: Some(incoming),
             actors,
             accept,
             pending: FuturesUnordered::new(),
             state: State::Running,
+            authenticated,
+            first_auth_deadline,
+            first_auth_timer: None,
         }
     }
 }
@@ -92,7 +104,11 @@ impl Stream for Incoming {
 
         loop {
             while matches!(self.state, State::Running) && self.pending.len() < max_concurrency {
-                match Stream::poll_next(Pin::new(&mut self.incoming), cx) {
+                let Some(incoming) = self.incoming.as_mut() else {
+                    self.state = State::Closed;
+                    break;
+                };
+                match Stream::poll_next(Pin::new(incoming), cx) {
                     Poll::Ready(Some(transport)) => {
                         let actors = self.actors.clone();
                         self.pending.push(Box::pin(run_actors(
@@ -103,6 +119,7 @@ impl Stream for Incoming {
                     }
                     Poll::Ready(None) => {
                         self.state = State::Closed;
+                        self.incoming = None;
                         break;
                     }
                     Poll::Pending => break,
@@ -111,6 +128,11 @@ impl Stream for Incoming {
 
             match Stream::poll_next(Pin::new(&mut self.pending), cx) {
                 Poll::Ready(Some(Ok(transport))) => {
+                    if !self.authenticated {
+                        self.authenticated = true;
+                        self.first_auth_deadline = None;
+                        self.first_auth_timer = None;
+                    }
                     return Poll::Ready(Some(transport));
                 }
                 Poll::Ready(Some(Err(e))) => {
@@ -123,6 +145,25 @@ impl Stream for Incoming {
                 Poll::Ready(None) | Poll::Pending => {
                     if matches!(self.state, State::Closed) && self.pending.is_empty() {
                         return Poll::Ready(None);
+                    }
+                    if !self.authenticated {
+                        if let Some(deadline) = self.first_auth_deadline {
+                            let timer = self
+                                .first_auth_timer
+                                .get_or_insert_with(|| Box::pin(sleep_until(deadline)));
+                            if timer.as_mut().poll(cx).is_ready() {
+                                debug!(
+                                    "chain inbound closed unauthenticated multiplexed carrier after {:?}",
+                                    handshake_timeout
+                                );
+                                self.state = State::Closed;
+                                self.first_auth_deadline = None;
+                                self.first_auth_timer = None;
+                                self.pending.clear();
+                                self.incoming = None;
+                                return Poll::Ready(None);
+                            }
+                        }
                     }
                     return Poll::Pending;
                 }
@@ -207,5 +248,74 @@ mod tests {
             }
             _ => panic!("expected stream transport"),
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn incoming_closes_carrier_if_no_stream_authenticates_before_timeout_and_keeps_authenticated(
+    ) {
+        let actor: AnyInboundHandler = Arc::new(InboundHandlerImpl::new(
+            "mock".to_string(),
+            Some(Arc::new(DelayByStreamIdHandler)),
+            None,
+        ));
+        let accept = Accept {
+            concurrency: 4,
+            handshake_timeout: Duration::from_secs(5),
+        };
+
+        // 1. A carrier that never opens an authenticated stream ends at `handshake_timeout`
+        //    and drops its inner stream immediately.
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<AnyBaseInboundTransport>();
+        let idle_stream = futures::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        let mut unauthed =
+            Incoming::new(Box::new(Box::pin(idle_stream)), vec![actor.clone()], accept);
+        let polled = tokio::spawn(async move { unauthed.next().await });
+        tokio::task::yield_now().await;
+        assert!(!tx.is_closed());
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert!(polled.await.unwrap().is_none());
+        assert!(
+            tx.is_closed(),
+            "underlying carrier must be dropped on pre-auth timeout"
+        );
+
+        // 2. Once the first stream authenticates, the carrier survives arbitrarily long idle periods.
+        let (tx2, rx2) = tokio::sync::mpsc::unbounded_channel::<AnyBaseInboundTransport>();
+        let live_stream = futures::stream::unfold(rx2, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        let mut authed = Incoming::new(Box::new(Box::pin(live_stream)), vec![actor], accept);
+        let (s1, _) = duplex(64);
+        tx2.send(AnyBaseInboundTransport::Stream(
+            Box::new(s1),
+            Session {
+                stream_id: Some(StreamId::U64(3)),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        assert!(authed.next().await.is_some());
+
+        let wait_second = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(120)).await;
+            let (s2, _) = duplex(64);
+            tx2.send(AnyBaseInboundTransport::Stream(
+                Box::new(s2),
+                Session {
+                    stream_id: Some(StreamId::U64(4)),
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+            tx2
+        });
+        let second = authed.next().await;
+        assert!(
+            second.is_some(),
+            "authenticated carrier must not be killed by first-auth deadline"
+        );
+        let _ = wait_second.await;
     }
 }

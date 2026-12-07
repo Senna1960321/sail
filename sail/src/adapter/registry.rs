@@ -835,6 +835,9 @@ pub struct InboundContext<'a> {
     pub tag: &'a str,
     /// Its `type`.
     pub protocol: &'a str,
+    /// Its bound `(listen, listen_port)`, when `listen_port` is configured and
+    /// `listen` (defaulting to `127.0.0.1`) parses as an IP address.
+    pub listen: Option<std::net::SocketAddr>,
     pub options: &'a Options,
     /// The instance's tuning and host.
     pub env: &'a RuntimeEnv,
@@ -875,6 +878,12 @@ pub(crate) struct InboundState {
     #[cfg(feature = "inbound-vmess")]
     pub(crate) vmess_replay:
         std::sync::OnceLock<std::sync::Arc<crate::protocol::vmess::inbound::ReplayFilter>>,
+    #[cfg(feature = "inbound-reality")]
+    pub(crate) reality_replay:
+        std::sync::OnceLock<std::sync::Arc<crate::common::replay::ReplayCache>>,
+    #[cfg(feature = "inbound-shadowtls")]
+    pub(crate) shadowtls_replay:
+        std::sync::OnceLock<std::sync::Arc<crate::common::replay::ReplayCache>>,
     /// The certificate `tls.self_signed` serves, kept across the reloads
     /// that rebuild the inbound in place: a reload drops the state of an
     /// inbound it replaces, and one built anew makes another.
@@ -970,9 +979,19 @@ pub(crate) fn build_inbounds(
         &existing,
         |(inbound, factory, options, blocks), deps| {
             dependencies.insert(inbound.tag.clone(), deps);
+            let listen = inbound.listen_port.and_then(|port| {
+                inbound
+                    .listen
+                    .as_deref()
+                    .unwrap_or("127.0.0.1")
+                    .parse::<std::net::IpAddr>()
+                    .ok()
+                    .map(|ip| std::net::SocketAddr::new(ip, port))
+            });
             let ctx = InboundContext {
                 tag: &inbound.tag,
                 protocol: &inbound.protocol,
+                listen,
                 options: &options,
                 env,
                 dial,

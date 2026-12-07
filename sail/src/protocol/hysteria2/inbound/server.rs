@@ -346,7 +346,10 @@ impl ConnState {
                 return self.authenticated(user.clone(), &fields, send).await;
             }
         }
-        self.server.masquerade.serve(fields, send, recv).await
+        self.server
+            .masquerade
+            .serve(fields, send, recv, handshake)
+            .await
     }
 
     /// Answers a good authentication, and makes the connection a proxy

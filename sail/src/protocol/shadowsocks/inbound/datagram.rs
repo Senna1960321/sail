@@ -254,6 +254,7 @@ mod tests {
             cipher: "aes-128-gcm".into(),
             password: "old".into(),
             datagram: shadow::ShadowedDatagram::new("aes-128-gcm", "old").unwrap(),
+            salts: Default::default(),
         });
         let address = SocketAddr::from(([127, 0, 0, 1], 12345));
         let mut source = DatagramSource::new(address, None);
@@ -305,6 +306,7 @@ mod tests {
             cipher: "aes-128-gcm".into(),
             password: "old".into(),
             datagram: shadow::ShadowedDatagram::new("aes-128-gcm", "old").unwrap(),
+            salts: Default::default(),
         });
         for port in 1..=MAX_SESSIONS as u16 {
             sessions

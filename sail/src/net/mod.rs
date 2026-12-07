@@ -29,6 +29,7 @@ pub mod network;
 pub mod relay;
 pub mod resolver;
 pub mod send_buffer;
+pub(crate) mod target_guard;
 
 pub use datagram::*;
 pub use dial::{DialDefaults, Dialer, InboundDialer, InstanceDial, SharedDialDefaults};

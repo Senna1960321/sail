@@ -5,4 +5,5 @@ pub mod crypto;
 pub mod name_filter;
 pub mod path;
 pub mod redact;
+pub mod replay;
 pub mod secret;

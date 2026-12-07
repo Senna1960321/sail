@@ -116,8 +116,9 @@ fn build(ctx: &InboundContext<'_>) -> Result<AnyInboundHandler> {
             .map_err(|e| anyhow!("[{}] inbound: padding_scheme: {}", tag, e))?,
         None => PaddingScheme::default_scheme(),
     };
-    let fallback = Fallback::new(
+    let fallback = Fallback::new_for_listen(
         tag,
+        ctx.listen,
         options.fallback,
         options.fallback_for_alpn,
         ctx.dial.default_dialer(),

@@ -54,5 +54,5 @@ bench = false
 btls = { git = "https://github.com/peakpassvpn/btls.git", rev = "fd5a6885388bb3a05ef4ec14ae1a920a31f0f8b5" }
 btls-sys = { git = "https://github.com/peakpassvpn/btls.git", rev = "fd5a6885388bb3a05ef4ec14ae1a920a31f0f8b5" }
 # One revision for both; FORK.md there says what each carries.
-quinn = { git = "https://github.com/peakpassvpn/quinn.git", rev = "67825e940db0e6e2734abc59ff553d1f8b1608ab" }
-quinn-proto = { git = "https://github.com/peakpassvpn/quinn.git", rev = "67825e940db0e6e2734abc59ff553d1f8b1608ab" }
+quinn = { git = "https://github.com/peakpassvpn/quinn.git", rev = "9cd83d327a3b28c3aa7926e625f98f7a7148bd4e" }
+quinn-proto = { git = "https://github.com/peakpassvpn/quinn.git", rev = "9cd83d327a3b28c3aa7926e625f98f7a7148bd4e" }

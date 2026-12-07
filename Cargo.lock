@@ -2314,7 +2314,7 @@ checksum = "33cb294fe86a74cbcf50d4445b37da762029549ebeea341421c7c70370f86cac"
 [[package]]
 name = "quinn"
 version = "0.11.12"
-source = "git+https://github.com/peakpassvpn/quinn.git?rev=67825e940db0e6e2734abc59ff553d1f8b1608ab#67825e940db0e6e2734abc59ff553d1f8b1608ab"
+source = "git+https://github.com/peakpassvpn/quinn.git?rev=9cd83d327a3b28c3aa7926e625f98f7a7148bd4e#9cd83d327a3b28c3aa7926e625f98f7a7148bd4e"
 dependencies = [
  "bytes",
  "cfg_aliases",
@@ -2333,7 +2333,7 @@ dependencies = [
 [[package]]
 name = "quinn-btls"
 version = "0.1.0"
-source = "git+https://github.com/peakpassvpn/quinn-btls.git?rev=033c36490a8643ae5e114585851c83d92394a90e#033c36490a8643ae5e114585851c83d92394a90e"
+source = "git+https://github.com/peakpassvpn/quinn-btls.git?rev=c59381ff58da503f36d4b8c58c62eaa024cf0602#c59381ff58da503f36d4b8c58c62eaa024cf0602"
 dependencies = [
  "btls",
  "btls-sys",
@@ -2350,7 +2350,7 @@ dependencies = [
 [[package]]
 name = "quinn-proto"
 version = "0.11.19"
-source = "git+https://github.com/peakpassvpn/quinn.git?rev=67825e940db0e6e2734abc59ff553d1f8b1608ab#67825e940db0e6e2734abc59ff553d1f8b1608ab"
+source = "git+https://github.com/peakpassvpn/quinn.git?rev=9cd83d327a3b28c3aa7926e625f98f7a7148bd4e#9cd83d327a3b28c3aa7926e625f98f7a7148bd4e"
 dependencies = [
  "bytes",
  "getrandom 0.4.3",
@@ -2370,14 +2370,14 @@ dependencies = [
 [[package]]
 name = "quinn-udp"
 version = "0.5.16"
-source = "git+https://github.com/peakpassvpn/quinn.git?rev=67825e940db0e6e2734abc59ff553d1f8b1608ab#67825e940db0e6e2734abc59ff553d1f8b1608ab"
+source = "git+https://github.com/peakpassvpn/quinn.git?rev=9cd83d327a3b28c3aa7926e625f98f7a7148bd4e#9cd83d327a3b28c3aa7926e625f98f7a7148bd4e"
 dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
  "socket2 0.5.10",
  "tracing",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

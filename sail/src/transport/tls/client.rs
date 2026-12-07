@@ -257,7 +257,7 @@ pub(crate) fn bundled_root_certs() -> Result<&'static [X509]> {
         .map_err(|e| anyhow!("load root certificates failed: {}", e))
 }
 
-fn trust_store(certificate: &str) -> Result<X509Store> {
+pub(crate) fn trust_store(certificate: &str) -> Result<X509Store> {
     let mut store = X509StoreBuilder::new()?;
     for cert in load_certificates(certificate)? {
         store.add_cert(cert)?;

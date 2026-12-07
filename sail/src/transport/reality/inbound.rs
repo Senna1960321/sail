@@ -53,8 +53,9 @@
 use std::collections::HashSet;
 use std::ffi::CStr;
 use std::io;
+use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -126,9 +127,11 @@ pub struct Handler {
     short_ids: HashSet<[u8; 8]>,
     max_time_difference: Option<Duration>,
     handshake: (String, u16),
+    listen: Option<SocketAddr>,
     dialer: InboundDialer,
     /// How a client that is not ours is relayed to the handshake server.
     relay: crate::runtime::options::Relay,
+    replay: Arc<crate::common::replay::ReplayCache>,
     pub(crate) timeouts: Timeouts,
     context: SslContext,
     key: PKey<Private>,
@@ -310,14 +313,32 @@ impl Handler {
             short_ids,
             max_time_difference,
             handshake,
+            listen: None,
             dialer,
             relay,
+            replay: Arc::new(crate::common::replay::ReplayCache::new()),
             timeouts: Timeouts::default(),
             context: builder.build(),
             key,
             public_key,
             certificate,
         })
+    }
+
+    pub(crate) fn with_replay(mut self, replay: Arc<crate::common::replay::ReplayCache>) -> Self {
+        self.replay = replay;
+        self
+    }
+
+    pub(crate) fn with_listen(mut self, listen: Option<SocketAddr>) -> Result<Self> {
+        crate::net::target_guard::check_not_self_listen(
+            listen,
+            "handshake",
+            &self.handshake.0,
+            self.handshake.1,
+        )?;
+        self.listen = listen;
+        Ok(self)
     }
 
     /// The key a client authenticated with, if it did.
@@ -340,6 +361,15 @@ impl Handler {
             if now.abs_diff(time) > max.as_secs() {
                 return None;
             }
+        }
+        let session_id: [u8; 32] = hello
+            .message
+            .get(SESSION_ID..SESSION_ID + 32)?
+            .try_into()
+            .ok()?;
+        let ttl = self.max_time_difference.map(|d| d.saturating_mul(2));
+        if !self.replay.check_and_insert(session_id, ttl) {
+            return None;
         }
         Some(auth_key.0)
     }
@@ -407,9 +437,14 @@ impl Handler {
     }
 
     /// A TCP connection to the handshake server.
-    async fn dial_target(&self) -> io::Result<TcpStream> {
+    async fn dial_target(&self, local_addr: SocketAddr) -> io::Result<TcpStream> {
         let (host, port) = (self.handshake.0.as_str(), self.handshake.1);
-        self.dialer.tcp(host, port).await
+        let listen = self.listen;
+        self.dialer
+            .tcp_checked(host, port, move |addr| {
+                crate::net::target_guard::check_resolved_target(addr, local_addr, listen, false)
+            })
+            .await
     }
 
     /// Relays the client to the handshake server until a whole ClientHello
@@ -833,7 +868,7 @@ impl InboundStreamHandler for Handler {
         mut stream: AnyStream,
     ) -> io::Result<AnyInboundTransport> {
         tracing::trace!("handling inbound stream");
-        let mut target = self.dial_target().await.map_err(|e| {
+        let mut target = self.dial_target(sess.local_addr).await.map_err(|e| {
             io::Error::other(format!(
                 "reality: dial the handshake server {}:{}: {}",
                 self.handshake.0, self.handshake.1, e
@@ -953,7 +988,10 @@ mod tests {
         let site = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = site.local_addr().unwrap().port();
         let server = server_dialling(None, port, dial.default_dialer());
-        let (dialled, accepted) = tokio::join!(server.dial_target(), site.accept());
+        let (dialled, accepted) = tokio::join!(
+            server.dial_target(SocketAddr::from(([0, 0, 0, 0], 0))),
+            site.accept()
+        );
         dialled.unwrap();
         accepted.unwrap();
         assert_eq!(protected.count(), 1);
@@ -1571,5 +1609,80 @@ mod tests {
         let (port, served) = serve(Arc::new(server_to(None, target_port))).await;
         assert!(connect(port, Fingerprint::Chrome).await.is_err());
         assert!(served.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn test_replayed_client_hello_is_relayed_to_handshake_server() {
+        let answer = |sid: &[u8]| fake::reply(sid, 0x1301, X25519, &[3000]);
+        let (target_port, _target1) = handshake_server(answer).await;
+        let handler = Arc::new(server_to(None, target_port));
+
+        // Capture a real authenticated ClientHello wire payload.
+        let mut conn = client(Fingerprint::Chrome, "ab12", "www.example.com");
+        let wire = written(&mut conn);
+        let Scan::Hello(message) = scan_client_hello(&wire) else {
+            panic!("no ClientHello");
+        };
+
+        // First connection with this ClientHello succeeds.
+        let (port1, served1) = serve(handler.clone()).await;
+        let mut tcp1 = TcpStream::connect(("127.0.0.1", port1)).await.unwrap();
+        tcp1.write_all(&wire).await.unwrap();
+        let mut stream1 = TlsStream::new(conn, tcp1, None);
+        tokio::time::timeout(Duration::from_secs(10), stream1.handshake())
+            .await
+            .unwrap()
+            .unwrap();
+        stream1.write_all(b"ping").await.unwrap();
+        stream1.flush().await.unwrap();
+        let mut echo = [0u8; 4];
+        stream1.read_exact(&mut echo).await.unwrap();
+        assert_eq!(&echo, b"ping");
+        served1.await.unwrap().unwrap();
+        drop(stream1);
+
+        // Replaying the exact same ClientHello is rejected and silently relayed
+        // to the handshake server, whose raw flight reaches the client verbatim.
+        let (target_port2, target2) = handshake_server(answer).await;
+        let mut replay_handler = server_to(None, target_port2);
+        replay_handler.replay = handler.replay.clone();
+        let (port2, served2) = serve(Arc::new(replay_handler)).await;
+
+        let mut tcp2 = TcpStream::connect(("127.0.0.1", port2)).await.unwrap();
+        tcp2.write_all(&wire).await.unwrap();
+        let expected = answer(&message[SESSION_ID..SESSION_ID + 32]);
+        let mut got = vec![0u8; expected.len()];
+        tokio::time::timeout(Duration::from_secs(5), tcp2.read_exact(&mut got))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, expected);
+        assert!(served2.await.unwrap().is_err());
+        drop(tcp2);
+        assert!(target2.await.unwrap().starts_with(&wire));
+    }
+
+    #[test]
+    fn test_self_loop_handshake_is_rejected() {
+        let listen: SocketAddr = "127.0.0.1:8443".parse().unwrap();
+        assert!(server_to(None, 8443).with_listen(Some(listen)).is_err());
+        let wildcard_listen: SocketAddr = "0.0.0.0:8443".parse().unwrap();
+        assert!(server_to(None, 8443)
+            .with_listen(Some(wildcard_listen))
+            .is_err());
+        // Different port or external IP on the same port is allowed statically.
+        assert!(server_to(None, 9443).with_listen(Some(listen)).is_ok());
+        let (private, _) = keys();
+        let external = Handler::new(
+            vec!["www.example.com".to_string()],
+            &hex::encode(private),
+            &["ab12".to_string()],
+            None,
+            ("1.1.1.1".to_string(), 8443),
+            crate::net::InstanceDial::default().default_dialer(),
+            crate::runtime::options::Relay::default(),
+        )
+        .unwrap();
+        assert!(external.with_listen(Some(wildcard_listen)).is_ok());
     }
 }

@@ -450,9 +450,50 @@ impl CertificateCompressor for Zlib {
     where
         W: Write,
     {
-        let data = miniz_oxide::inflate::decompress_to_vec_zlib(input)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{:?}", e)))?;
-        output.write_all(&data)
+        use miniz_oxide::inflate::stream::{inflate, InflateState};
+        use miniz_oxide::{DataFormat, MZError, MZFlush, MZStatus};
+
+        let mut state = InflateState::new_boxed(DataFormat::Zlib);
+        let mut buf = [0u8; 4096];
+        let mut in_pos = 0;
+        loop {
+            let res = inflate(&mut state, &input[in_pos..], &mut buf, MZFlush::None);
+            in_pos += res.bytes_consumed;
+            if res.bytes_written > 0 {
+                output.write_all(&buf[..res.bytes_written])?;
+            }
+            match res.status {
+                Ok(MZStatus::StreamEnd) => {
+                    if in_pos != input.len() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "trailing bytes after zlib certificate",
+                        ));
+                    }
+                    return Ok(());
+                }
+                Ok(MZStatus::Ok) | Err(MZError::Buf) => {
+                    if res.bytes_consumed == 0 && res.bytes_written == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "incomplete zlib certificate",
+                        ));
+                    }
+                }
+                Ok(MZStatus::NeedDict) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "zlib certificate requires preset dictionary",
+                    ));
+                }
+                Err(err) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("zlib certificate decompression failed: {:?}", err),
+                    ));
+                }
+            }
+        }
     }
 }
 
@@ -518,5 +559,42 @@ mod zstd_tests {
         assert!(zstd_decoder(&zstd_header(13)).is_ok());
         let refused = zstd_decoder(&zstd_header(14)).err().unwrap();
         assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn zlib_streams_within_output_cursor_and_aborts_on_write_zero_or_trailing_bytes() {
+        let plain: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
+        let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 6);
+
+        let mut exact = vec![0u8; plain.len()];
+        let mut cursor = io::Cursor::new(&mut exact[..]);
+        Zlib.decompress(&compressed, &mut cursor).unwrap();
+        assert_eq!(cursor.position() as usize, plain.len());
+        assert_eq!(exact, plain);
+
+        // A large expansion stops immediately at the caller's bounded Cursor.
+        let bomb_plain = vec![0u8; 4 << 20];
+        let bomb = miniz_oxide::deflate::compress_to_vec_zlib(&bomb_plain, 9);
+        let mut bounded = vec![0u8; 8192];
+        let mut bounded_cursor = io::Cursor::new(&mut bounded[..]);
+        let err = Zlib.decompress(&bomb, &mut bounded_cursor).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+
+        // Trailing bytes and truncated streams are rejected.
+        let mut with_trailing = compressed.clone();
+        with_trailing.push(0x99);
+        let mut out = vec![0u8; plain.len() + 64];
+        let err = Zlib
+            .decompress(&with_trailing, &mut io::Cursor::new(&mut out[..]))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let err = Zlib
+            .decompress(
+                &compressed[..compressed.len() / 2],
+                &mut io::Cursor::new(&mut out[..]),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

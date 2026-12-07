@@ -94,10 +94,19 @@ fn refuse(mut respond: SendResponse<Bytes>, status: StatusCode) {
     let _ = respond.send_response(response, true);
 }
 
+struct AbortOnDrop(futures::future::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// The calls of one connection, as the inbound takes them.
 struct Incoming {
     sess: Session,
     calls: mpsc::Receiver<(GunStream, u32)>,
+    _abort: AbortOnDrop,
 }
 
 impl Stream for Incoming {
@@ -182,12 +191,13 @@ impl InboundStreamHandler for Handler {
                 interval,
                 self.ping_timeout,
                 super::super::quiet(received),
-                abort,
+                abort.clone(),
             );
         }
         Ok(InboundTransport::Incoming(Box::new(Incoming {
             sess,
             calls,
+            _abort: AbortOnDrop(abort),
         })))
     }
 }

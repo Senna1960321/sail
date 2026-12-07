@@ -259,9 +259,10 @@ impl MuxSession {
         let session_id = random_u16();
         trace!("new mux acceptor {}", session_id);
         MuxAcceptor {
-            _session: session,
             // A server's session always has somewhere to put streams.
             accept: accept.unwrap_or_else(|| mpsc::unbounded_channel().1),
+            session,
+            yielded_any: false,
         }
     }
 }
@@ -329,16 +330,32 @@ impl MuxConnector {
 }
 
 /// The streams a client opens on a server's session. Dropping it takes no
-/// more; those taken go on.
+/// more; those taken go on, while a session that never yielded any stream is
+/// closed immediately.
 pub struct MuxAcceptor {
-    _session: muxcore::Session,
     accept: mpsc::UnboundedReceiver<MuxStream>,
+    session: muxcore::Session,
+    yielded_any: bool,
+}
+
+impl Drop for MuxAcceptor {
+    fn drop(&mut self) {
+        self.accept.close();
+        while self.accept.try_recv().is_ok() {}
+        if !self.yielded_any {
+            self.session.close();
+        }
+    }
 }
 
 impl Stream for MuxAcceptor {
     type Item = MuxStream;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.accept.poll_recv(cx)
+        let next = self.accept.poll_recv(cx);
+        if matches!(&next, Poll::Ready(Some(_))) {
+            self.yielded_any = true;
+        }
+        next
     }
 }

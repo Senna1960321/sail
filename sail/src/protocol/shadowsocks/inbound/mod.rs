@@ -21,6 +21,7 @@ pub(crate) struct LegacyResources {
     cipher: String,
     password: String,
     datagram: shadow::ShadowedDatagram,
+    salts: Arc<crate::common::replay::ReplayCache>,
 }
 pub use stream::Handler as StreamHandler;
 
@@ -71,10 +72,15 @@ fn build(ctx: &InboundContext<'_>) -> Result<AnyInboundHandler> {
             ctx.tag
         ));
     }
+    let previous = ctx.state.shadowsocks_legacy.get().map(|r| r.load());
+    let salts = previous
+        .map(|r| r.salts.clone())
+        .unwrap_or_else(|| Arc::new(crate::common::replay::ReplayCache::new()));
     let candidate = Arc::new(LegacyResources {
         datagram: shadow::ShadowedDatagram::new(&options.method, &options.password)?,
         cipher: options.method,
         password: options.password,
+        salts,
     });
     let resource = ctx.resource(&ctx.state.shadowsocks_legacy, candidate);
     let stream = Arc::new(stream::ReloadableStream(resource.clone()));
@@ -248,5 +254,80 @@ mod tests {
             .check_and_insert(&[7; 16])
             .is_err());
         assert!(first.config.salts.check_and_insert(&[7; 16]).is_err());
+    }
+
+    #[tokio::test]
+    async fn legacy_tcp_replay_drains_via_refuse_without_immediate_close() {
+        use crate::common::replay::ReplayCache;
+        use crate::session::{Session, SocksAddr, SocksAddrWireType};
+        use bytes::BytesMut;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let salts = Arc::new(ReplayCache::new());
+        let mut wire = Vec::new();
+        {
+            let mut client =
+                shadow::ShadowedStream::new(&mut wire, "chacha20-ietf-poly1305", "pw", None)
+                    .unwrap();
+            let mut req = BytesMut::new();
+            SocksAddr::try_from(("example.com", 443))
+                .unwrap()
+                .write_buf(&mut req, SocksAddrWireType::PortLast);
+            req.extend_from_slice(b"hello");
+            client.write_all(&req).await.unwrap();
+            client.flush().await.unwrap();
+        }
+
+        // First connection succeeds.
+        let (mut c1, s1) = tokio::io::duplex(4096);
+        c1.write_all(&wire).await.unwrap();
+        let transport = stream::handle_with_salts(
+            Session::default(),
+            Box::new(s1),
+            "chacha20-ietf-poly1305",
+            "pw",
+            Some(salts.clone()),
+        )
+        .await
+        .unwrap();
+        let crate::adapter::InboundTransport::Stream(mut accepted, sess) = transport else {
+            panic!("expected stream");
+        };
+        assert_eq!(sess.destination.port(), 443);
+        let mut payload = [0u8; 5];
+        accepted.read_exact(&mut payload).await.unwrap();
+        assert_eq!(&payload, b"hello");
+
+        // Replayed connection enters `refuse(...)` drain instead of closing immediately:
+        // `handle_with_salts` stays pending while the client keeps the stream open, and
+        // returns PermissionDenied once the client finishes sending trailing bytes.
+        let (mut c2, s2) = tokio::io::duplex(4096);
+        c2.write_all(&wire).await.unwrap();
+        let mut handle_fut = tokio::spawn(async move {
+            stream::handle_with_salts(
+                Session::default(),
+                Box::new(s2),
+                "chacha20-ietf-poly1305",
+                "pw",
+                Some(salts),
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert!(
+            !handle_fut.is_finished(),
+            "replayed TCP connection must drain via refuse() rather than closing immediately"
+        );
+        c2.write_all(&[0xaa; 128]).await.unwrap();
+        drop(c2);
+        let err = match tokio::time::timeout(std::time::Duration::from_secs(2), &mut handle_fut)
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            Ok(_) => panic!("expected replay rejection"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
     }
 }

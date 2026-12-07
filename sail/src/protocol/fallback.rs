@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
@@ -72,6 +73,7 @@ pub struct Fallback {
     by_alpn: HashMap<String, Target>,
     dialer: InboundDialer,
     relay: Relay,
+    listen: Option<SocketAddr>,
 }
 
 impl Fallback {
@@ -86,8 +88,28 @@ impl Fallback {
         dialer: InboundDialer,
         relay: Relay,
     ) -> Result<Option<Self>> {
+        Self::new_for_listen(tag, None, fallback, fallback_for_alpn, dialer, relay)
+    }
+
+    pub(crate) fn new_for_listen(
+        tag: &str,
+        listen: Option<SocketAddr>,
+        fallback: Option<FallbackServer>,
+        fallback_for_alpn: HashMap<String, FallbackServer>,
+        dialer: InboundDialer,
+        relay: Relay,
+    ) -> Result<Option<Self>> {
         let default = fallback
-            .map(|f| Target::parse("fallback", f))
+            .map(|f| {
+                let target = Target::parse("fallback", f)?;
+                crate::net::target_guard::check_not_self_listen(
+                    listen,
+                    "fallback",
+                    &target.server,
+                    target.port,
+                )?;
+                Ok::<_, anyhow::Error>(target)
+            })
             .transpose()
             .map_err(|e| anyhow!("[{}] inbound: {}", tag, e))?;
         let mut by_alpn = HashMap::new();
@@ -98,7 +120,14 @@ impl Fallback {
                     tag
                 ));
             }
-            let target = Target::parse(&format!("fallback_for_alpn.{}", alpn), server)
+            let field = format!("fallback_for_alpn.{}", alpn);
+            let target = Target::parse(&field, server)
+                .and_then(|t| {
+                    crate::net::target_guard::check_not_self_listen(
+                        listen, &field, &t.server, t.port,
+                    )?;
+                    Ok(t)
+                })
                 .map_err(|e| anyhow!("[{}] inbound: {}", tag, e))?;
             by_alpn.insert(alpn, target);
         }
@@ -110,6 +139,7 @@ impl Fallback {
             by_alpn,
             dialer,
             relay,
+            listen,
         }))
     }
 
@@ -144,6 +174,8 @@ impl Fallback {
         };
         let server = target.server.clone();
         let port = target.port;
+        let local_addr = sess.local_addr;
+        let listen = self.listen;
         let message = format!("{}; relayed to the fallback {}:{}", why, server, port);
         crate::runtime::scope::spawn(
             "fallback relay",
@@ -154,6 +186,9 @@ impl Fallback {
                 server,
                 port,
                 self.relay.clone(),
+                local_addr,
+                listen,
+                false,
             )
             .instrument(sess.span()),
         );
@@ -167,6 +202,7 @@ impl Fallback {
 /// The server is dialled as sail's own sockets are, with the instance's
 /// dial defaults: it is a neighbour of the server, not a destination to be
 /// routed.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn relay(
     dialer: InboundDialer,
     mut stream: AnyStream,
@@ -174,9 +210,21 @@ pub(crate) async fn relay(
     server: String,
     port: u16,
     relay: Relay,
+    local_addr: SocketAddr,
+    listen: Option<SocketAddr>,
+    public_only: bool,
 ) {
     let result = async {
-        let mut remote = dialer.tcp(&server, port).await?;
+        let mut remote = dialer
+            .tcp_checked(&server, port, |addr| {
+                crate::net::target_guard::check_resolved_target(
+                    addr,
+                    local_addr,
+                    listen,
+                    public_only,
+                )
+            })
+            .await?;
         relay_to(&mut stream, &mut remote, &consumed, &relay).await
     }
     .await;
@@ -324,5 +372,51 @@ mod tests {
             .expect("still relaying past the write stall timeout")
             .unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn self_loop_fallback_is_rejected_statically_and_at_runtime() {
+        let listen: Option<SocketAddr> = Some("127.0.0.1:8443".parse().unwrap());
+        assert!(Fallback::new_for_listen(
+            "t",
+            listen,
+            Some(server(8443)),
+            HashMap::new(),
+            dialer(),
+            Relay::default(),
+        )
+        .is_err());
+        // Different port on the same IP is allowed.
+        assert!(Fallback::new_for_listen(
+            "t",
+            listen,
+            Some(server(8080)),
+            HashMap::new(),
+            dialer(),
+            Relay::default(),
+        )
+        .unwrap()
+        .is_some());
+
+        // Runtime guard refuses dialing when target resolves to `sess.local_addr`.
+        let web = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let self_addr = web.local_addr().unwrap();
+        let fallback = Fallback::new(
+            "t",
+            Some(server(self_addr.port())),
+            HashMap::new(),
+            dialer(),
+            Relay::default(),
+        )
+        .unwrap()
+        .unwrap();
+        let (peer, _ours) = tokio::io::duplex(64);
+        let sess = Session {
+            local_addr: self_addr,
+            ..Default::default()
+        };
+        let _ = fallback.relay(&sess, Box::new(peer), b"GET".to_vec(), "no");
+        let accepted = tokio::time::timeout(Duration::from_millis(150), web.accept()).await;
+        assert!(accepted.is_err(), "self-loop fallback dial must be refused");
     }
 }

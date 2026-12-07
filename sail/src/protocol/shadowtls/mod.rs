@@ -146,16 +146,33 @@ pub(crate) fn authenticate<'a>(
     if frame[SESSION_ID_LEN_AT] as usize != SESSION_ID_LEN {
         return Err("the session ID is not 32 bytes");
     }
+    let mut matched: Option<usize> = None;
     for (i, password) in passwords.into_iter().enumerate() {
         let mut mac = hmac(password);
         mac.update(&frame[HEADER_LEN..TAG_AT]);
         mac.update(&[0; TAG_LEN]);
         mac.update(&frame[TAG_AT + TAG_LEN..]);
-        if tag(&mac) == frame[TAG_AT..TAG_AT + TAG_LEN] {
-            return Ok(i);
+        if crate::common::secret::constant_time_eq(&tag(&mac), &frame[TAG_AT..TAG_AT + TAG_LEN])
+            && matched.is_none()
+        {
+            matched = Some(i);
         }
     }
-    Err("no user's password signed it")
+    matched.ok_or("no user's password signed it")
+}
+
+/// The client random of a ClientHello record.
+#[cfg_attr(not(feature = "inbound-shadowtls"), allow(dead_code))]
+pub(crate) fn client_random(frame: &[u8]) -> Option<[u8; RANDOM_LEN]> {
+    if frame.len() < SERVER_RANDOM_AT + RANDOM_LEN
+        || frame[0] != HANDSHAKE
+        || frame[HEADER_LEN] != CLIENT_HELLO
+    {
+        return None;
+    }
+    frame[SERVER_RANDOM_AT..SERVER_RANDOM_AT + RANDOM_LEN]
+        .try_into()
+        .ok()
 }
 
 /// The server random of a ServerHello record.
@@ -314,7 +331,10 @@ impl SiteRecords {
             return false;
         }
         self.mac.update(&record[TAGGED_HEADER_LEN..]);
-        tag(&self.mac) == record[HEADER_LEN..TAGGED_HEADER_LEN]
+        crate::common::secret::constant_time_eq(
+            &tag(&self.mac),
+            &record[HEADER_LEN..TAGGED_HEADER_LEN],
+        )
     }
 }
 

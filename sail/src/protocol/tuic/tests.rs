@@ -425,3 +425,113 @@ async fn ech_is_offered_with_its_config() {
     let data = data.downcast::<quinn_btls::HandshakeData>().unwrap();
     assert!(data.ech_accepted);
 }
+
+#[tokio::test]
+async fn zero_rtt_early_data_context_is_isolated_per_inbound() {
+    use foreign_types::ForeignType;
+
+    let rcgen::CertifiedKey { cert, key_pair } =
+        rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let alpns = alpn_protocols(None, DEFAULT_ALPN);
+    let tuning = crate::runtime::options::Quic::default();
+    let shared_ticket_keys = [0x5Au8; 48];
+
+    let make_server = |tag: &str| {
+        let mut crypto = server_crypto(&cert.pem(), &key_pair.serialize_pem(), &alpns).unwrap();
+        // Force identical STEK ticket encryption keys on both inbounds so only
+        // the per-inbound `quic_early_data_context` can reject cross-inbound 0-RTT.
+        unsafe {
+            assert_eq!(
+                btls_sys::SSL_CTX_set_tlsext_ticket_keys(
+                    crypto.ctx_mut().as_ptr(),
+                    shared_ticket_keys.as_ptr() as *mut _,
+                    shared_ticket_keys.len(),
+                ),
+                1
+            );
+        }
+        let users = HashMap::from([(
+            UUID,
+            User {
+                password: PASSWORD.to_vec(),
+                name: None,
+            },
+        )]);
+        Server::new(
+            tag,
+            users,
+            crypto,
+            CongestionControl::Cubic,
+            Duration::from_secs(3),
+            true,
+            Duration::from_secs(10),
+            &tuning,
+        )
+        .unwrap()
+    };
+
+    let srv_a = make_server("tuic-a");
+    let sock_a = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr_a = sock_a.local_addr().unwrap();
+    let _in_a = srv_a
+        .handle(Box::new(crate::net::SimpleInboundDatagram(sock_a)))
+        .await
+        .unwrap();
+
+    let srv_b = make_server("tuic-b");
+    let sock_b = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr_b = sock_b.local_addr().unwrap();
+    let _in_b = srv_b
+        .handle(Box::new(crate::net::SimpleInboundDatagram(sock_b)))
+        .await
+        .unwrap();
+
+    let roots =
+        crate::transport::tls::roots::Roots::of(crate::config::model::CertificateStore::None)
+            .unwrap();
+    let mut client_tls = client_crypto(Some(&cert.pem()), false, &alpns, &roots).unwrap();
+    let cache = Arc::new(quinn_btls::SimpleCache::new(32));
+    client_tls.set_session_cache(cache);
+    let client_cfg = quinn::ClientConfig::new(Arc::new(client_tls));
+    let client_ep = crate::transport::quic::endpoint(
+        std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+        None,
+        Default::default(),
+    )
+    .unwrap();
+
+    // 1. Handshake with inbound A to obtain a valid 0-RTT ticket.
+    let c1 = client_ep
+        .connect_with(client_cfg.clone(), addr_a, "localhost")
+        .unwrap()
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    c1.close(0u32.into(), b"done");
+
+    // 2. Same inbound A accepts 0-RTT early data.
+    let Ok((c2, accepted_a)) = client_ep
+        .connect_with(client_cfg.clone(), addr_a, "localhost")
+        .unwrap()
+        .into_0rtt()
+    else {
+        panic!("ticket cached for 0-RTT");
+    };
+    assert!(accepted_a.await, "same TUIC inbound must accept 0-RTT");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    c2.close(0u32.into(), b"done");
+
+    // 3. Replaying inbound A's ticket against inbound B must reject 0-RTT early data.
+    let Ok((c3, accepted_b)) = client_ep
+        .connect_with(client_cfg, addr_b, "localhost")
+        .unwrap()
+        .into_0rtt()
+    else {
+        panic!("ticket cached for 0-RTT attempt");
+    };
+    assert!(
+        !accepted_b.await,
+        "distinct TUIC inbound must reject cross-inbound 0-RTT early data"
+    );
+    c3.close(0u32.into(), b"done");
+}

@@ -43,6 +43,10 @@ pub(super) const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 /// the tunnels already open on it would wait too.
 const BACKLOG: usize = 64;
 
+/// Maximum `407` failures tolerated on a single connection before any tunnel
+/// authenticates (allowing standard browser/curl `unauthed -> 407 -> retry`).
+const MAX_PRE_AUTH_FAILURES: usize = 8;
+
 /// What its tasks are called, and what it logs under.
 const NAMES: Names = Names {
     log: "http",
@@ -79,6 +83,7 @@ where
 pub(super) struct Server {
     pub settings: Settings,
     pub stall_timeout: Duration,
+    pub handshake_timeout: Duration,
 }
 
 /// What a tunnel needs from its connection.
@@ -108,8 +113,12 @@ impl Server {
             .await
             .map_err(|e| io::Error::other(format!("http: {}", e)))?;
         let (tx, tunnels) = mpsc::channel(BACKLOG);
-        let ping_pong = connection.ping_pong();
+        let ping_pong = self
+            .settings
+            .keep_alive
+            .and_then(|_| connection.ping_pong());
         let stall_timeout = self.stall_timeout;
+        let handshake_timeout = self.handshake_timeout;
         let idle_close = self.settings.idle_close;
         let label: Arc<str> = format!("inbound={}", sess.inbound_tag).into();
         let active = Arc::new(AtomicUsize::new(0));
@@ -118,10 +127,21 @@ impl Server {
         // it will.
         let (serving, abort) = abortable(async move {
             let mut taken = true;
+            let mut authenticated = users.is_empty();
+            let auth_deadline = tokio::time::Instant::now() + handshake_timeout;
+            let mut pre_auth_failures = 0usize;
             let mut idle = tokio::time::Instant::now();
             loop {
                 let accepted = match idle_close {
-                    None => connection.accept().await,
+                    None => {
+                        tokio::select! {
+                            accepted = connection.accept() => accepted,
+                            _ = tokio::time::sleep_until(auth_deadline), if !authenticated => {
+                                debug!("http: no authenticated tunnel within {:?}, closing connection", handshake_timeout);
+                                break;
+                            }
+                        }
+                    }
                     Some(timeout) => {
                         let open = active.load(Ordering::Acquire) > 0;
                         if open {
@@ -129,6 +149,10 @@ impl Server {
                         }
                         tokio::select! {
                             accepted = connection.accept() => accepted,
+                            _ = tokio::time::sleep_until(auth_deadline), if !authenticated => {
+                                debug!("http: no authenticated tunnel within {:?}, closing connection", handshake_timeout);
+                                break;
+                            }
                             _ = tokio::time::sleep_until(idle + timeout), if !open => {
                                 debug!("http: no tunnel for {:?}, closing the connection", timeout);
                                 connection.graceful_shutdown();
@@ -152,9 +176,29 @@ impl Server {
                 };
                 idle = tokio::time::Instant::now();
                 let id = u32::from(respond.stream_id());
-                let opened = open(request, respond, &users, &realm, &active);
-                let Some((stream, destination, user)) = opened else {
-                    continue;
+                let (stream, destination, user) = match open(
+                    request, respond, &users, &realm, &active,
+                ) {
+                    OpenOutcome::Opened(stream, destination, user) => {
+                        authenticated = true;
+                        (stream, destination, user)
+                    }
+                    OpenOutcome::AuthFailed => {
+                        if !authenticated {
+                            pre_auth_failures += 1;
+                            if pre_auth_failures >= MAX_PRE_AUTH_FAILURES {
+                                debug!(
+                                        "http: {} unauthenticated 407 failures before first tunnel, closing connection",
+                                        pre_auth_failures
+                                    );
+                                connection.graceful_shutdown();
+                                let _ = futures::FutureExt::now_or_never(connection.accept());
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    OpenOutcome::Refused => continue,
                 };
                 let stream = Guarded::new(stream, NAMES.log, stall_timeout, label.clone());
                 let tunnel = Tunnel {
@@ -189,14 +233,21 @@ impl Server {
                 interval,
                 self.settings.ping_timeout,
                 quiet(received),
-                abort,
+                abort.clone(),
             );
         }
         Ok(InboundTransport::Incoming(Box::new(Incoming {
             sess,
             tunnels,
+            _abort: AbortOnDrop(abort),
         })))
     }
+}
+
+enum OpenOutcome {
+    Opened(H2Inner, SocksAddr, Option<crate::user::UserRef>),
+    AuthFailed,
+    Refused,
 }
 
 /// Answers `request`: a tunnel if it is a CONNECT to an authority, with the
@@ -207,7 +258,7 @@ fn open(
     users: &Passwords,
     realm: &str,
     active: &Arc<AtomicUsize>,
-) -> Option<(H2Inner, SocksAddr, Option<crate::user::UserRef>)> {
+) -> OpenOutcome {
     let user = if users.is_empty() {
         None
     } else {
@@ -229,24 +280,26 @@ fn open(
                     .body(())
                     .unwrap_or_default();
                 let _ = respond.send_response(response, true);
-                return None;
+                return OpenOutcome::AuthFailed;
             }
         }
     };
     if request.method() != Method::CONNECT {
         refuse(respond, StatusCode::METHOD_NOT_ALLOWED);
-        return None;
+        return OpenOutcome::Refused;
     }
     let destination = match SocksAddr::try_from(request.uri()) {
         Ok(destination) => destination,
         Err(_) => {
             refuse(respond, StatusCode::BAD_REQUEST);
-            return None;
+            return OpenOutcome::Refused;
         }
     };
-    let send = respond.send_response(Response::new(()), false).ok()?;
+    let Ok(send) = respond.send_response(Response::new(()), false) else {
+        return OpenOutcome::Refused;
+    };
     let stream = H2Inner::new(NAMES.log, send, request.into_body()).counted(active);
-    Some((stream, destination, user))
+    OpenOutcome::Opened(stream, destination, user)
 }
 
 fn refuse(mut respond: SendResponse<Bytes>, status: StatusCode) {
@@ -257,10 +310,19 @@ fn refuse(mut respond: SendResponse<Bytes>, status: StatusCode) {
     let _ = respond.send_response(response, true);
 }
 
+struct AbortOnDrop(futures::future::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// The tunnels of one connection, as the inbound takes them.
 struct Incoming {
     sess: Session,
     tunnels: mpsc::Receiver<Tunnel>,
+    _abort: AbortOnDrop,
 }
 
 impl Stream for Incoming {
@@ -300,6 +362,7 @@ mod tests {
             settings: Settings::new("", &Default::default(), crate::runtime::Profile::Desktop)
                 .unwrap(),
             stall_timeout: Duration::from_secs(30),
+            handshake_timeout: Duration::from_secs(10),
         }
     }
 
@@ -528,5 +591,39 @@ mod tests {
             assert!(sent.starts_with(&data), "read past what was sent");
             drop(feed.await);
         }
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_h2_connection_enforces_first_auth_timeout_and_407_cap() {
+        let mut srv = server();
+        srv.handshake_timeout = Duration::from_millis(150);
+        let inbound = StreamHandler::new(crate::user::passwords(&[("u", "p")]), "test")
+            .with_versions(true, Some(srv));
+
+        // 1. Idle connection without authenticating closes at `handshake_timeout`.
+        let (_send_idle, mut incoming_idle, _driver_idle) = connect(&inbound).await;
+        let idle_res = tokio::time::timeout(Duration::from_secs(2), incoming_idle.next())
+            .await
+            .expect("idle unauthenticated connection must close at handshake_timeout");
+        assert!(idle_res.is_none());
+
+        // 2. Repeated `407` failures before first authenticated tunnel close after 8 attempts.
+        let (send_fail, mut incoming_fail, _driver_fail) = connect(&inbound).await;
+        for i in 0..MAX_PRE_AUTH_FAILURES {
+            let mut ready = send_fail.clone().ready().await.unwrap();
+            let (resp, _) = ready
+                .send_request(connect_request("example.com:443", None), true)
+                .unwrap();
+            let resp = resp.await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+                "attempt {i}"
+            );
+        }
+        let fail_res = tokio::time::timeout(Duration::from_secs(2), incoming_fail.next())
+            .await
+            .expect("connection must close immediately after 8 pre-auth 407 failures");
+        assert!(fail_res.is_none());
     }
 }

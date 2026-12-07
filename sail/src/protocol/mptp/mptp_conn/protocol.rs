@@ -175,6 +175,9 @@ impl HandshakeRequest {
         });
 
         let cmd = buf.get_u8();
+        if cmd != CMD_CONNECT && cmd != CMD_UDP {
+            return Err(anyhow::anyhow!("Unsupported command: {}", cmd));
+        }
 
         // The peek above checked the length, so this is only defensive.
         let dst_addr = Address::decode(buf)?.ok_or_else(|| anyhow::anyhow!("truncated address"))?;

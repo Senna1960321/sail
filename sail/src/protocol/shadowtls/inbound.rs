@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
@@ -18,8 +19,8 @@ use tokio::io::AsyncWriteExt;
 use tracing::Instrument;
 
 use super::{
-    authenticate, check_version, data_hmac, picks_tls13, server_name, server_random, tag, Records,
-    SiteRecords, VerifiedStream, APPLICATION_DATA, TAGGED_HEADER_LEN,
+    authenticate, check_version, client_random, data_hmac, picks_tls13, server_name, server_random,
+    tag, Records, SiteRecords, VerifiedStream, APPLICATION_DATA, TAGGED_HEADER_LEN,
 };
 use crate::adapter::inbound::Handler as InboundHandlerImpl;
 use crate::adapter::registry::{InboundContext, InboundFactory, InboundRegistry, Options};
@@ -107,10 +108,17 @@ struct Target {
     server: String,
     port: u16,
     dialer: InboundDialer,
+    is_wildcard: bool,
 }
 
 impl ShadowTlsHandshake {
-    fn target(self, tag: &str, field: &str, dial: &InstanceDial) -> Result<Target> {
+    fn target(
+        self,
+        tag: &str,
+        field: &str,
+        listen: Option<SocketAddr>,
+        dial: &InstanceDial,
+    ) -> Result<Target> {
         let context = |e: anyhow::Error| anyhow!("[{}] inbound: {}: {}", tag, field, e);
         self.dial
             .check(crate::transport::layers::HANDSHAKE_DIAL)
@@ -123,10 +131,18 @@ impl ShadowTlsHandshake {
                 field
             ));
         }
+        crate::net::target_guard::check_not_self_listen(
+            listen,
+            field,
+            &self.server,
+            self.server_port,
+        )
+        .map_err(|e| anyhow!("[{}] inbound: {}", tag, e))?;
         Ok(Target {
             server: self.server,
             port: self.server_port,
             dialer,
+            is_wildcard: false,
         })
     }
 }
@@ -172,7 +188,7 @@ fn build(ctx: &InboundContext<'_>) -> Result<AnyInboundHandler> {
     }
     let default = options
         .handshake
-        .map(|h| h.target(tag, "handshake", ctx.dial))
+        .map(|h| h.target(tag, "handshake", ctx.listen, ctx.dial))
         .transpose()?;
     if default.is_none() && options.wildcard_sni == WildcardSni::Off {
         return Err(anyhow!(
@@ -185,6 +201,7 @@ fn build(ctx: &InboundContext<'_>) -> Result<AnyInboundHandler> {
         let target = handshake.target(
             tag,
             &format!("handshake_for_server_name.{}", name),
+            ctx.listen,
             ctx.dial,
         )?;
         by_name.insert(name, target);
@@ -198,6 +215,11 @@ fn build(ctx: &InboundContext<'_>) -> Result<AnyInboundHandler> {
             detour_tag
         )
     })?;
+    let replay = ctx
+        .state
+        .shadowtls_replay
+        .get_or_init(|| Arc::new(crate::common::replay::ReplayCache::new()))
+        .clone();
     let stream = Arc::new(Handler {
         users,
         default,
@@ -208,6 +230,8 @@ fn build(ctx: &InboundContext<'_>) -> Result<AnyInboundHandler> {
         detour_tag,
         dialer: ctx.dial.default_dialer(),
         relay: ctx.env.options.relay.clone(),
+        listen: ctx.listen,
+        replay,
     });
     Ok(Arc::new(InboundHandlerImpl::new(
         tag.to_owned(),
@@ -230,6 +254,8 @@ pub struct Handler {
     dialer: InboundDialer,
     /// How what goes to the handshake server is relayed.
     relay: crate::runtime::options::Relay,
+    listen: Option<SocketAddr>,
+    replay: Arc<crate::common::replay::ReplayCache>,
 }
 
 impl Handler {
@@ -239,14 +265,16 @@ impl Handler {
         if let Some(target) = self.by_name.get(name) {
             return (Some(target.clone()), Some(target.clone()));
         }
-        // Dialled as `handshake` is, if it is set.
-        let wildcard = (!name.is_empty()).then(|| Target {
+        // Dialled as `handshake` is, if it is set. Only public DNS names are
+        // eligible for dynamic wildcard SNI dialing.
+        let wildcard = crate::net::target_guard::is_valid_public_sni(name).then(|| Target {
             server: name.to_string(),
             port: 443,
             dialer: self
                 .default
                 .as_ref()
                 .map_or_else(|| self.dialer.clone(), |d| d.dialer.clone()),
+            is_wildcard: true,
         });
         match self.wildcard {
             WildcardSni::Off => (self.default.clone(), self.default.clone()),
@@ -300,12 +328,17 @@ impl InboundStreamHandler for Handler {
         let name = server_name(&hello)
             .ok_or_else(|| denied("the first record is not a ClientHello".into()))?;
         let (target, other) = self.targets(&name);
-        let user =
-            authenticate(&hello, self.users.iter().map(|(_, p)| p.as_slice())).and_then(|i| {
-                match crate::user::shut_out(&self.users[i].0) {
-                    false => Ok(i),
-                    true => Err("no user's password signed it"),
+        let user = authenticate(&hello, self.users.iter().map(|(_, p)| p.as_slice()))
+            .and_then(|i| match crate::user::shut_out(&self.users[i].0) {
+                false => Ok(i),
+                true => Err("no user's password signed it"),
+            })
+            .and_then(|i| {
+                let cr = client_random(&hello).ok_or("ClientHello too short")?;
+                if !self.replay.check_and_insert(cr, None) {
+                    return Err("replayed ClientHello");
                 }
+                Ok(i)
             });
         let (user, password) = match user {
             Ok(i) => (&self.users[i].0, &self.users[i].1),
@@ -315,6 +348,9 @@ impl InboundStreamHandler for Handler {
                 })?;
                 let mut consumed = hello.to_vec();
                 consumed.extend_from_slice(&records.into_inner());
+                let local_addr = sess.local_addr;
+                let listen = self.listen;
+                let is_wildcard = other.is_wildcard;
                 crate::runtime::scope::spawn(
                     "shadowtls fallback relay",
                     fallback::relay(
@@ -324,6 +360,9 @@ impl InboundStreamHandler for Handler {
                         other.server.clone(),
                         other.port,
                         self.relay.clone(),
+                        local_addr,
+                        listen,
+                        is_wildcard,
                     )
                     .instrument(sess.span()),
                 );
@@ -334,7 +373,20 @@ impl InboundStreamHandler for Handler {
             }
         };
         let target = target.ok_or_else(|| denied(format!("no handshake server for {:?}", name)))?;
-        let mut server = target.dialer.tcp(&target.server, target.port).await?;
+        let local_addr = sess.local_addr;
+        let listen = self.listen;
+        let is_wildcard = target.is_wildcard;
+        let mut server = target
+            .dialer
+            .tcp_checked(&target.server, target.port, move |addr| {
+                crate::net::target_guard::check_resolved_target(
+                    addr,
+                    local_addr,
+                    listen,
+                    is_wildcard,
+                )
+            })
+            .await?;
         server.write_all(&hello).await?;
         let mut server_records = Records::default();
         let server_hello = server_records.expect(&mut server).await?;
@@ -370,7 +422,10 @@ impl InboundStreamHandler for Handler {
                         let mut verify = data_hmac(password, &random, b"C");
                         verify.update(&record[TAGGED_HEADER_LEN..]);
                         let tag = tag(&verify);
-                        if tag == record[super::HEADER_LEN..TAGGED_HEADER_LEN] {
+                        if crate::common::secret::constant_time_eq(
+                            &tag,
+                            &record[super::HEADER_LEN..TAGGED_HEADER_LEN],
+                        ) {
                             verify.update(&tag);
                             break (record, verify);
                         }
@@ -399,5 +454,243 @@ impl InboundStreamHandler for Handler {
         sess.user = user.clone();
         sess.inbound_tag = self.detour_tag.clone();
         self.detour.stream()?.handle(sess, Box::new(verified)).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::shadowtls::{
+        session_id, stream::frame, CLIENT_HELLO, HANDSHAKE, SERVER_HELLO,
+    };
+    use tokio::io::AsyncReadExt;
+
+    struct EchoDetour;
+
+    #[async_trait]
+    impl InboundStreamHandler for EchoDetour {
+        async fn handle<'a>(
+            &'a self,
+            sess: Session,
+            stream: AnyStream,
+        ) -> io::Result<AnyInboundTransport> {
+            Ok(InboundTransport::Stream(stream, sess))
+        }
+    }
+
+    fn detour_handler() -> AnyInboundHandler {
+        Arc::new(InboundHandlerImpl::new(
+            "detour".to_string(),
+            Some(Arc::new(EchoDetour)),
+            None,
+        ))
+    }
+
+    fn signed_client_hello(password: &[u8], client_rand: [u8; 32], sni: Option<&str>) -> Vec<u8> {
+        let mut ext = Vec::new();
+        if let Some(name) = sni {
+            let nb = name.as_bytes();
+            ext.extend_from_slice(&0u16.to_be_bytes());
+            ext.extend_from_slice(&((nb.len() + 5) as u16).to_be_bytes());
+            ext.extend_from_slice(&((nb.len() + 3) as u16).to_be_bytes());
+            ext.push(0);
+            ext.extend_from_slice(&(nb.len() as u16).to_be_bytes());
+            ext.extend_from_slice(nb);
+        }
+        let mut body = Vec::new();
+        body.extend_from_slice(&[3, 3]);
+        body.extend_from_slice(&client_rand);
+        body.push(32);
+        body.extend_from_slice(&[0u8; 32]);
+        body.extend_from_slice(&[0, 2, 0x13, 0x01]);
+        body.extend_from_slice(&[1, 0]);
+        body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+        body.extend_from_slice(&ext);
+
+        let mut hello = vec![CLIENT_HELLO];
+        hello.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+        hello.extend_from_slice(&body);
+        let sid = session_id(password, &hello, [0x42; 28]).unwrap();
+        let sid_at = 4 + 2 + 32 + 1;
+        hello[sid_at..sid_at + 32].copy_from_slice(&sid);
+
+        let mut rec = vec![HANDSHAKE, 3, 1];
+        rec.extend_from_slice(&(hello.len() as u16).to_be_bytes());
+        rec.extend_from_slice(&hello);
+        rec
+    }
+
+    fn tls13_server_hello(server_rand: [u8; 32]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&[3, 3]);
+        body.extend_from_slice(&server_rand);
+        body.push(0);
+        body.extend_from_slice(&[0x13, 0x01, 0x00]);
+        body.extend_from_slice(&[0, 6, 0, 43, 0, 2, 3, 4]);
+        let mut sh = vec![SERVER_HELLO];
+        sh.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+        sh.extend_from_slice(&body);
+        let mut rec = vec![HANDSHAKE, 3, 3];
+        rec.extend_from_slice(&(sh.len() as u16).to_be_bytes());
+        rec.extend_from_slice(&sh);
+        rec
+    }
+
+    #[tokio::test]
+    async fn replayed_client_hello_is_relayed_to_handshake_server() {
+        let site = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let site_port = site.local_addr().unwrap().port();
+        let site_task = tokio::spawn(async move {
+            // Connection 1: normal TLS 1.3 ServerHello for authenticated client.
+            let (mut s1, _) = site.accept().await.unwrap();
+            let mut r1 = Records::default();
+            let _ = r1.expect(&mut s1).await.unwrap();
+            s1.write_all(&tls13_server_hello([9u8; 32])).await.unwrap();
+            let mut sink = [0u8; 64];
+            let _ = s1.read(&mut sink).await;
+
+            // Connection 2: fallback relay for replayed ClientHello.
+            let (mut s2, _) = site.accept().await.unwrap();
+            let mut r2 = Records::default();
+            let relayed_hello = r2.expect(&mut s2).await.unwrap();
+            s2.write_all(b"FALLBACK-SITE").await.unwrap();
+            relayed_hello.to_vec()
+        });
+
+        let dialer = InstanceDial::default().default_dialer();
+        let handler = Handler {
+            users: vec![(None, b"secret-pw".to_vec())],
+            default: Some(Target {
+                server: "127.0.0.1".to_string(),
+                port: site_port,
+                dialer: dialer.clone(),
+                is_wildcard: false,
+            }),
+            by_name: HashMap::new(),
+            strict: true,
+            wildcard: WildcardSni::Off,
+            detour: detour_handler(),
+            detour_tag: "detour".to_string(),
+            dialer,
+            relay: crate::runtime::options::Relay::default(),
+            listen: None,
+            replay: Arc::new(crate::common::replay::ReplayCache::new()),
+        };
+
+        let hello = signed_client_hello(b"secret-pw", [0x55; 32], Some("www.example.com"));
+
+        // First connection succeeds and reaches detour.
+        let (mut c1, s1) = tokio::io::duplex(4096);
+        let client_task = tokio::spawn(async move {
+            c1.write_all(&hello).await.unwrap();
+            let mut recs = Records::default();
+            let sh = recs.expect(&mut c1).await.unwrap();
+            let sr = server_random(&sh).unwrap();
+            let mut add = data_hmac(b"secret-pw", &sr, b"C");
+            let mut first = Vec::new();
+            frame(&mut add, b"hi", &mut first);
+            c1.write_all(&first).await.unwrap();
+            c1
+        });
+        let transport = handler
+            .handle(Session::default(), Box::new(s1))
+            .await
+            .unwrap();
+        let InboundTransport::Stream(mut verified, _) = transport else {
+            panic!("expected stream");
+        };
+        let mut payload = [0u8; 2];
+        verified.read_exact(&mut payload).await.unwrap();
+        assert_eq!(&payload, b"hi");
+        let _ = client_task.await.unwrap();
+
+        // Replaying the exact same ClientHello is rejected and silently relayed
+        // to the handshake server.
+        let replay_hello = signed_client_hello(b"secret-pw", [0x55; 32], Some("www.example.com"));
+        let (mut c2, s2) = tokio::io::duplex(4096);
+        c2.write_all(&replay_hello).await.unwrap();
+        let res = handler.handle(Session::default(), Box::new(s2)).await;
+        assert!(res.is_err());
+        let mut banner = [0u8; 13];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            c2.read_exact(&mut banner),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(&banner, b"FALLBACK-SITE");
+        assert_eq!(site_task.await.unwrap(), replay_hello);
+    }
+
+    #[test]
+    fn wildcard_sni_blocks_non_public_names_and_keeps_static_targets() {
+        let dialer = InstanceDial::default().default_dialer();
+        let static_local = Target {
+            server: "127.0.0.1".to_string(),
+            port: 8443,
+            dialer: dialer.clone(),
+            is_wildcard: false,
+        };
+        let handler = Handler {
+            users: vec![(None, b"pw".to_vec())],
+            default: Some(static_local),
+            by_name: HashMap::new(),
+            strict: false,
+            wildcard: WildcardSni::All,
+            detour: detour_handler(),
+            detour_tag: "detour".to_string(),
+            dialer,
+            relay: crate::runtime::options::Relay::default(),
+            listen: Some("127.0.0.1:443".parse().unwrap()),
+            replay: Arc::new(crate::common::replay::ReplayCache::new()),
+        };
+
+        for blocked in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "169.254.169.254",
+            "::1",
+            "localhost",
+            "api.localhost",
+            "printer.local",
+            "db.internal",
+            "intranet",
+        ] {
+            let (authed, unauthed) = handler.targets(blocked);
+            assert!(authed.is_none(), "expected {} blocked", blocked);
+            assert!(unauthed.is_none(), "expected {} blocked", blocked);
+        }
+
+        let (authed, unauthed) = handler.targets("www.example.com");
+        let t = authed.unwrap();
+        assert!(t.is_wildcard);
+        assert_eq!(t.server, "www.example.com");
+        assert!(unauthed.unwrap().is_wildcard);
+    }
+
+    #[test]
+    fn static_handshake_rejects_self_loop_only() {
+        let dial = InstanceDial::default();
+        let listen: SocketAddr = "127.0.0.1:8443".parse().unwrap();
+        let self_loop = ShadowTlsHandshake {
+            server: "127.0.0.1".to_string(),
+            server_port: 8443,
+            dial: Default::default(),
+        };
+        assert!(self_loop
+            .target("stls", "handshake", Some(listen), &dial)
+            .is_err());
+
+        // Static local handshake on a different port remains allowed.
+        let local_other_port = ShadowTlsHandshake {
+            server: "127.0.0.1".to_string(),
+            server_port: 9443,
+            dial: Default::default(),
+        };
+        let target = local_other_port
+            .target("stls", "handshake", Some(listen), &dial)
+            .unwrap();
+        assert!(!target.is_wildcard);
     }
 }
