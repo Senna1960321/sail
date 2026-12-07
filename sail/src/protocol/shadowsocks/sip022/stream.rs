@@ -729,10 +729,10 @@ mod tests {
             let (mut raw_client, s) = duplex(1 << 16);
 
             // Manually build a valid client request followed by a zero-length chunk in ReadState::Length.
-            let req_salt = [0x33u8; 16];
+            let req_salt = random_salt(method.key_len());
             let mut client_enc =
                 ChunkAead::new(method, &session_subkey(&config.psk, &req_salt)).unwrap();
-            let mut req_wire = req_salt.to_vec();
+            let mut req_wire = req_salt;
             let mut addr = BytesMut::new();
             dest.write_buf(&mut addr, SocksAddrWireType::PortLast);
             let var_len = addr.len() + 2 + 1;
@@ -765,10 +765,10 @@ mod tests {
                 .unwrap();
             let mut req_head = vec![0u8; 16];
             raw_server.read_exact(&mut req_head).await.unwrap();
-            let resp_salt = [0x44u8; 16];
+            let resp_salt = random_salt(method.key_len());
             let mut server_enc =
                 ChunkAead::new(method, &session_subkey(&config.psk, &resp_salt)).unwrap();
-            let mut resp_wire = resp_salt.to_vec();
+            let mut resp_wire = resp_salt;
             let start = resp_wire.len();
             resp_wire.push(HEADER_TYPE_SERVER);
             resp_wire.extend_from_slice(&now_secs().to_be_bytes());

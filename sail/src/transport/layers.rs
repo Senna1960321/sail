@@ -2405,6 +2405,7 @@ fn default_inbound_alpn(transport: Option<&InboundTransport>) -> Vec<String> {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn tls_inbound(
     tag: &str,
     tls: &InboundTls,

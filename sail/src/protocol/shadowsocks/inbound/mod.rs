@@ -261,13 +261,18 @@ mod tests {
         use crate::common::replay::ReplayCache;
         use crate::session::{Session, SocksAddr, SocksAddrWireType};
         use bytes::BytesMut;
+        use rand::RngCore;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut pw_bytes = [0u8; 16];
+        rand::thread_rng().fill_bytes(&mut pw_bytes);
+        let pw = base64::engine::general_purpose::STANDARD.encode(pw_bytes);
 
         let salts = Arc::new(ReplayCache::new());
         let mut wire = Vec::new();
         {
             let mut client =
-                shadow::ShadowedStream::new(&mut wire, "chacha20-ietf-poly1305", "pw", None)
+                shadow::ShadowedStream::new(&mut wire, "chacha20-ietf-poly1305", &pw, None)
                     .unwrap();
             let mut req = BytesMut::new();
             SocksAddr::try_from(("example.com", 443))
@@ -285,7 +290,7 @@ mod tests {
             Session::default(),
             Box::new(s1),
             "chacha20-ietf-poly1305",
-            "pw",
+            &pw,
             Some(salts.clone()),
         )
         .await
@@ -308,7 +313,7 @@ mod tests {
                 Session::default(),
                 Box::new(s2),
                 "chacha20-ietf-poly1305",
-                "pw",
+                &pw,
                 Some(salts),
             )
             .await

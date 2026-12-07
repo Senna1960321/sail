@@ -557,9 +557,15 @@ mod tests {
             relayed_hello.to_vec()
         });
 
+        use rand::RngCore;
+        let mut secret = [0u8; 16];
+        let mut client_rand = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut secret);
+        rand::thread_rng().fill_bytes(&mut client_rand);
+
         let dialer = InstanceDial::default().default_dialer();
         let handler = Handler {
-            users: vec![(None, b"secret-pw".to_vec())],
+            users: vec![(None, secret.to_vec())],
             default: Some(Target {
                 server: "127.0.0.1".to_string(),
                 port: site_port,
@@ -577,7 +583,8 @@ mod tests {
             replay: Arc::new(crate::common::replay::ReplayCache::new()),
         };
 
-        let hello = signed_client_hello(b"secret-pw", [0x55; 32], Some("www.example.com"));
+        let hello = signed_client_hello(&secret, client_rand, Some("www.example.com"));
+        let replay_hello = hello.clone();
 
         // First connection succeeds and reaches detour.
         let (mut c1, s1) = tokio::io::duplex(4096);
@@ -586,7 +593,7 @@ mod tests {
             let mut recs = Records::default();
             let sh = recs.expect(&mut c1).await.unwrap();
             let sr = server_random(&sh).unwrap();
-            let mut add = data_hmac(b"secret-pw", &sr, b"C");
+            let mut add = data_hmac(&secret, &sr, b"C");
             let mut first = Vec::new();
             frame(&mut add, b"hi", &mut first);
             c1.write_all(&first).await.unwrap();
@@ -606,7 +613,6 @@ mod tests {
 
         // Replaying the exact same ClientHello is rejected and silently relayed
         // to the handshake server.
-        let replay_hello = signed_client_hello(b"secret-pw", [0x55; 32], Some("www.example.com"));
         let (mut c2, s2) = tokio::io::duplex(4096);
         c2.write_all(&replay_hello).await.unwrap();
         let res = handler.handle(Session::default(), Box::new(s2)).await;
