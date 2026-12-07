@@ -35,14 +35,16 @@ impl<T> From<T> for Secret<T> {
 
 /// Compares `a` and `b` in constant time without short-circuiting on length.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    use sha2::{Digest, Sha256};
     use subtle::ConstantTimeEq;
 
-    let digest_a = Sha256::digest(a);
-    let digest_b = Sha256::digest(b);
-    let same_digest = digest_a.as_slice().ct_eq(digest_b.as_slice());
-    let same_len = (a.len() as u64).ct_eq(&(b.len() as u64));
-    bool::from(same_digest & same_len)
+    let mut eq = (a.len() as u64).ct_eq(&(b.len() as u64));
+    let max_len = a.len().max(b.len());
+    for i in 0..max_len {
+        let ab = a.get(i).copied().unwrap_or(0);
+        let bb = b.get(i).copied().unwrap_or(0);
+        eq &= ab.ct_eq(&bb);
+    }
+    bool::from(eq)
 }
 
 #[cfg(test)]
