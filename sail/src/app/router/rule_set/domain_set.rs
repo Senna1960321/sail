@@ -37,6 +37,51 @@ impl DomainSet {
                 .ok_or_else(|| anyhow!("a domain set too large"))?;
         }
         ranks.push(ones);
+        if ones == 0 {
+            if !bitmap.is_empty() || !labels.is_empty() {
+                return Err(anyhow!("mrs: malformed empty domain set"));
+            }
+        } else {
+            let expected_nodes = labels
+                .len()
+                .checked_add(1)
+                .ok_or_else(|| anyhow!("a domain set too large"))?;
+            if (ones as usize) != expected_nodes {
+                return Err(anyhow!(
+                    "mrs: domain set node count {} does not match {} labels",
+                    ones,
+                    labels.len()
+                ));
+            }
+            let mut nodes_closed = 0u32;
+            let mut label_idx = 0usize;
+            let mut seen = [0u64; 4];
+            'words: for &word in &bitmap {
+                for bit in 0..64 {
+                    if nodes_closed == ones {
+                        break 'words;
+                    }
+                    if (word & (1u64 << bit)) == 0 {
+                        let &label = labels
+                            .get(label_idx)
+                            .ok_or_else(|| anyhow!("mrs: domain set labels truncated"))?;
+                        label_idx += 1;
+                        let mask = 1u64 << (label % 64);
+                        let slot = &mut seen[usize::from(label / 64)];
+                        if (*slot & mask) != 0 {
+                            return Err(anyhow!("mrs: duplicate sibling label in domain set"));
+                        }
+                        *slot |= mask;
+                    } else {
+                        nodes_closed += 1;
+                        seen = [0u64; 4];
+                    }
+                }
+            }
+            if nodes_closed != ones || label_idx != labels.len() {
+                return Err(anyhow!("mrs: inconsistent domain set bitmap and labels"));
+            }
+        }
         Ok(DomainSet {
             leaves,
             bitmap,
@@ -172,5 +217,25 @@ impl DomainSet {
             self.collect(self.child(i), key, out);
             key.pop();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn domain_set_rejects_duplicate_sibling_labels_and_accepts_unsorted_siblings() {
+        // Root with two unsorted unique sibling labels ('z', 'a') -> bits: 0, 0, 1, 1, 1 = 0b11100 = 28
+        let ok = DomainSet::new(vec![0b110], vec![0b11100], vec![b'z', b'a']).unwrap();
+        assert!(ok.matches("z") && ok.matches("a") && !ok.matches("b"));
+
+        // Root with duplicate sibling labels ('*', '*') -> rejected
+        let dup = DomainSet::new(vec![0b110], vec![0b11100], vec![b'*', b'*']);
+        assert!(dup.is_err());
+
+        // Unclosed bitmap node (all zeros with non-empty labels) -> rejected
+        let unclosed = DomainSet::new(vec![0], vec![0], vec![b'a']);
+        assert!(unclosed.is_err());
     }
 }

@@ -7,7 +7,7 @@ use std::net::IpAddr;
 
 use anyhow::{anyhow, Result};
 
-use super::{at, Pattern};
+use super::{at, Patterns};
 use crate::config::model;
 use crate::net::network::{normalize_bssid, NetworkState, NetworkType};
 
@@ -18,10 +18,10 @@ use crate::net::network::{normalize_bssid, NetworkState, NetworkType};
 #[derive(Default)]
 pub(crate) struct NetworkConditions {
     ssid: Vec<String>,
-    ssid_regex: Vec<Pattern>,
+    ssid_regex: Patterns,
     /// Written `aa:bb:cc:dd:ee:ff`, as the state has them.
     bssid: Vec<String>,
-    bssid_regex: Vec<Pattern>,
+    bssid_regex: Patterns,
     types: Vec<NetworkType>,
     expensive: bool,
     constrained: bool,
@@ -126,11 +126,9 @@ impl NetworkConditions {
         let ssid = state.ssid.as_deref();
         let bssid = state.bssid.as_deref();
         (self.ssid.is_empty() || ssid.is_some_and(|s| self.ssid.iter().any(|w| w == s)))
-            && (self.ssid_regex.is_empty()
-                || ssid.is_some_and(|s| self.ssid_regex.iter().any(|r| r.is_match(s))))
+            && (self.ssid_regex.is_empty() || ssid.is_some_and(|s| self.ssid_regex.is_match(s)))
             && (self.bssid.is_empty() || bssid.is_some_and(|b| self.bssid.iter().any(|w| w == b)))
-            && (self.bssid_regex.is_empty()
-                || bssid.is_some_and(|b| self.bssid_regex.iter().any(|r| r.is_match(b))))
+            && (self.bssid_regex.is_empty() || bssid.is_some_and(|b| self.bssid_regex.is_match(b)))
             && (self.types.is_empty() || state.kind.is_some_and(|k| self.types.contains(&k)))
             && (!self.expensive || state.expensive)
             && (!self.constrained || state.constrained)
@@ -148,18 +146,29 @@ impl NetworkConditions {
 }
 
 /// Regular expressions matched whatever the case.
-fn caseless(field: &str, values: &[String]) -> Result<Vec<Pattern>> {
+fn caseless(field: &str, values: &[String]) -> Result<Patterns> {
     #[cfg(feature = "regex")]
     {
-        values
-            .iter()
-            .map(|v| {
-                regex::RegexBuilder::new(v)
-                    .case_insensitive(true)
-                    .build()
-                    .map_err(|e| anyhow!("{}: \"{}\": {}", field, v, e))
-            })
-            .collect()
+        if values.is_empty() {
+            return Ok(Patterns(None));
+        }
+        match regex::RegexSetBuilder::new(values)
+            .case_insensitive(true)
+            .size_limit(super::REGEX_SET_LIMIT)
+            .dfa_size_limit(super::REGEX_SET_LIMIT)
+            .build()
+        {
+            Ok(set) => Ok(Patterns(Some(set))),
+            Err(set_err) => {
+                for v in values {
+                    regex::RegexBuilder::new(v)
+                        .case_insensitive(true)
+                        .build()
+                        .map_err(|e| anyhow!("{}: \"{}\": {}", field, v, e))?;
+                }
+                Err(anyhow!("{}: {}", field, set_err))
+            }
+        }
     }
     #[cfg(not(feature = "regex"))]
     super::patterns(field, values)

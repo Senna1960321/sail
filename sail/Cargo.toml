@@ -12,7 +12,7 @@ path = "src/lib.rs"
 [features]
 # Read-only internal diagnostics, absent from ordinary builds.
 internal-diagnostics = []
-internal-udp-target-diagnostics = ["internal-diagnostics", "sha2"]
+internal-udp-target-diagnostics = ["internal-diagnostics"]
 
 default = [
     "all-endpoints",
@@ -103,7 +103,7 @@ all-endpoints = [
 # QUIC, and the AEADs of Shadowsocks and VMess.
 aead = ["btls"]
 quic = ["tls", "quinn", "quinn-btls"]
-tls = ["btls", "btls-sys", "brotli-decompressor", "foreign-types", "miniz_oxide", "ruzstd", "sha2", "webpki-root-certs", "rustls-native-certs"]
+tls = ["btls", "btls-sys", "brotli-decompressor", "foreign-types", "miniz_oxide", "ruzstd", "webpki-root-certs", "rustls-native-certs"]
 
 # DNS over HTTPS upstreams (`https://`, or `doh:`), on HTTP/2 or HTTP/1.1.
 dns-doh = ["tls", "h2", "http", "base64"]
@@ -114,7 +114,7 @@ dns-h3 = ["quic", "h3", "h3-quinn", "http", "base64"]
 rule-process-name = ["regex"]
 # sing-box rule-sets: `route.rule_set`, source and binary.
 # The GET that remote rule-sets, outbound providers and fetch download with.
-http-client = ["url", "httparse", "sha2"]
+http-client = ["url", "httparse"]
 rule-set = ["http-client", "regex", "miniz_oxide", "url", "ruzstd"]
 # Outbound providers, a sail extension: group members downloaded as remote
 # rule-sets are, and read as Mihomo reads a proxy-provider's.
@@ -130,22 +130,22 @@ outbound-redirect = []
 outbound-shadowsocks = ["aead", "hkdf", "sha-1", "md-5", "percent-encoding", "tokio-util", "blake3", "base64"]
 outbound-obfs = ["base64", "memchr"]
 outbound-socks = ["async-socks5"]
-outbound-trojan = ["sha2", "hex"]
+outbound-trojan = ["hex"]
 outbound-http = ["base64", "h2", "http"]
 outbound-hysteria2 = ["quic", "blake2", "quinn-proto"]
 outbound-tuic = ["quic", "tokio/macros"]
-outbound-anytls = ["sha2", "md-5", "tokio-util"]
+outbound-anytls = ["md-5", "tokio-util"]
 # Sail/1, sail's own protocol (sail#60).
-outbound-sail = ["outbound-tls", "outbound-anytls", "base64", "sha2"]
+outbound-sail = ["outbound-tls", "outbound-anytls", "base64"]
 # ShadowTLS v3, the outbound other outbounds detour through.
-outbound-shadowtls = ["tls", "hmac", "sha-1", "sha2"]
+outbound-shadowtls = ["tls", "hmac", "sha-1"]
 outbound-tls = ["tls"]
 outbound-ws = ["tungstenite", "tokio-tungstenite", "http", "httparse", "base64"]
 outbound-httpupgrade = ["http", "httparse"]
 outbound-grpc = ["h2", "http"]
 outbound-tryall = []
 outbound-vless = ["tls"]
-outbound-reality = ["tls", "hkdf", "sha2", "hmac", "aes-gcm", "hex", "base64"]
+outbound-reality = ["tls", "hkdf", "hmac", "aes-gcm", "hex", "base64"]
 outbound-amux= ["tokio-util"]
 outbound-quic = ["quic"]
 outbound-mptp = []
@@ -161,25 +161,25 @@ outbound-load-balance = ["lru_time_cache"]
 load-balance-psl = ["outbound-load-balance", "psl"]
 # Scores its members by the connections through them and keeps a site on
 # one; exposes its selection and scores the way a selector does.
-outbound-smart = ["outbound-select", "lru_time_cache", "fancy-regex", "sha2"]
+outbound-smart = ["outbound-select", "lru_time_cache", "fancy-regex"]
 # Exposes its selection and latencies the way a selector does.
 outbound-fallback = ["outbound-select"]
 # Picks its member by the network the host is on; exposes it the way a
 # selector does.
 outbound-network-group = ["outbound-select"]
-outbound-vmess = ["aead", "hmac", "sha2", "aes", "sha3", "md-5", "crc32fast"]
+outbound-vmess = ["aead", "hmac", "aes", "sha3", "md-5", "crc32fast"]
 
 # Inbounds
-inbound-trojan = ["sha2", "hex"]
+inbound-trojan = ["hex"]
 inbound-vless = ["tls"]
-inbound-vmess = ["aead", "hmac", "sha2", "aes", "sha3", "md-5", "crc32fast"]
+inbound-vmess = ["aead", "hmac", "aes", "sha3", "md-5", "crc32fast"]
 inbound-mixed = ["inbound-http", "inbound-socks"]
 inbound-hysteria2 = ["quic", "blake2", "quinn-proto", "url", "h2", "http"]
 inbound-tuic = ["quic", "tokio/macros"]
-inbound-anytls = ["sha2", "md-5", "tokio-util"]
-inbound-sail = ["inbound-tls", "inbound-anytls", "base64", "sha2"]
+inbound-anytls = ["md-5", "tokio-util"]
+inbound-sail = ["inbound-tls", "inbound-anytls", "base64"]
 # ShadowTLS v3, handing its connections to the inbound its detour names.
-inbound-shadowtls = ["hmac", "sha-1", "sha2"]
+inbound-shadowtls = ["hmac", "sha-1"]
 inbound-mptp = []
 inbound-shadowsocks = ["aead", "hkdf", "sha-1", "md-5", "tokio-util", "blake3", "base64"]
 inbound-socks = []
@@ -195,7 +195,7 @@ inbound-grpc = ["h2", "http"]
 inbound-amux = ["tokio-util"]
 inbound-quic = ["quic"]
 inbound-tls = ["tls"]
-inbound-reality = ["tls", "hkdf", "sha2", "hmac", "aes-gcm", "hex", "base64"]
+inbound-reality = ["tls", "hkdf", "hmac", "aes-gcm", "hex", "base64"]
 inbound-cat = ["tokio/io-std"]
 inbound-nf = ["libloading"]
 inbound-direct = []
@@ -317,8 +317,9 @@ base64 = { version = "0.22", optional = true }
 blake3 = { version = "1", optional = true }
 memchr = { version = "2", optional = true }
 
-# Trojan
-sha2 = { version = "0.10", optional = true }
+# Trojan / secret comparison
+sha2 = "0.10"
+subtle = { version = "2.6", default-features = false }
 hex = { version = "0.4", optional = true }
 
 # VMess
@@ -395,7 +396,6 @@ libc = "0.2"
 aes-gcm = "0.10"
 chacha20poly1305 = "0.10"
 rcgen = "0.13"
-sha2 = "0.10"
 tokio = { version = "1.53.3", features = ["fs", "sync", "io-util", "net", "time", "rt", "rt-multi-thread", "test-util"] }
 
 [build-dependencies]

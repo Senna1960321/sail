@@ -86,14 +86,17 @@ fn build(ctx: &mut OutboundContext<'_>) -> Result<BuiltEndpoint> {
     let options: WireGuardOptions = ctx.options()?;
     let settings = Settings::parse(&options, ctx.dialer.detour().is_some())
         .map_err(|e| anyhow!("[{}] endpoint: {}", ctx.tag, e))?;
-    let shared = Arc::new(Shared::new(
-        ctx.tag,
-        settings,
-        ctx.dialer.clone(),
-        ctx.dns_client.clone(),
-        ctx.env.options.netstack.clone(),
-        ctx.task_class,
-    ));
+    let shared = Arc::new(
+        Shared::new(
+            ctx.tag,
+            settings,
+            ctx.dialer.clone(),
+            ctx.dns_client.clone(),
+            ctx.env.options.netstack.clone(),
+            ctx.task_class,
+        )
+        .with_outbound_only(ctx.endpoint_outbound_only),
+    );
     Ok(BuiltEndpoint {
         outbound: shared.outbound(),
         server: Arc::new(Server(shared)),
@@ -110,6 +113,8 @@ struct Shared {
     netstack: Netstack,
     /// The class of its tasks: a provider's member's are contained.
     class: TaskClass,
+    outbound_only: bool,
+    on_demand: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send + Sync>>>,
     started: AtomicBool,
     state: watch::Sender<State>,
     /// What the tunnel sends on, while it runs. Its lock orders a stop
@@ -209,6 +214,8 @@ impl Shared {
             dns_client,
             netstack,
             class,
+            outbound_only: false,
+            on_demand: parking_lot::Mutex::new(None),
             started: AtomicBool::new(false),
             state: watch::Sender::new(State::Starting),
             bind: parking_lot::Mutex::new(None),
@@ -216,6 +223,11 @@ impl Shared {
             #[cfg(test)]
             test_transport: parking_lot::Mutex::new(None),
         }
+    }
+
+    fn with_outbound_only(mut self, outbound_only: bool) -> Self {
+        self.outbound_only = outbound_only;
+        self
     }
 
     /// The endpoint as an outbound.
@@ -249,6 +261,10 @@ impl Shared {
     /// The running endpoint, once it is up; an error at once if it has
     /// stopped.
     async fn running(&self) -> io::Result<Arc<Running>> {
+        let trigger = self.on_demand.lock().take();
+        if let Some(trigger) = trigger {
+            trigger();
+        }
         let stopped = || {
             io::Error::new(
                 io::ErrorKind::NotConnected,
@@ -277,6 +293,7 @@ impl Shared {
     /// outbound; every dial fails from then on. Its tasks end as they are
     /// aborted, or as the stack and the tunnel they work on are gone.
     fn stop(&self) {
+        let _ = self.on_demand.lock().take();
         let bind = {
             let mut bind = self.bind.lock();
             self.state.send_replace(State::Stopped);
@@ -385,8 +402,7 @@ impl Shared {
 
     async fn run(
         self: Arc<Self>,
-        dispatcher: Arc<Dispatcher>,
-        nat_manager: Arc<NatManager>,
+        inbound: Option<(Arc<Dispatcher>, Arc<NatManager>)>,
     ) -> Result<()> {
         let _stop = StopOnDrop(self.clone());
         let peers = self.resolve_peers().await;
@@ -408,8 +424,10 @@ impl Shared {
         for (peer, endpoint) in self.settings.peers.iter().zip(&peers) {
             let mut config = peer.config.clone();
             config.endpoint = *endpoint;
-            for &(ip, len) in &config.allowed_ips {
-                users.insert(ip, len, dispatcher.env().users.bind(&peer.name));
+            if let Some((dispatcher, _)) = &inbound {
+                for &(ip, len) in &config.allowed_ips {
+                    users.insert(ip, len, dispatcher.env().users.bind(&peer.name));
+                }
             }
             device
                 .add_peer(config)
@@ -460,11 +478,18 @@ impl Shared {
         }
         info!("wireguard [{}]: started", self.tag);
 
+        let outbound_only = inbound.is_none();
+        let (local_v4, local_v6) = (running.v4, running.v6);
         // Out of the tunnel, into the stack. The stack takes packets up to
         // its max_packet_size, so a peer with a larger MTU (a kernel peer at
         // 1420, to an endpoint at 1408) is fine.
         let pump_in = async move {
             while let Some(packet) = from_tunnel.recv().await {
+                if outbound_only
+                    && !allow_outbound_only_inbound_packet(&packet.packet, local_v4, local_v6)
+                {
+                    continue;
+                }
                 if stack_in_tx.send(packet.packet).await.is_err() {
                     return;
                 }
@@ -479,38 +504,6 @@ impl Shared {
                 }
             }
         };
-        let users = Arc::new(users);
-        let accept_loop = {
-            let tag = self.tag.clone();
-            let users = users.clone();
-            let dispatcher = dispatcher.clone();
-            async move {
-                while let Some(conn) = accepted.recv().await {
-                    let sess = Session {
-                        network: Network::Tcp,
-                        source: conn.connection.source,
-                        local_addr: conn.connection.destination,
-                        destination: SocksAddr::Ip(conn.connection.destination),
-                        inbound_tag: tag.clone(),
-                        user: users.lookup(conn.connection.source.ip()).cloned(),
-                        ..Default::default()
-                    };
-                    let dispatcher = dispatcher.clone();
-                    crate::runtime::scope::spawn("wireguard stream", async move {
-                        dispatcher.dispatch_stream(sess, conn.stream).await;
-                    });
-                }
-            }
-        };
-        let datagram_loop = handle_datagrams(
-            datagrams,
-            udp_reply,
-            self.tag.clone(),
-            running,
-            users,
-            nat_manager,
-            flow_capacity,
-        );
         // Each on a task of its own, so that they run in parallel; the set
         // aborts them all when the endpoint stops, or is dropped. The end
         // of any, a panic caught among them, ends the endpoint.
@@ -542,14 +535,58 @@ impl Shared {
             tunnel_ended.await;
             "tunnel"
         });
-        spawn_child_of(class, &mut tasks, "wireguard endpoint task", async move {
-            accept_loop.await;
-            "accept"
-        });
-        spawn_child_of(class, &mut tasks, "wireguard endpoint task", async move {
-            datagram_loop.await;
-            "datagrams"
-        });
+        match inbound {
+            Some((dispatcher, nat_manager)) => {
+                let users = Arc::new(users);
+                let accept_loop = {
+                    let tag = self.tag.clone();
+                    let users = users.clone();
+                    let dispatcher = dispatcher.clone();
+                    async move {
+                        while let Some(conn) = accepted.recv().await {
+                            let sess = Session {
+                                network: Network::Tcp,
+                                source: conn.connection.source,
+                                local_addr: conn.connection.destination,
+                                destination: SocksAddr::Ip(conn.connection.destination),
+                                inbound_tag: tag.clone(),
+                                user: users.lookup(conn.connection.source.ip()).cloned(),
+                                ..Default::default()
+                            };
+                            let dispatcher = dispatcher.clone();
+                            crate::runtime::scope::spawn("wireguard stream", async move {
+                                dispatcher.dispatch_stream(sess, conn.stream).await;
+                            });
+                        }
+                    }
+                };
+                let datagram_loop = handle_datagrams(
+                    datagrams,
+                    udp_reply,
+                    self.tag.clone(),
+                    running,
+                    users,
+                    nat_manager,
+                    flow_capacity,
+                );
+                spawn_child_of(class, &mut tasks, "wireguard endpoint task", async move {
+                    accept_loop.await;
+                    "accept"
+                });
+                spawn_child_of(class, &mut tasks, "wireguard endpoint task", async move {
+                    datagram_loop.await;
+                    "datagrams"
+                });
+            }
+            None => {
+                let datagram_loop =
+                    handle_datagrams_outbound_only(datagrams, accepted, udp_reply, running);
+                spawn_child_of(class, &mut tasks, "wireguard endpoint task", async move {
+                    datagram_loop.await;
+                    "datagrams"
+                });
+            }
+        }
         if tracing::enabled!(tracing::Level::DEBUG) {
             let mut control = control.clone();
             let tag = self.tag.clone();
@@ -660,14 +697,147 @@ async fn handle_datagrams(
     }
 }
 
+/// Filters raw IP packets received from the WireGuard tunnel in
+/// `outbound_only` mode: drops any packet not addressed to the endpoint's
+/// own local tunnel IPv4/IPv6 address and any remote-initiated TCP `SYN`
+/// (without `ACK`) or tiny TCP fragment that could obscure TCP flags.
+fn allow_outbound_only_inbound_packet(
+    packet: &[u8],
+    local_v4: Option<Ipv4Addr>,
+    local_v6: Option<Ipv6Addr>,
+) -> bool {
+    let Some(&first) = packet.first() else {
+        return false;
+    };
+    match first >> 4 {
+        4 => {
+            if packet.len() < 20 {
+                return false;
+            }
+            let ihl = usize::from(first & 0x0f) * 4;
+            if ihl < 20 || packet.len() < ihl {
+                return false;
+            }
+            let dst = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
+            if Some(dst) != local_v4 {
+                return false;
+            }
+            let proto = packet[9];
+            let frag = u16::from_be_bytes([packet[6], packet[7]]);
+            let frag_offset = frag & 0x1fff;
+            match proto {
+                6 => {
+                    if frag_offset == 0 {
+                        if packet.len() < ihl + 14 {
+                            return false;
+                        }
+                        let flags = packet[ihl + 13];
+                        if (flags & 0x02) != 0 && (flags & 0x10) == 0 {
+                            return false;
+                        }
+                        true
+                    } else {
+                        // Reject RFC 1858 tiny fragments overlapping the TCP flags byte.
+                        frag_offset >= 2
+                    }
+                }
+                1 | 17 => true,
+                _ => false,
+            }
+        }
+        6 => {
+            if packet.len() < 40 {
+                return false;
+            }
+            let Ok(dst_bytes) = <[u8; 16]>::try_from(&packet[24..40]) else {
+                return false;
+            };
+            if Some(Ipv6Addr::from(dst_bytes)) != local_v6 {
+                return false;
+            }
+            let mut next_hdr = packet[6];
+            let mut offset = 40usize;
+            for _ in 0..8 {
+                match next_hdr {
+                    // Hop-by-Hop, Routing, Destination Options
+                    0 | 43 | 60 => {
+                        if packet.len() < offset + 8 {
+                            return false;
+                        }
+                        let hdr_len = (usize::from(packet[offset + 1]) + 1) * 8;
+                        if packet.len() < offset + hdr_len {
+                            return false;
+                        }
+                        next_hdr = packet[offset];
+                        offset += hdr_len;
+                    }
+                    // IPv6 Fragment Header
+                    44 => {
+                        if packet.len() < offset + 8 {
+                            return false;
+                        }
+                        let inner = packet[offset];
+                        let frag_field =
+                            u16::from_be_bytes([packet[offset + 2], packet[offset + 3]]);
+                        let frag_offset = frag_field >> 3;
+                        offset += 8;
+                        if frag_offset != 0 {
+                            if inner == 6 && frag_offset < 2 {
+                                return false;
+                            }
+                            return matches!(inner, 6 | 17 | 58);
+                        }
+                        next_hdr = inner;
+                    }
+                    6 => {
+                        if packet.len() < offset + 14 {
+                            return false;
+                        }
+                        let flags = packet[offset + 13];
+                        return !((flags & 0x02) != 0 && (flags & 0x10) == 0);
+                    }
+                    17 | 58 => return true,
+                    _ => return false,
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Outbound-only datagram loop: delivers replies solely to active outbound
+/// UDP flows (`running.flows`) and drops unsolicited inbound traffic while
+/// keeping `accepted` and `_reply` alive for the lifetime of the stack.
+async fn handle_datagrams_outbound_only<A>(
+    mut uplink: mpsc::Receiver<NativeUdpDatagram>,
+    mut accepted: mpsc::Receiver<A>,
+    _reply: NativeUdpReplyHandle,
+    running: Arc<Running>,
+) {
+    loop {
+        tokio::select! {
+            datagram = uplink.recv() => {
+                let Some(datagram) = datagram else { return };
+                let outbound = running.flows.lock().get(&datagram.destination).cloned();
+                if let Some(flow) = outbound {
+                    let _ = flow.try_send((datagram.source, datagram.payload.to_vec()));
+                }
+            }
+            Some(conn) = accepted.recv() => {
+                drop(conn);
+            }
+        }
+    }
+}
+
 /// The endpoint's running side, started with the instance.
 struct Server(Arc<Shared>);
 
-impl EndpointServer for Server {
-    fn start(
+impl Server {
+    fn start_with(
         &self,
-        dispatcher: Arc<Dispatcher>,
-        nat_manager: Arc<NatManager>,
+        inbound: Option<(Arc<Dispatcher>, Arc<NatManager>)>,
     ) -> Result<crate::Runner> {
         if self.0.started.swap(true, Ordering::SeqCst) {
             return Err(anyhow!("started already"));
@@ -682,12 +852,43 @@ impl EndpointServer for Server {
                 shared.class,
                 &mut task,
                 "wireguard endpoint",
-                shared.run(dispatcher, nat_manager),
+                shared.run(inbound),
             );
             if let Some(Ok(Err(e))) = task.join_next().await {
                 error!("wireguard [{}]: {:#}", tag, e);
             }
         }))
+    }
+}
+
+impl EndpointServer for Server {
+    fn outbound_only(&self) -> bool {
+        self.0.outbound_only
+    }
+
+    fn start(
+        &self,
+        dispatcher: Arc<Dispatcher>,
+        nat_manager: Arc<NatManager>,
+    ) -> Result<crate::Runner> {
+        if self.0.outbound_only {
+            self.start_with(None)
+        } else {
+            self.start_with(Some((dispatcher, nat_manager)))
+        }
+    }
+
+    fn start_outbound(&self) -> Result<crate::Runner> {
+        self.start_with(None)
+    }
+
+    fn set_on_demand(&self, trigger: Box<dyn FnOnce() + Send + Sync>) {
+        let mut slot = self.0.on_demand.lock();
+        if !self.0.started.load(Ordering::SeqCst)
+            && !matches!(*self.0.state.borrow(), State::Stopped)
+        {
+            *slot = Some(trigger);
+        }
     }
 
     fn stop(&self) {
@@ -1103,5 +1304,133 @@ mod tests {
         assert!(report.clean(), "{:?}", report);
         until(&shared, |s| matches!(s, State::Stopped)).await;
         drop(run);
+    }
+
+    #[test]
+    fn outbound_only_filter_drops_inbound_syn_and_foreign_destinations() {
+        let local_v4 = Some(Ipv4Addr::new(10, 77, 0, 2));
+        let v6_ip = "fd77::2".parse::<Ipv6Addr>().unwrap();
+        let local_v6 = Some(v6_ip);
+
+        let v4_tcp = |dst: [u8; 4], flags: u8, frag_word: u16| -> Vec<u8> {
+            let mut pkt = vec![0u8; 40];
+            pkt[0] = 0x45;
+            pkt[2..4].copy_from_slice(&40u16.to_be_bytes());
+            pkt[6..8].copy_from_slice(&frag_word.to_be_bytes());
+            pkt[8] = 64;
+            pkt[9] = 6;
+            pkt[12..16].copy_from_slice(&[10, 77, 0, 1]);
+            pkt[16..20].copy_from_slice(&dst);
+            pkt[33] = flags;
+            pkt
+        };
+
+        // Inbound SYN without ACK to local tunnel IP is dropped.
+        assert!(!allow_outbound_only_inbound_packet(
+            &v4_tcp([10, 77, 0, 2], 0x02, 0),
+            local_v4,
+            local_v6
+        ));
+        // SYN+ACK and ACK replies to local tunnel IP are allowed.
+        assert!(allow_outbound_only_inbound_packet(
+            &v4_tcp([10, 77, 0, 2], 0x12, 0),
+            local_v4,
+            local_v6
+        ));
+        assert!(allow_outbound_only_inbound_packet(
+            &v4_tcp([10, 77, 0, 2], 0x10, 0),
+            local_v4,
+            local_v6
+        ));
+        // Foreign LAN/loopback destination IPs are dropped even for ACK/UDP.
+        assert!(!allow_outbound_only_inbound_packet(
+            &v4_tcp([192, 168, 1, 1], 0x10, 0),
+            local_v4,
+            local_v6
+        ));
+        assert!(!allow_outbound_only_inbound_packet(
+            &v4_tcp([127, 0, 0, 1], 0x12, 0),
+            local_v4,
+            local_v6
+        ));
+        // Tiny TCP fragments overlapping the flags byte (offset 1) are dropped.
+        assert!(!allow_outbound_only_inbound_packet(
+            &v4_tcp([10, 77, 0, 2], 0x10, 1),
+            local_v4,
+            local_v6
+        ));
+
+        // IPv6 inbound SYN without ACK (including behind Hop-by-Hop ext header) is dropped.
+        let mut v6_syn = vec![0u8; 68];
+        v6_syn[0] = 0x60;
+        v6_syn[6] = 0; // Hop-by-Hop
+        v6_syn[24..40].copy_from_slice(&v6_ip.octets());
+        v6_syn[40] = 6; // Next header: TCP
+        v6_syn[41] = 0; // 8-byte ext header
+        v6_syn[48 + 13] = 0x02; // SYN
+        assert!(!allow_outbound_only_inbound_packet(
+            &v6_syn, local_v4, local_v6
+        ));
+        v6_syn[48 + 13] = 0x12; // SYN+ACK
+        assert!(allow_outbound_only_inbound_packet(
+            &v6_syn, local_v4, local_v6
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn on_demand_outbound_member_does_not_bind_until_first_dial() {
+        use crate::adapter::registry::start_outbound_member;
+
+        let options: WireGuardOptions =
+            serde_json::from_value(options(serde_json::json!({}))).unwrap();
+        let shared = Arc::new(
+            Shared::new(
+                "p/lazy-wg",
+                Settings::parse(&options, false).unwrap(),
+                Dialer::system(),
+                dns(),
+                Netstack::default(),
+                TaskClass::Contained,
+            )
+            .with_outbound_only(true),
+        );
+        let server: AnyEndpointServer = Arc::new(Server(shared.clone()));
+        assert!(server.outbound_only());
+        let scope = TaskScope::default();
+        let handle = tokio::runtime::Handle::current();
+        let run_slot: Arc<std::sync::Mutex<Option<crate::adapter::registry::MemberRun>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        {
+            let server_for_cb = server.clone();
+            let scope_for_cb = scope.clone();
+            let run_slot_cb = run_slot.clone();
+            server.set_on_demand(Box::new(move || {
+                let started =
+                    start_outbound_member(&server_for_cb, &handle, &scope_for_cb).unwrap();
+                *run_slot_cb.lock().unwrap() = Some(started);
+            }));
+        }
+        // Unselected: no socket bound and not started yet.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!shared.started.load(Ordering::SeqCst));
+        assert!(shared.bind.lock().is_none());
+
+        // First outbound UDP session triggers lazy start and binds the socket.
+        let sess = Session {
+            destination: SocksAddr::Ip("10.0.0.9:53".parse().unwrap()),
+            ..Default::default()
+        };
+        let _datagram = shared
+            .outbound()
+            .datagram()
+            .unwrap()
+            .handle(&sess, None)
+            .await
+            .unwrap();
+        assert!(shared.started.load(Ordering::SeqCst));
+        assert!(shared.bind.lock().is_some());
+
+        let _ = run_slot.lock().unwrap().take();
+        let _ = scope.stop(Duration::from_secs(2)).await;
     }
 }

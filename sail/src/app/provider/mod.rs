@@ -62,11 +62,17 @@ impl StartContext {
         nat: &Arc<NatManager>,
         scope: TaskScope,
     ) -> Self {
+        let handle = tokio::runtime::Handle::try_current().ok();
         let (dispatcher, nat) = (Arc::downgrade(dispatcher), Arc::downgrade(nat));
         StartContext(Arc::new(move |server| {
             let (Some(dispatcher), Some(nat)) = (dispatcher.upgrade(), nat.upgrade()) else {
                 anyhow::bail!("the instance has stopped");
             };
+            if server.outbound_only() {
+                if let Some(handle) = &handle {
+                    return crate::adapter::registry::start_outbound_member(server, handle, &scope);
+                }
+            }
             crate::adapter::registry::start_member(server, dispatcher, nat, &scope)
         }))
     }
@@ -83,11 +89,12 @@ impl Starter {
     }
 }
 
-/// A member that is an endpoint: its running side, which runs from when
-/// the instance can run it until the member is retired.
+/// A member that is an endpoint: its running side, started lazily on first
+/// outbound dial once the instance is running, until the member is retired.
 pub(crate) struct EndpointMember {
     tag: String,
     server: AnyEndpointServer,
+    stopped: std::sync::atomic::AtomicBool,
     run: Mutex<Option<MemberRun>>,
 }
 
@@ -96,6 +103,7 @@ impl EndpointMember {
         EndpointMember {
             tag,
             server,
+            stopped: std::sync::atomic::AtomicBool::new(false),
             run: Mutex::new(None),
         }
     }
@@ -104,23 +112,45 @@ impl EndpointMember {
         self.run.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Starts it, unless it runs. One that does not start fails its dials,
-    /// as one that stopped does.
-    fn start(&self, start: &StartContext) {
+    /// Arms lazy startup on first dial rather than eagerly opening a socket
+    /// for every unselected provider member.
+    fn arm(self: &Arc<Self>, start: &StartContext) {
+        if self.stopped.load(std::sync::atomic::Ordering::SeqCst) || self.running().is_some() {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        let start = start.clone();
+        self.server.set_on_demand(Box::new(move || {
+            if let Some(member) = weak.upgrade() {
+                member.start_now(&start);
+            }
+        }));
+    }
+
+    /// Starts it at once, unless it already runs or has been retired.
+    fn start_now(&self, start: &StartContext) {
         let mut run = self.running();
-        if run.is_some() {
+        if run.is_some() || self.stopped.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
         match (start.0)(&self.server) {
             Ok(started) => *run = Some(started),
-            Err(e) => tracing::warn!("[{}] endpoint: not started: {:#}", self.tag, e),
+            Err(e) => {
+                tracing::warn!("[{}] endpoint: not started: {:#}", self.tag, e);
+                self.server.stop();
+            }
         }
     }
 
     /// Stops it: its socket and its stack go at once, and its dials fail.
     fn stop(&self) {
-        if let Some(run) = self.running().take() {
+        self.stopped
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let run = self.running().take();
+        if let Some(run) = run {
             run.stop();
+        } else {
+            self.server.stop();
         }
     }
 }

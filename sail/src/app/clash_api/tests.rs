@@ -110,3 +110,11 @@ fn sing_box_s_place_is_read_and_one_place_only() {
     .unwrap_err();
     assert!(err.to_string().contains("keep one"), "{}", err);
 }
+
+#[test]
+fn delay_timeout_is_clamped_to_sixty_seconds() {
+    let mut params = std::collections::HashMap::new();
+    params.insert("timeout".to_string(), "999999".to_string());
+    let (_, timeout) = proxies::test_params(&params).ok().unwrap();
+    assert_eq!(timeout, std::time::Duration::from_millis(60_000));
+}

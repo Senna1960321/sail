@@ -46,6 +46,42 @@ impl Limits {
             total_mbps: limits.total_mbps,
         }
     }
+
+    /// Validates that no numeric limit is set to `Some(0)` (use `None` for
+    /// unlimited), matching `config::UserLimits::check`.
+    pub fn check(&self, name: &str) -> anyhow::Result<()> {
+        let field = |f: &str| format!("user_limits.{}.{}", name, f);
+        for (field_name, max) in [
+            ("max_connections", self.max_connections),
+            ("max_tcp_connections", self.max_tcp_connections),
+        ] {
+            if max == Some(0) {
+                return Err(anyhow::anyhow!(
+                    "{}: must be more than 0; leave it out for no limit",
+                    field(field_name)
+                ));
+            }
+        }
+        for (field_name, mbps) in [
+            ("up_mbps", self.up_mbps),
+            ("down_mbps", self.down_mbps),
+            ("total_mbps", self.total_mbps),
+        ] {
+            if mbps == Some(0) {
+                return Err(anyhow::anyhow!(
+                    "{}: must be more than 0; leave it out for no limit",
+                    field(field_name)
+                ));
+            }
+        }
+        if self.quota_bytes == Some(0) {
+            return Err(anyhow::anyhow!(
+                "{}: must be more than 0; leave it out for no limit",
+                field("quota_bytes")
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// What shuts a user out.
@@ -82,6 +118,74 @@ impl fmt::Display for Status {
             (true, false) => f.write_str("over its quota"),
             (false, true) => f.write_str("expired"),
             (true, true) => f.write_str("over its quota and expired"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limits_check_rejects_zero_values() {
+        assert!(Limits::default().check("alice").is_ok());
+        let valid = Limits {
+            max_connections: Some(10),
+            max_tcp_connections: Some(5),
+            quota_bytes: Some(1024),
+            expire_at: None,
+            up_mbps: Some(100),
+            down_mbps: Some(100),
+            total_mbps: Some(200),
+        };
+        assert!(valid.check("alice").is_ok());
+
+        for (bad, field) in [
+            (
+                Limits {
+                    max_connections: Some(0),
+                    ..Default::default()
+                },
+                "max_connections",
+            ),
+            (
+                Limits {
+                    max_tcp_connections: Some(0),
+                    ..Default::default()
+                },
+                "max_tcp_connections",
+            ),
+            (
+                Limits {
+                    up_mbps: Some(0),
+                    ..Default::default()
+                },
+                "up_mbps",
+            ),
+            (
+                Limits {
+                    down_mbps: Some(0),
+                    ..Default::default()
+                },
+                "down_mbps",
+            ),
+            (
+                Limits {
+                    total_mbps: Some(0),
+                    ..Default::default()
+                },
+                "total_mbps",
+            ),
+            (
+                Limits {
+                    quota_bytes: Some(0),
+                    ..Default::default()
+                },
+                "quota_bytes",
+            ),
+        ] {
+            let err = bad.check("alice").unwrap_err().to_string();
+            assert!(err.contains(field), "{}: {}", field, err);
         }
     }
 }

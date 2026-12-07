@@ -103,6 +103,7 @@ impl RuntimeManager {
     /// configuration sets, until a reload changes what it sets for the
     /// user.
     pub fn set_user_limits(&self, name: &str, limits: Limits) -> Result<(), Error> {
+        limits.check(name).map_err(Error::Config)?;
         let user = self.user_ref(name)?;
         self.env.users.set_limit(&user, limits);
         Ok(())

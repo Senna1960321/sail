@@ -144,12 +144,18 @@ impl Instance {
         dns_client
             .load()
             .set_dispatcher(Arc::downgrade(&dispatcher));
-        // An endpoint is an inbound too.
+        // An endpoint is an inbound too, unless it is outbound-only.
         let inbounds: Vec<crate::config::Inbound> = config
             .inbounds
             .iter()
             .cloned()
-            .chain(config.endpoints.iter().map(|e| e.as_inbound()))
+            .chain(
+                config
+                    .endpoints
+                    .iter()
+                    .filter(|e| !e.outbound_only)
+                    .map(|e| e.as_inbound()),
+            )
             .collect();
         for inbound in &inbounds {
             dispatcher.set_inbound_type(&inbound.tag, Some(&inbound.protocol));
@@ -236,9 +242,12 @@ impl Instance {
         let mut inbounds = inbound_manager.lock().unwrap_or_else(|e| e.into_inner());
         inbounds.start_network_listeners()?;
         for (tag, server) in self.outbound_manager.load().endpoint_servers() {
-            let runner = server
-                .start(self.dispatcher.clone(), self.nat_manager.clone())
-                .map_err(|e| anyhow::anyhow!("[{}] endpoint: {}", tag, e))?;
+            let runner = if server.outbound_only() {
+                server.start_outbound()
+            } else {
+                server.start(self.dispatcher.clone(), self.nat_manager.clone())
+            }
+            .map_err(|e| anyhow::anyhow!("[{}] endpoint: {}", tag, e))?;
             runners.push(runner);
         }
         // A provider's members that are endpoints run contained, in the

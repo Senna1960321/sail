@@ -203,18 +203,17 @@ pub(super) fn authenticate(
     let decoded = BASE64_STANDARD.decode(credentials.trim()).ok()?;
     let decoded = String::from_utf8(decoded).ok()?;
     let (username, password) = decoded.split_once(':')?;
-    let (expected, user) = users.get(username)?;
-    if constant_time_eq(expected.as_bytes(), password.as_bytes()) && !crate::user::shut_out(user) {
+    let Some((expected, user)) = users.get(username) else {
+        let _ = crate::common::secret::constant_time_eq(b"", password.as_bytes());
+        return None;
+    };
+    if crate::common::secret::constant_time_eq(expected.as_bytes(), password.as_bytes())
+        && !crate::user::shut_out(user)
+    {
         Some(user.clone())
     } else {
         None
     }
-}
-
-/// Compares without an early exit, so that timing does not tell how much of
-/// a guessed password was right.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 struct HttpStream {

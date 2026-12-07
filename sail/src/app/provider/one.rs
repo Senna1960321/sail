@@ -305,7 +305,7 @@ impl Provider {
     /// warnings are logged, naming the provider.
     fn read(&self, body: &[u8]) -> Result<Vec<(String, Value)>> {
         let body = String::from_utf8_lossy(body);
-        let read = subscription::read(&body, &self.selection)?;
+        let read = subscription::read_for_provider(&body, &self.selection, &self.tag)?;
         for warning in &read.warnings {
             warn!("outbound provider [{}]: {}", self.tag, warning);
         }
@@ -476,42 +476,126 @@ impl Provider {
         let proxies = state.proxies.clone();
         let mut before: HashMap<Arc<str>, Built> =
             state.built.drain(..).map(|b| (b.name.clone(), b)).collect();
-        let mut handlers = handlers.clone();
-        let mut built: Vec<Built> = Vec::with_capacity(proxies.len());
+        let inline = self.config.kind == OutboundProviderKind::Inline;
+        let prefix = format!("{}/", self.tag);
+        let mut handlers: HashMap<String, AnyOutboundHandler> = if inline {
+            handlers.clone()
+        } else {
+            handlers
+                .iter()
+                .filter(|(k, _)| !k.starts_with(&prefix))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        };
+        let mut unique: Vec<(&str, &Value)> = Vec::with_capacity(proxies.len());
+        let mut name_to_idx: HashMap<&str, usize> = HashMap::with_capacity(proxies.len());
         let mut failed = Vec::new();
         for (name, outbound) in proxies.iter() {
-            if built.iter().any(|b| &*b.name == name) {
+            if name_to_idx.contains_key(name.as_str()) {
                 failed.push(format!("{:?}: another is so named", name));
                 continue;
             }
-            if let Some(kept) = before.remove(name.as_str()) {
+            let idx = unique.len();
+            name_to_idx.insert(name.as_str(), idx);
+            unique.push((name.as_str(), outbound));
+        }
+
+        let n = unique.len();
+        let mut valid = vec![true; n];
+        let mut indegree = vec![0usize; n];
+        let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
+        if !inline {
+            for (i, &(name, outbound)) in unique.iter().enumerate() {
+                if let Some(detour) = outbound.get("detour").and_then(Value::as_str) {
+                    if let Some(peer) = detour.strip_prefix(&prefix) {
+                        match name_to_idx.get(peer) {
+                            Some(&dep_idx) if dep_idx != i => {
+                                dependents[dep_idx].push(i);
+                                indegree[i] = 1;
+                            }
+                            _ => {
+                                valid[i] = false;
+                                failed.push(format!(
+                                    "{:?}: depends on {:?}, which is not in provider [{}]",
+                                    name, peer, self.tag
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut queue = std::collections::VecDeque::with_capacity(n);
+        for i in 0..n {
+            if valid[i] && indegree[i] == 0 {
+                queue.push_back(i);
+            }
+        }
+        let mut topo_order = Vec::with_capacity(n);
+        let mut scheduled = vec![false; n];
+        while let Some(u) = queue.pop_front() {
+            scheduled[u] = true;
+            topo_order.push(u);
+            for &v in &dependents[u] {
+                if !valid[v] {
+                    continue;
+                }
+                indegree[v] -= 1;
+                if indegree[v] == 0 {
+                    queue.push_back(v);
+                }
+            }
+        }
+        for i in 0..n {
+            if valid[i] && !scheduled[i] {
+                failed.push(format!(
+                    "{:?}: dialer-proxy cycle or unresolved dependency in provider [{}]",
+                    unique[i].0, self.tag
+                ));
+            }
+        }
+
+        let mut slots: Vec<Option<Built>> = vec![None; n];
+        for idx in topo_order {
+            let (name, outbound) = unique[idx];
+            if let Some(kept) = before.remove(name) {
                 if kept.outbound == *outbound && outbound.get("detour").is_none() {
-                    built.push(kept);
+                    if !inline {
+                        handlers.insert(format!("{}/{}", self.tag, name), kept.handler.clone());
+                    }
+                    slots[idx] = Some(kept);
                     continue;
                 }
                 kept.retire(&self.retired);
             }
             match self.build_one(name, outbound, &mut handlers, dns_client, env) {
-                Ok((handler, tasks, endpoint)) => built.push(Built {
-                    name: name.as_str().into(),
-                    outbound: outbound.clone(),
-                    handler,
-                    tasks,
-                    endpoint,
-                }),
-                Err(e) if self.config.kind == OutboundProviderKind::Inline => {
+                Ok((handler, tasks, endpoint)) => {
+                    if !inline {
+                        handlers.insert(format!("{}/{}", self.tag, name), handler.clone());
+                    }
+                    slots[idx] = Some(Built {
+                        name: name.into(),
+                        outbound: outbound.clone(),
+                        handler,
+                        tasks,
+                        endpoint,
+                    });
+                }
+                Err(e) if inline => {
                     return Err(anyhow!("outbound_providers: [{}]: {:#}", self.tag, e));
                 }
                 Err(e) => failed.push(format!("{:?}: {:#}", name, e)),
             }
         }
+        let built: Vec<Built> = slots.into_iter().flatten().collect();
         for gone in before.into_values() {
             gone.retire(&self.retired);
         }
-        // Once the instance can run them; until then, as it starts.
+        // Once the instance can run them, arm lazy start on first dial.
         if let Some(start) = self.starter.get() {
             for endpoint in built.iter().filter_map(|b| b.endpoint.as_ref()) {
-                endpoint.start(&start);
+                endpoint.arm(&start);
             }
         }
         if !failed.is_empty() {
@@ -571,6 +655,7 @@ impl Provider {
             Some(_) => {
                 let mut endpoint: Endpoint = serde_json::from_value(outbound.clone())?;
                 endpoint.tag = tag.clone();
+                endpoint.outbound_only = true;
                 (Vec::new(), vec![endpoint])
             }
             None => {
@@ -635,7 +720,7 @@ impl Provider {
         ))
     }
 
-    /// Starts its members that are endpoints, those that do not run.
+    /// Arms its members that are endpoints for on-demand start.
     pub(super) fn start_endpoints(&self, start: &StartContext) {
         for endpoint in self
             .state()
@@ -643,7 +728,7 @@ impl Provider {
             .iter()
             .filter_map(|b| b.endpoint.as_ref())
         {
-            endpoint.start(start);
+            endpoint.arm(start);
         }
     }
 
@@ -1164,5 +1249,57 @@ mod tests {
             url,
             "https://sub.example.com/secret/download/all?target=Surge"
         );
+    }
+
+    #[cfg(all(feature = "outbound-socks", feature = "outbound-direct"))]
+    #[test]
+    fn external_provider_topologically_orders_same_provider_detours_and_isolates_main_handlers() {
+        let dir = std::env::temp_dir().join(format!(
+            "sail-provider-detour-scope-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sub_file = dir.join("sub.yaml");
+        // `exit` appears before `entry`, `cyc-a`/`cyc-b` form a cycle, and
+        // `escape` attempts to reference main config's `private_out` (and even `p/sneak`).
+        std::fs::write(
+            &sub_file,
+            "proxies:\n\
+             - { name: exit, type: socks5, server: 127.0.0.1, port: 1081, dialer-proxy: entry }\n\
+             - { name: entry, type: socks5, server: 127.0.0.1, port: 1080 }\n\
+             - { name: cyc-a, type: socks5, server: 127.0.0.1, port: 1082, dialer-proxy: cyc-b }\n\
+             - { name: cyc-b, type: socks5, server: 127.0.0.1, port: 1083, dialer-proxy: cyc-a }\n\
+             - { name: escape, type: socks5, server: 127.0.0.1, port: 1084, dialer-proxy: private_out }\n",
+        )
+        .unwrap();
+
+        let mut env = RuntimeEnv::default();
+        env.host.data_dir = Some(dir.clone());
+        let cfg = config(serde_json::json!({
+            "type": "local",
+            "tag": "p",
+            "path": "sub.yaml",
+        }));
+        let provider = load(&cfg, &env, None);
+        let direct = crate::adapter::outbound::HandlerBuilder::default()
+            .tag("private_out".into())
+            .build();
+        let mut main_handlers = HashMap::new();
+        main_handlers.insert("private_out".to_string(), direct.clone());
+        main_handlers.insert("p/sneak".to_string(), direct);
+
+        provider.build(&main_handlers, &dns_client(), &env).unwrap();
+        let published: Vec<String> = provider
+            .members()
+            .load()
+            .members
+            .iter()
+            .map(|m| m.key.name.to_string())
+            .collect();
+        // Forward-referenced `exit -> entry` succeeded and preserved subscription order;
+        // cyclic and cross-boundary nodes were excluded without failing the provider.
+        assert_eq!(published, ["exit", "entry"]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

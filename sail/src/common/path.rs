@@ -59,6 +59,54 @@ pub fn stays_in(dir: Option<&Path>, path: &str) -> bool {
     }
 }
 
+/// Creates missing directories along `dir`, setting mode `0o700` on newly
+/// created directories on Unix without altering permissions on existing
+/// parent directories (such as `/tmp`).
+pub fn create_private_dirs(dir: &Path) -> std::io::Result<()> {
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+    }
+}
+
+/// Writes `data` to a freshly created regular file at `path` (replacing any
+/// existing non-directory entry first), setting mode `0o600` on Unix.
+pub fn write_private_new(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+            return Err(std::io::Error::other(format!(
+                "{}: is a directory",
+                path.display()
+            )));
+        }
+        Ok(_) => std::fs::remove_file(path)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(data)?;
+    file.flush()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

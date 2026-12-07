@@ -81,6 +81,9 @@ pub struct Host {
     pub kinds: crate::embed::kinds::HostKinds,
     /// The embedding host's own admission checks, run after sail's.
     pub admission_hooks: Option<crate::app::inbound::admission::HostHooksRef>,
+    /// Whether this run belongs to an `embed::Instance`, whose log level is
+    /// scoped to its own `InstanceLog` rather than the process subscriber.
+    pub embedded: bool,
 }
 
 /// The base URL of a Sub-Store backend. It may carry a secret path, so it
@@ -392,6 +395,7 @@ impl StartSettings {
                 events: None,
                 kinds: Default::default(),
                 admission_hooks: None,
+                embedded: false,
                 run_dir: match self.run_dir {
                     None => crate::platform::sweep::RunDir::Default,
                     Some(RunDirSetting::Dir(dir)) => crate::platform::sweep::RunDir::Dir(dir),

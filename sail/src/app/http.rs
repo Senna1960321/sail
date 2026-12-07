@@ -144,8 +144,10 @@ async fn get_following(
     limits: Limits,
 ) -> Result<Response> {
     let mut url = url::Url::parse(url).map_err(|e| anyhow!("url: {}", e))?;
+    let mut effective_headers: Vec<(String, String)> = headers.to_vec();
+    let mut effective_etag: Option<&str> = etag;
     for _ in 0..=MAX_REDIRECTS {
-        match get_once(conn, via, headers, &url, etag, limits).await? {
+        match get_once(conn, via, &effective_headers, &url, effective_etag, limits).await? {
             Step::Done(response) => return Ok(response),
             Step::Redirect(location) => {
                 // Neither the location nor the URL is named: either may carry
@@ -154,11 +156,55 @@ async fn get_following(
                     .join(&location)
                     .map_err(|e| anyhow!("redirect: bad Location: {}", e))?;
                 redirect_allowed(&url, &next)?;
+                if !same_origin(&url, &next) {
+                    effective_headers.retain(|(name, _)| !is_sensitive_redirect_header(name));
+                    effective_etag = None;
+                }
                 url = next;
             }
         }
     }
     Err(anyhow!("more than {} redirects", MAX_REDIRECTS))
+}
+
+fn same_origin(a: &url::Url, b: &url::Url) -> bool {
+    a.scheme().eq_ignore_ascii_case(b.scheme())
+        && match (a.host_str(), b.host_str()) {
+            (Some(ha), Some(hb)) => ha.eq_ignore_ascii_case(hb),
+            _ => false,
+        }
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+fn is_sensitive_redirect_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+        || name.eq_ignore_ascii_case("cookie")
+}
+
+fn validate_header_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || !name.bytes().all(|b| {
+            matches!(
+                b,
+                b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^'
+                    | b'_' | b'`' | b'|' | b'~' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z'
+            )
+        })
+    {
+        return Err(anyhow!("invalid HTTP header name {:?}", name));
+    }
+    Ok(())
+}
+
+fn validate_header_value(field: &str, value: &str) -> Result<()> {
+    if value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+        return Err(anyhow!(
+            "invalid control character in HTTP header {}",
+            field
+        ));
+    }
+    Ok(())
 }
 
 /// Whether a redirect from `from` to `to` is followed: to http or https
@@ -196,6 +242,13 @@ async fn get_once(
     limits: Limits,
 ) -> Result<Step> {
     let max_body = limits.max_body;
+    for (name, value) in headers {
+        validate_header_name(name)?;
+        validate_header_value(name, value)?;
+    }
+    if let Some(etag) = etag {
+        validate_header_value("If-None-Match", etag)?;
+    }
     let tls = match url.scheme() {
         "https" => true,
         "http" => false,
@@ -241,10 +294,16 @@ async fn get_once(
         path.push('?');
         path.push_str(query);
     }
+    if path.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err(anyhow!(
+            "url: path contains control characters or whitespace"
+        ));
+    }
     let authority = match url.port() {
         Some(port) => format!("{}:{}", url.host_str().unwrap_or_default(), port),
         None => url.host_str().unwrap_or_default().to_string(),
     };
+    validate_header_value("Host", &authority)?;
     let mut request = format!("GET {} HTTP/1.1\r\nConnection: close\r\n", path);
     let user_agent = format!("sail/{}", env!("CARGO_PKG_VERSION"));
     for (name, value) in [
@@ -457,10 +516,10 @@ async fn more(stream: &mut AnyStream, buf: &mut Vec<u8>) -> Result<()> {
 /// Writes `data` to `path` whole or not at all: a download's cache.
 pub(crate) fn write_atomically(path: &std::path::Path, data: &[u8]) -> Result<()> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+        crate::common::path::create_private_dirs(dir)?;
     }
     let partial = path.with_extension("partial");
-    std::fs::write(&partial, data)?;
+    crate::common::path::write_private_new(&partial, data)?;
     std::fs::rename(&partial, path)?;
     Ok(())
 }
@@ -728,6 +787,79 @@ mod tests {
             .to_string();
         assert_eq!(err, "redirect from https to http refused");
         assert!(!ok("https://a.example/x", "file:///etc/passwd"));
+    }
+
+    #[tokio::test]
+    async fn cross_origin_redirect_strips_credentials_and_etag_and_rejects_control_chars() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        assert!(validate_header_name("X-Bad\r\n").is_err());
+        assert!(validate_header_value("Authorization", "Bearer tok\r\nEvil: 1").is_err());
+
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let seen_target_req = Arc::new(std::sync::Mutex::new(String::new()));
+        let seen_clone = seen_target_req.clone();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = target_listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                *seen_clone.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await;
+            }
+        });
+
+        let origin_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = origin_listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                let redirect = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{}/sub\r\nContent-Length: 0\r\n\r\n",
+                    target_addr
+                );
+                let _ = s.write_all(redirect.as_bytes()).await;
+            }
+        });
+
+        let env = RuntimeEnv::default();
+        let dns = crate::app::dns::DnsClient::new(
+            &Default::default(),
+            Arc::new(crate::net::DialDefaults::default()),
+            &env,
+        )
+        .unwrap()
+        .into_shared();
+        let conn = Conn {
+            dispatcher: None,
+            dns,
+            env: &env,
+        };
+        let headers = vec![
+            ("Authorization".to_string(), "Bearer secret".to_string()),
+            ("Cookie".to_string(), "sid=123".to_string()),
+            ("Proxy-Authorization".to_string(), "Basic abc".to_string()),
+            ("X-Custom".to_string(), "kept".to_string()),
+        ];
+        let resp = get_with(
+            &conn,
+            &Via::Dialer(crate::net::Dialer::system()),
+            &headers,
+            &format!("http://{}/start", origin_addr),
+            Some("\"etag-1\""),
+            LIMITS,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(resp, Response::Body { data, .. } if data == b"ok"));
+        let forwarded = seen_target_req.lock().unwrap().to_ascii_lowercase();
+        assert!(!forwarded.contains("authorization:"), "{}", forwarded);
+        assert!(!forwarded.contains("cookie:"), "{}", forwarded);
+        assert!(!forwarded.contains("if-none-match:"), "{}", forwarded);
+        assert!(forwarded.contains("x-custom: kept"), "{}", forwarded);
     }
 }
 

@@ -1073,16 +1073,24 @@ impl DnsClient {
     }
 
     /// `request` as it goes to `server`: with the client subnet the server
-    /// sets.
+    /// sets, and a fresh CSPRNG transaction ID on the wire (restored to
+    /// `request.id()` before returning to the caller).
     fn wire(server: &Server, request: &Message) -> Result<Vec<u8>> {
-        match server.client_subnet {
+        use rand::RngCore;
+        let mut bytes = match server.client_subnet {
             Some(prefix) => {
                 let mut request = request.clone();
                 rules::set_client_subnet(&mut request, prefix);
-                Ok(request.to_vec()?)
+                request.to_vec()?
             }
-            None => Ok(request.to_vec()?),
+            None => request.to_vec()?,
+        };
+        if bytes.len() >= 2 {
+            let mut id = [0u8; 2];
+            rand::rngs::OsRng.fill_bytes(&mut id);
+            bytes[..2].copy_from_slice(&id);
         }
+        Ok(bytes)
     }
 
     /// Sends `request` until an answer comes, as many times as
@@ -1111,9 +1119,21 @@ impl DnsClient {
             let mut buf = vec![0u8; 4096];
             loop {
                 match tokio::time::timeout_at(deadline, r.recv_from(&mut buf)).await {
-                    // A late answer to an earlier attempt, or to nothing.
-                    Ok(Ok((n, _))) if buf.get(..2) != request.get(..2) || n < 2 => continue,
-                    Ok(Ok((n, _))) => return Self::parse(&buf[..n], request, server),
+                    // Ignore datagrams from unexpected sources or with mismatched TxID.
+                    Ok(Ok((n, from)))
+                        if !udp_source_matches(&from, addr)
+                            || n < 2
+                            || buf.get(..2) != request.get(..2) =>
+                    {
+                        continue;
+                    }
+                    Ok(Ok((n, _))) => match Self::parse(&buf[..n], request, server) {
+                        Ok(message) => return Ok(message),
+                        Err(e) => {
+                            debug!("{} ignored invalid UDP DNS packet: {}", server, e);
+                            continue;
+                        }
+                    },
                     Ok(Err(e)) => last_err = anyhow!("receive: {}", e),
                     Err(_) => last_err = anyhow!("timeout"),
                 }
@@ -1171,7 +1191,39 @@ impl DnsClient {
         if response.get(..2) != request.get(..2) {
             return Err(anyhow!("{}: an answer to another query", server));
         }
-        Message::from_vec(response).map_err(|e| anyhow!("{}: invalid answer: {}", server, e))
+        let mut msg = Message::from_vec(response)
+            .map_err(|e| anyhow!("{}: invalid answer: {}", server, e))?;
+        if msg.message_type() != MessageType::Response || msg.op_code() != OpCode::Query {
+            return Err(anyhow!("{}: not a query response", server));
+        }
+        let req =
+            Message::from_vec(request).map_err(|e| anyhow!("{}: invalid query: {}", server, e))?;
+        let must_match_question = matches!(
+            msg.response_code(),
+            ResponseCode::NoError | ResponseCode::NXDomain
+        ) || !msg.answers().is_empty()
+            || !msg.queries().is_empty();
+        if must_match_question
+            && (msg.queries().len() != req.queries().len()
+                || !msg.queries().iter().zip(req.queries()).all(|(got, want)| {
+                    got.name().eq_case(want.name())
+                        && got.query_type() == want.query_type()
+                        && got.query_class() == want.query_class()
+                }))
+        {
+            return Err(anyhow!(
+                "{}: response question does not match query",
+                server
+            ));
+        }
+        if !msg.answers().is_empty() {
+            let allowed = bailiwick_names(&msg);
+            msg.answers.retain(|record| match record.data {
+                RData::A(_) | RData::AAAA(_) => allowed.iter().any(|n| n.eq_case(&record.name)),
+                _ => true,
+            });
+        }
+        Ok(msg)
     }
 
     /// An answer to `request` made here: `ips` of the family asked for.
@@ -1368,12 +1420,19 @@ impl DnsClient {
     /// With `dns.reverse_mapping`, keeps the domain each address of
     /// `response` is given for, for its TTL, as sing-box's DNS router does
     /// with the answers it gives (dns/router.go recordReverseMapping): the
-    /// record's own name, and no fake IP, which stands for its domain anyway.
+    /// record's own name within the queried CNAME chain, and no fake IP.
     async fn record_reverse_mapping(&self, response: &Message) {
         let Some(map) = &self.reverse_map else {
             return;
         };
+        let allowed = bailiwick_names(response);
+        if allowed.is_empty() {
+            return;
+        }
         for record in response.answers() {
+            if record.ttl == 0 || !allowed.iter().any(|n| n.eq_case(&record.name)) {
+                continue;
+            }
             let ip = match record.data {
                 RData::A(a) => IpAddr::V4(a.0),
                 RData::AAAA(aaaa) => IpAddr::V6(aaaa.0),
@@ -1655,6 +1714,54 @@ impl DnsClient {
             errors.join("; ")
         ))
     }
+}
+
+const MAX_CNAME_HOPS: usize = 16;
+
+fn udp_source_matches(from: &SocksAddr, expected: SocketAddr) -> bool {
+    match from {
+        SocksAddr::Ip(src) => {
+            src.port() == expected.port() && src.ip().to_canonical() == expected.ip().to_canonical()
+        }
+        SocksAddr::Domain(domain, port) => {
+            *port == expected.port()
+                && domain
+                    .parse::<IpAddr>()
+                    .is_ok_and(|ip| ip.to_canonical() == expected.ip().to_canonical())
+        }
+    }
+}
+
+/// Computes the order-independent, case-insensitive CNAME closure (up to
+/// `MAX_CNAME_HOPS`) reachable from `response.queries()`.
+pub(crate) fn bailiwick_names(response: &Message) -> Vec<Name> {
+    let mut allowed = Vec::new();
+    for query in response.queries() {
+        if !allowed.iter().any(|n: &Name| n.eq_case(query.name())) {
+            allowed.push(query.name().clone());
+        }
+    }
+    if allowed.is_empty() {
+        return allowed;
+    }
+    let mut cursor = 0usize;
+    let mut hops = 0usize;
+    while cursor < allowed.len() && hops < MAX_CNAME_HOPS {
+        let current = allowed[cursor].clone();
+        cursor += 1;
+        for record in response.answers() {
+            if hops >= MAX_CNAME_HOPS {
+                break;
+            }
+            if let RData::CNAME(cname) = &record.data {
+                if record.name.eq_case(&current) && !allowed.iter().any(|n| n.eq_case(&cname.0)) {
+                    allowed.push(cname.0.clone());
+                    hops += 1;
+                }
+            }
+        }
+    }
+    allowed
 }
 
 include!("client/tests.rs");

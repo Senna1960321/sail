@@ -178,17 +178,25 @@ impl OutboundDatagramRecvHalf for SniffingDatagramRecvHalf {
         // as the answers sail gives are kept: through a CNAME chain, the
         // name that has the address.
         if let Ok(msg) = Message::from_vec(&buf[..len]) {
-            if msg.message_type() == MessageType::Response {
-                for answer in msg.answers() {
-                    let ip = match &answer.data {
-                        RData::A(ip) => IpAddr::V4(ip.0),
-                        RData::AAAA(ip) => IpAddr::V6(ip.0),
-                        _ => continue,
-                    };
-                    let name = answer.name.to_utf8();
-                    let domain = name.trim_end_matches('.').to_string();
-                    let ttl = std::time::Duration::from_secs(u64::from(answer.ttl));
-                    self.sniffer.add_for(ip, domain, ttl).await;
+            if msg.message_type() == MessageType::Response
+                && msg.op_code() == hickory_proto::op::OpCode::Query
+            {
+                let allowed = crate::app::dns::bailiwick_names(&msg);
+                if !allowed.is_empty() {
+                    for answer in msg.answers() {
+                        if answer.ttl == 0 || !allowed.iter().any(|n| n.eq_case(&answer.name)) {
+                            continue;
+                        }
+                        let ip = match &answer.data {
+                            RData::A(ip) => IpAddr::V4(ip.0),
+                            RData::AAAA(ip) => IpAddr::V6(ip.0),
+                            _ => continue,
+                        };
+                        let name = answer.name.to_utf8();
+                        let domain = name.trim_end_matches('.').to_string();
+                        let ttl = std::time::Duration::from_secs(u64::from(answer.ttl));
+                        self.sniffer.add_for(ip, domain, ttl).await;
+                    }
                 }
             }
         }
@@ -397,5 +405,63 @@ mod tests {
         assert_eq!(sniffer.get(&ip).await, Some("edge.cdn.test".to_string()));
         tokio::time::advance(std::time::Duration::from_secs(11)).await;
         assert_eq!(sniffer.get(&ip).await, None);
+    }
+
+    #[tokio::test]
+    async fn sniffer_filters_out_of_bailiwick_and_zero_ttl_records_regardless_of_order() {
+        let sniffer = DnsSniffer::new();
+        let mut msg = Message::new(0, MessageType::Response, OpCode::Query);
+        let asked = Name::from_str("App.Example.com.").unwrap();
+        let hop1 = Name::from_str("hop1.cdn.test.").unwrap();
+        let hop2 = Name::from_str("hop2.cdn.test.").unwrap();
+        let unrelated = Name::from_str("api.other.test.").unwrap();
+        msg.add_query(Query::query(asked.clone(), RecordType::A));
+
+        // Put final A record BEFORE the CNAME records to verify order independence.
+        let good_ip = Ipv4Addr::new(198, 51, 100, 10);
+        let zero_ttl_ip = Ipv4Addr::new(198, 51, 100, 11);
+        let poison_ip = Ipv4Addr::new(203, 0, 113, 99);
+        msg.add_answer(Record::from_rdata(
+            hop2.clone(),
+            60,
+            RData::A(hickory_proto::rr::rdata::A(good_ip)),
+        ));
+        msg.add_answer(Record::from_rdata(
+            hop2.clone(),
+            0,
+            RData::A(hickory_proto::rr::rdata::A(zero_ttl_ip)),
+        ));
+        msg.add_answer(Record::from_rdata(
+            unrelated,
+            300,
+            RData::A(hickory_proto::rr::rdata::A(poison_ip)),
+        ));
+        msg.add_answer(Record::from_rdata(
+            hop1.clone(),
+            300,
+            RData::CNAME(hickory_proto::rr::rdata::CNAME(hop2)),
+        ));
+        msg.add_answer(Record::from_rdata(
+            Name::from_str("app.example.com.").unwrap(),
+            300,
+            RData::CNAME(hickory_proto::rr::rdata::CNAME(hop1)),
+        ));
+
+        let mock = Box::new(MockOutboundDatagram {
+            recv: MockOutboundDatagramRecvHalf {
+                data: msg.to_vec().unwrap(),
+            },
+            send: MockOutboundDatagramSendHalf,
+        });
+        let (mut recv, _send) = Box::new(SniffingDatagram::new(mock, sniffer.clone())).split();
+        let mut buf = vec![0u8; 1500];
+        recv.recv_from(&mut buf).await.unwrap();
+
+        assert_eq!(
+            sniffer.get(&IpAddr::V4(good_ip)).await,
+            Some("hop2.cdn.test".to_string())
+        );
+        assert_eq!(sniffer.get(&IpAddr::V4(zero_ttl_ip)).await, None);
+        assert_eq!(sniffer.get(&IpAddr::V4(poison_ip)).await, None);
     }
 }

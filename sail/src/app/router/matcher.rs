@@ -653,18 +653,54 @@ impl Asns {
     }
 }
 
-/// A regular expression, when sail is built with them.
+/// Maximum total NFA and DFA size per compiled `RegexSet` in a rule or
+/// rule-set condition.
 #[cfg(feature = "regex")]
-type Pattern = regex::Regex;
+const REGEX_SET_LIMIT: usize = 16 << 20;
+
+/// Compiled regular expressions for one rule field, bounded in aggregate.
+#[cfg(feature = "regex")]
+#[derive(Default)]
+struct Patterns(Option<regex::RegexSet>);
 
 /// Without regular expressions, there are none to match.
 #[cfg(not(feature = "regex"))]
-enum Pattern {}
+#[derive(Default)]
+struct Patterns;
 
-#[cfg(not(feature = "regex"))]
-impl Pattern {
-    fn is_match(&self, _: &str) -> bool {
-        match *self {}
+impl Patterns {
+    fn is_empty(&self) -> bool {
+        #[cfg(feature = "regex")]
+        {
+            self.0.as_ref().is_none_or(|s| s.is_empty())
+        }
+        #[cfg(not(feature = "regex"))]
+        {
+            true
+        }
+    }
+
+    fn len(&self) -> usize {
+        #[cfg(feature = "regex")]
+        {
+            self.0.as_ref().map_or(0, |s| s.len())
+        }
+        #[cfg(not(feature = "regex"))]
+        {
+            0
+        }
+    }
+
+    fn is_match(&self, text: &str) -> bool {
+        #[cfg(feature = "regex")]
+        {
+            self.0.as_ref().is_some_and(|s| s.is_match(text))
+        }
+        #[cfg(not(feature = "regex"))]
+        {
+            let _ = text;
+            false
+        }
     }
 }
 
@@ -696,13 +732,25 @@ fn regex_escape(s: &str) -> String {
     s.to_string()
 }
 
-fn patterns(field: &str, values: &[String]) -> Result<Vec<Pattern>> {
+fn patterns(field: &str, values: &[String]) -> Result<Patterns> {
     #[cfg(feature = "regex")]
     {
-        values
-            .iter()
-            .map(|v| Pattern::new(v).map_err(|e| anyhow!("{}: \"{}\": {}", field, v, e)))
-            .collect()
+        if values.is_empty() {
+            return Ok(Patterns(None));
+        }
+        match regex::RegexSetBuilder::new(values)
+            .size_limit(REGEX_SET_LIMIT)
+            .dfa_size_limit(REGEX_SET_LIMIT)
+            .build()
+        {
+            Ok(set) => Ok(Patterns(Some(set))),
+            Err(set_err) => {
+                for v in values {
+                    regex::Regex::new(v).map_err(|e| anyhow!("{}: \"{}\": {}", field, v, e))?;
+                }
+                Err(anyhow!("{}: {}", field, set_err))
+            }
+        }
     }
     #[cfg(not(feature = "regex"))]
     match values.first() {
@@ -710,7 +758,7 @@ fn patterns(field: &str, values: &[String]) -> Result<Vec<Pattern>> {
             "{}: not supported, sail is built without regular expressions",
             field
         )),
-        None => Ok(Vec::new()),
+        None => Ok(Patterns),
     }
 }
 
@@ -1024,7 +1072,7 @@ struct Parts {
     domains: DomainIndex,
     /// The domains and suffixes of a binary rule-set.
     succinct: Option<SuccinctSet>,
-    domain_regex: Vec<Pattern>,
+    domain_regex: Patterns,
     source_ip_cidr: CidrIndex,
     source_ip_is_private: bool,
     ip_cidr: CidrIndex,
@@ -1045,16 +1093,16 @@ struct Parts {
     ports: Vec<(u16, u16)>,
     process_names: Vec<String>,
     process_paths: Vec<String>,
-    process_path_regex: Vec<Pattern>,
-    process_name_regex: Vec<Pattern>,
+    process_path_regex: Patterns,
+    process_name_regex: Patterns,
     /// Of who opened the connection, as the host tells it.
     package_names: Vec<String>,
-    package_name_regex: Vec<Pattern>,
+    package_name_regex: Patterns,
     process_users: Vec<String>,
     process_user_ids: Vec<i32>,
     /// Of the plain HTTP request sniffed.
-    http_user_agent: Vec<Pattern>,
-    url_regex: Vec<Pattern>,
+    http_user_agent: Patterns,
+    url_regex: Patterns,
     query_types: Vec<u16>,
     /// DNS servers, one of which prefers the name.
     preferred_by: Vec<String>,
@@ -1107,7 +1155,7 @@ enum Item {
     Protocols(Box<[SniffedProtocol]>),
     Domains(DomainIndex),
     Succinct(Box<SuccinctSet>),
-    DomainRegex(Box<[Pattern]>),
+    DomainRegex(Patterns),
     SourceIpCidr(Box<CidrIndex>),
     SourceIpIsPrivate,
     IpCidr(Box<CidrIndex>),
@@ -1123,14 +1171,14 @@ enum Item {
     Ports(Box<[(u16, u16)]>),
     ProcessNames(Box<[String]>),
     ProcessPaths(Box<[String]>),
-    ProcessPathRegex(Box<[Pattern]>),
-    ProcessNameRegex(Box<[Pattern]>),
+    ProcessPathRegex(Patterns),
+    ProcessNameRegex(Patterns),
     PackageNames(Box<[String]>),
-    PackageNameRegex(Box<[Pattern]>),
+    PackageNameRegex(Patterns),
     ProcessUsers(Box<[String]>),
     ProcessUserIds(Box<[i32]>),
-    HttpUserAgent(Box<[Pattern]>),
-    UrlRegex(Box<[Pattern]>),
+    HttpUserAgent(Patterns),
+    UrlRegex(Patterns),
     QueryTypes(Box<[u16]>),
     PreferredBy(Box<[String]>),
     SourceMacs(Box<[String]>),
@@ -1401,6 +1449,11 @@ impl Conditions {
                 items.push(item(v.into_boxed_slice()));
             }
         }
+        fn regex_set(p: Patterns, item: fn(Patterns) -> Item, items: &mut Vec<Item>) {
+            if !p.is_empty() {
+                items.push(item(p));
+            }
+        }
         let p = parts;
         let mut items = Vec::new();
         if let Some((wanted, mode)) = p.clash_mode {
@@ -1419,7 +1472,7 @@ impl Conditions {
         if let Some(set) = p.succinct {
             items.push(Item::Succinct(Box::new(set)));
         }
-        list(p.domain_regex, Item::DomainRegex, &mut items);
+        regex_set(p.domain_regex, Item::DomainRegex, &mut items);
         if !p.source_ip_cidr.is_empty() {
             items.push(Item::SourceIpCidr(Box::new(p.source_ip_cidr)));
         }
@@ -1457,14 +1510,14 @@ impl Conditions {
         list(p.ports, Item::Ports, &mut items);
         list(p.process_names, Item::ProcessNames, &mut items);
         list(p.process_paths, Item::ProcessPaths, &mut items);
-        list(p.process_path_regex, Item::ProcessPathRegex, &mut items);
-        list(p.process_name_regex, Item::ProcessNameRegex, &mut items);
+        regex_set(p.process_path_regex, Item::ProcessPathRegex, &mut items);
+        regex_set(p.process_name_regex, Item::ProcessNameRegex, &mut items);
         list(p.package_names, Item::PackageNames, &mut items);
-        list(p.package_name_regex, Item::PackageNameRegex, &mut items);
+        regex_set(p.package_name_regex, Item::PackageNameRegex, &mut items);
         list(p.process_users, Item::ProcessUsers, &mut items);
         list(p.process_user_ids, Item::ProcessUserIds, &mut items);
-        list(p.http_user_agent, Item::HttpUserAgent, &mut items);
-        list(p.url_regex, Item::UrlRegex, &mut items);
+        regex_set(p.http_user_agent, Item::HttpUserAgent, &mut items);
+        regex_set(p.url_regex, Item::UrlRegex, &mut items);
         list(p.query_types, Item::QueryTypes, &mut items);
         list(p.preferred_by, Item::PreferredBy, &mut items);
         list(p.source_macs, Item::SourceMacs, &mut items);
@@ -1682,7 +1735,7 @@ impl Conditions {
                 Item::DomainRegex(r) => {
                     groups.require(
                         Groups::DESTINATION_ADDRESS,
-                        domain.is_some_and(|x| r.iter().any(|r| r.is_match(x))),
+                        domain.is_some_and(|x| r.is_match(x)),
                     );
                     true
                 }
@@ -1708,10 +1761,10 @@ impl Conditions {
                 Item::ProcessPathRegex(v) => facts
                     .process_path
                     .as_deref()
-                    .is_some_and(|path| v.iter().any(|r| r.is_match(path))),
-                Item::ProcessNameRegex(v) => facts
-                    .process_name()
-                    .is_some_and(|name| v.iter().any(|r| r.is_match(name))),
+                    .is_some_and(|path| v.is_match(path)),
+                Item::ProcessNameRegex(v) => {
+                    facts.process_name().is_some_and(|name| v.is_match(name))
+                }
                 Item::PackageNames(v) => facts
                     .owner
                     .as_ref()
@@ -1719,7 +1772,7 @@ impl Conditions {
                 Item::PackageNameRegex(v) => facts
                     .owner
                     .as_ref()
-                    .is_some_and(|o| o.packages.iter().any(|p| v.iter().any(|r| r.is_match(p)))),
+                    .is_some_and(|o| o.packages.iter().any(|p| v.is_match(p))),
                 Item::ProcessUsers(v) => facts
                     .owner
                     .as_ref()
@@ -1729,12 +1782,8 @@ impl Conditions {
                     .as_ref()
                     .and_then(|o| i32::try_from(o.uid).ok())
                     .is_some_and(|uid| v.contains(&uid)),
-                Item::HttpUserAgent(v) => facts
-                    .user_agent()
-                    .is_some_and(|ua| v.iter().any(|r| r.is_match(ua))),
-                Item::UrlRegex(v) => facts
-                    .url()
-                    .is_some_and(|url| v.iter().any(|r| r.is_match(url))),
+                Item::HttpUserAgent(v) => facts.user_agent().is_some_and(|ua| v.is_match(ua)),
+                Item::UrlRegex(v) => facts.url().is_some_and(|url| v.is_match(url)),
                 Item::QueryTypes(v) => facts.query_type().is_some_and(|t| v.contains(&t)),
                 Item::PreferredBy(v) => facts
                     .preferred_by
@@ -2874,5 +2923,19 @@ pub(crate) mod tests {
         let mut one = DomainIndex::default();
         one.insert(DomainKind::Suffix, "a.example");
         assert!(matches!(&one.0, Domains::Few(few) if few.capacity() == 1));
+    }
+
+    #[cfg(feature = "regex")]
+    #[test]
+    fn regex_set_caps_aggregate_memory_and_preserves_syntax_error_format() {
+        let bad = patterns("rules[0].domain_regex", &["(".to_string()]);
+        let err = bad.err().unwrap().to_string();
+        assert!(err.starts_with("rules[0].domain_regex: \"(\": "), "{}", err);
+
+        // Many individually small Unicode patterns exceeding 16 MiB together are rejected.
+        let heavy: Vec<String> = (0..128)
+            .map(|i| format!("^prefix{}_\\w{{800}}$", i))
+            .collect();
+        assert!(patterns("rules[0].domain_regex", &heavy).is_err());
     }
 }

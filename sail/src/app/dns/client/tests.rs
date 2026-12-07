@@ -2586,20 +2586,30 @@ mod tests {
     // -- sequential ------------------------------------------------------
 
     /// When each datagram of a query reached a UDP server, by the query's
-    /// ID: a query is sent again within its time when no answer comes
-    /// (`max_retries`), so one ID may come more than once.
-    type Arrivals = std::sync::Arc<std::sync::Mutex<Vec<(u16, std::time::Instant)>>>;
+    /// wire ID and question name: each upstream attempt randomizes its wire
+    /// ID, while UDP retries to the same member reuse that attempt's wire ID.
+    type Arrivals = std::sync::Arc<std::sync::Mutex<Vec<(u16, String, std::time::Instant)>>>;
 
     /// How many queries came, each counted once.
     fn queries(arrivals: &Arrivals) -> usize {
-        let ids: std::collections::HashSet<u16> =
-            arrivals.lock().unwrap().iter().map(|(id, _)| *id).collect();
-        ids.len()
+        let names: std::collections::HashSet<(u16, String)> = arrivals
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, name, _)| (*id, name.clone()))
+            .collect();
+        names.len()
     }
 
-    /// When query `id` first and last came.
-    fn span(arrivals: &Arrivals, id: u16) -> (std::time::Instant, std::time::Instant) {
-        let times: Vec<_> = arrivals.lock().unwrap().iter().filter(|(i, _)| *i == id).map(|(_, t)| *t).collect();
+    /// When query `name` first and last came.
+    fn span(arrivals: &Arrivals, name: &str) -> (std::time::Instant, std::time::Instant) {
+        let times: Vec<_> = arrivals
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, n, _)| n == name)
+            .map(|(_, _, t)| *t)
+            .collect();
         (*times.iter().min().expect("asked"), *times.iter().max().unwrap())
     }
 
@@ -2614,7 +2624,15 @@ mod tests {
             let mut buf = [0u8; 1500];
             while let Ok((n, peer)) = socket.recv_from(&mut buf).await {
                 let request = Message::from_vec(&buf[..n]).unwrap();
-                noted.lock().unwrap().push((request.id(), std::time::Instant::now()));
+                let qname = request
+                    .queries()
+                    .first()
+                    .map(|q| q.name().to_ascii())
+                    .unwrap_or_default();
+                noted
+                    .lock()
+                    .unwrap()
+                    .push((request.id(), qname, std::time::Instant::now()));
                 let Some(code) = code else { continue };
                 let ips = if code == ResponseCode::NoError { ips(&["10.0.0.9"]) } else { vec![] };
                 let mut reply = DnsClient::reply(&request, &ips, 60);
@@ -2674,9 +2692,8 @@ mod tests {
         assert_eq!(answer_ips(&answer), ips(&["10.0.0.9"]));
         let took = started.elapsed();
         assert!(took >= Duration::from_millis(300) && took < Duration::from_millis(800), "{:?}", took);
-        let id = silent_at.lock().unwrap()[0].0;
-        let (asked, last_sent) = span(&silent_at, id);
-        let (next_asked, _) = span(&good_at, id);
+        let (asked, last_sent) = span(&silent_at, "a.example.");
+        let (next_asked, _) = span(&good_at, "a.example.");
         // The next only once the first's attempt is up, after all it was sent.
         assert!(next_asked >= last_sent, "asked at once");
         assert!(next_asked - asked >= Duration::from_millis(280), "{:?}", next_asked - asked);
@@ -2716,12 +2733,12 @@ mod tests {
             assert_eq!(answer_ips(&answer.unwrap()), ips(&["10.0.0.9"]));
         }
         assert_eq!((queries(&silent_at), queries(&good_at)), (8, 8));
-        let ids: Vec<u16> = good_at.lock().unwrap().iter().map(|(id, _)| *id).collect();
-        for id in ids {
-            let (asked, last_sent) = span(&silent_at, id);
-            let (next_asked, _) = span(&good_at, id);
-            assert!(next_asked >= last_sent, "query {}: both members at once", id);
-            assert!(next_asked - asked >= Duration::from_millis(280), "query {}", id);
+        for i in 0..8 {
+            let qname = format!("q{}.example.", i);
+            let (asked, last_sent) = span(&silent_at, &qname);
+            let (next_asked, _) = span(&good_at, &qname);
+            assert!(next_asked >= last_sent, "query {}: both members at once", qname);
+            assert!(next_asked - asked >= Duration::from_millis(280), "query {}", qname);
         }
     }
 
@@ -3114,5 +3131,141 @@ mod tests {
             other => panic!("{:?}", other.map(|e| e.source)),
         }
         assert_eq!(rx.recv().await.unwrap().name, "a.example");
+    }
+
+    #[tokio::test]
+    async fn udp_exchange_validates_source_question_txid_and_cname_bailiwick() {
+        use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
+        use hickory_proto::rr::{Name, RData, Record, RecordType};
+        use std::str::FromStr;
+
+        let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let spoofer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = upstream.local_addr().unwrap().port();
+        let wire_ids = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let wire_ids_bg = wire_ids.clone();
+
+        tokio::spawn(async move {
+            let mut buf = [0u8; 1500];
+            while let Ok((n, peer)) = upstream.recv_from(&mut buf).await {
+                let req = Message::from_vec(&buf[..n]).unwrap();
+                wire_ids_bg.lock().unwrap().push(req.id());
+
+                // 1) Packet from a different UDP source port with matching TxID is ignored.
+                let bogus_src = DnsClient::reply(&req, &ips(&["203.0.113.1"]), 60);
+                let _ = spoofer.send_to(&bogus_src.to_vec().unwrap(), peer).await;
+
+                // 2) Packet from the right UDP source port with mismatched Question is ignored.
+                let mut wrong_q = Message::new(req.id(), MessageType::Response, OpCode::Query);
+                wrong_q.add_query(Query::query(
+                    Name::from_str("other.example.").unwrap(),
+                    RecordType::A,
+                ));
+                wrong_q.add_answer(Record::from_rdata(
+                    Name::from_str("other.example.").unwrap(),
+                    60,
+                    RData::A("203.0.113.2".parse::<std::net::Ipv4Addr>().unwrap().into()),
+                ));
+                let _ = upstream.send_to(&wrong_q.to_vec().unwrap(), peer).await;
+
+                // 3) Valid response containing out-of-Order CNAME chain + out-of-bailiwick record.
+                let qname = req.queries()[0].name().clone();
+                if qname.to_ascii() == "err.example." {
+                    // RFC error response with empty Question section and zero answers is accepted.
+                    let mut empty_q_err =
+                        Message::new(req.id(), MessageType::Response, OpCode::Query);
+                    empty_q_err.set_response_code(ResponseCode::Refused);
+                    let _ = upstream.send_to(&empty_q_err.to_vec().unwrap(), peer).await;
+                    continue;
+                }
+                if qname.to_ascii() == "zero.example." {
+                    let mut zero = Message::new(req.id(), MessageType::Response, OpCode::Query);
+                    zero.add_query(req.queries()[0].clone());
+                    zero.add_answer(Record::from_rdata(
+                        qname,
+                        0,
+                        RData::A("198.51.100.8".parse::<std::net::Ipv4Addr>().unwrap().into()),
+                    ));
+                    let _ = upstream.send_to(&zero.to_vec().unwrap(), peer).await;
+                    continue;
+                }
+                let target = Name::from_str("edge.example.").unwrap();
+                let mut ok = Message::new(req.id(), MessageType::Response, OpCode::Query);
+                ok.add_query(req.queries()[0].clone());
+                // A record placed BEFORE CNAME record on the wire:
+                ok.add_answer(Record::from_rdata(
+                    target.clone(),
+                    60,
+                    RData::A("198.51.100.7".parse::<std::net::Ipv4Addr>().unwrap().into()),
+                ));
+                // Out-of-bailiwick A record must be stripped by parse() and ignored by reverse_mapping:
+                ok.add_answer(Record::from_rdata(
+                    Name::from_str("bank.example.").unwrap(),
+                    300,
+                    RData::A("203.0.113.55".parse::<std::net::Ipv4Addr>().unwrap().into()),
+                ));
+                ok.add_answer(Record::from_rdata(
+                    qname,
+                    60,
+                    RData::CNAME(hickory_proto::rr::rdata::CNAME(target)),
+                ));
+                let _ = upstream.send_to(&ok.to_vec().unwrap(), peer).await;
+            }
+        });
+
+        let cfg = crate::config::Config::from_json(
+            &serde_json::json!({
+                "dns": {
+                    "servers": [{ "type": "udp", "server": "127.0.0.1", "server_port": port }],
+                    "reverse_mapping": true
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let env = crate::runtime::RuntimeEnv::default();
+        let client = DnsClient::new(&cfg.dns, Default::default(), &env).unwrap();
+
+        // Caller's TxID (0x4242) is randomized on the wire and restored on return.
+        let mut req = Message::new(0x4242, MessageType::Query, OpCode::Query);
+        req.add_query(Query::query(
+            Name::from_str("ask.example.").unwrap(),
+            RecordType::A,
+        ));
+        let resp_bytes = client
+            .exchange(&req.to_vec().unwrap(), &Default::default())
+            .await
+            .unwrap();
+        let resp = Message::from_vec(&resp_bytes).unwrap();
+        assert_eq!(resp.id(), 0x4242);
+        assert_eq!(super::rules::addresses(&resp), ips(&["198.51.100.7"]));
+        assert_eq!(
+            env.reverse_map
+                .get(&"198.51.100.7".parse().unwrap())
+                .await
+                .as_deref(),
+            Some("edge.example")
+        );
+        assert_eq!(
+            env.reverse_map
+                .get(&"203.0.113.55".parse().unwrap())
+                .await,
+            None,
+            "out-of-bailiwick record must not populate reverse_mapping"
+        );
+
+        let zero_resp = exchange(&client, "zero.example", RecordType::A).await;
+        assert_eq!(super::rules::addresses(&zero_resp), ips(&["198.51.100.8"]));
+        assert_eq!(
+            env.reverse_map
+                .get(&"198.51.100.8".parse().unwrap())
+                .await,
+            None,
+            "zero-TTL response must not populate reverse_mapping"
+        );
+
+        let err_resp = exchange(&client, "err.example", RecordType::A).await;
+        assert_eq!(err_resp.response_code(), ResponseCode::Refused);
+        assert!(wire_ids.lock().unwrap().len() >= 2);
     }
 }

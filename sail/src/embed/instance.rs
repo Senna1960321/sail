@@ -609,6 +609,7 @@ impl Inner {
         host.log = Some(InstanceLogRef(self.log.clone()));
         host.clash_modes = self.clash_modes;
         host.events = Some(self.events.clone());
+        host.embedded = true;
         let options = crate::StartOptions {
             signals: false,
             config: match config {

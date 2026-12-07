@@ -171,17 +171,14 @@ pub(super) async fn patch_configs(
     }
     if let Some(level) = fields.get("log-level").and_then(Value::as_str) {
         let level = match level {
-            "debug" => LogLevel::Debug,
-            "info" => LogLevel::Info,
-            "warning" | "warn" => LogLevel::Warn,
-            "error" => LogLevel::Error,
-            "silent" => {
-                crate::app::logger::set_level(None);
-                return Ok(StatusCode::NO_CONTENT);
-            }
+            "debug" => Some(LogLevel::Debug),
+            "info" => Some(LogLevel::Info),
+            "warning" | "warn" => Some(LogLevel::Warn),
+            "error" => Some(LogLevel::Error),
+            "silent" => None,
             _ => return Err(ApiError::bad_request("Body invalid")),
         };
-        crate::app::logger::set_level(Some(level));
+        clash.rm.set_log_level(level);
     }
     Ok(StatusCode::NO_CONTENT)
 }

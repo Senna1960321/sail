@@ -160,6 +160,9 @@ impl HttpProbe {
         env: &crate::runtime::RuntimeEnv,
     ) -> anyhow::Result<Self> {
         let invalid = |why: &str| anyhow!("invalid URL \"{}\": {}", url, why);
+        if url.bytes().any(|b| b <= 0x20 || b == 0x7f) || url.chars().any(char::is_whitespace) {
+            return Err(invalid("contains control characters or whitespace"));
+        }
         let (https, rest) = if let Some(rest) = url.strip_prefix("http://") {
             (false, rest)
         } else if let Some(rest) = url.strip_prefix("https://") {
@@ -817,6 +820,9 @@ mod tests {
             "http://x:port/",
             "http://u@x/",
             "http://[::1/",
+            "http://example.com/\r\nX-Injected: 1",
+            "http://example.com/ path",
+            "http://example.com\x00/",
         ] {
             assert!(
                 HttpProbe::new(url, dns(), &Default::default()).is_err(),

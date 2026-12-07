@@ -164,8 +164,25 @@ pub struct Proxies {
     pub warnings: Vec<String>,
 }
 
-/// Reads what a provider downloaded, or holds in place.
+/// Reads what an external (`remote` or `local`) provider downloaded or
+/// read from disk.
+#[cfg(test)]
 pub fn read(body: &str, selection: &Selection) -> Result<Proxies> {
+    read_external(body, selection, None)
+}
+
+/// Reads an external subscription for provider `provider_tag`, scoping any
+/// candidate-supplied `dialer-proxy` / `underlying-proxy` to
+/// `<provider_tag>/<target>` so it can only resolve within the same provider.
+pub(crate) fn read_for_provider(
+    body: &str,
+    selection: &Selection,
+    provider_tag: &str,
+) -> Result<Proxies> {
+    read_external(body, selection, Some(provider_tag))
+}
+
+fn read_external(body: &str, selection: &Selection, provider_tag: Option<&str>) -> Result<Proxies> {
     let mut warnings = Vec::new();
     let candidates = match clash_proxies(body)? {
         Some(proxies) => proxies,
@@ -174,12 +191,69 @@ pub fn read(body: &str, selection: &Selection) -> Result<Proxies> {
             None => share_links(body, &mut warnings),
         },
     };
-    select(candidates, selection, warnings)
+    select(candidates, selection, warnings, provider_tag, true)
 }
 
 /// Clash proxies a provider holds in place, its `payload`.
 pub(super) fn read_clash(items: Vec<Node>, selection: &Selection) -> Result<Proxies> {
-    select(clash_candidates(items), selection, Vec::new())
+    select(clash_candidates(items), selection, Vec::new(), None, false)
+}
+
+fn is_disallowed_external_type(kind: &str) -> bool {
+    let lower = kind.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "direct"
+            | "block"
+            | "reject"
+            | "reject-drop"
+            | "reject-tinygif"
+            | "reject-no-drop"
+            | "dns"
+            | "pass"
+            | "plugin"
+    ) || crate::config::model::GROUP_PROTOCOLS.contains(&lower.as_str())
+}
+
+fn clash_node_has_local_cert_or_key_path(
+    kind: &str,
+    map: &indexmap::IndexMap<String, Node>,
+) -> bool {
+    let check_private_key = !matches!(
+        kind.to_ascii_lowercase().as_str(),
+        "wireguard" | "ssh" | "masque" | "easytier"
+    );
+    for key in ["certificate", "private-key"] {
+        if key == "private-key" && !check_private_key {
+            continue;
+        }
+        match map.get(key) {
+            None | Some(Node::Null) => {}
+            Some(node) => match node.as_string() {
+                Some(s) if s.is_empty() || s.contains("-----BEGIN") => {}
+                _ => return true,
+            },
+        }
+    }
+    false
+}
+
+fn value_has_local_path_field(value: &Value) -> bool {
+    const FORBIDDEN_PATH_KEYS: &[&str] = &[
+        "certificate_path",
+        "client_certificate_path",
+        "client_key_path",
+        "key_path",
+        "protect_path",
+        "config_path",
+    ];
+    match value {
+        Value::Object(map) => map.iter().any(|(k, v)| {
+            FORBIDDEN_PATH_KEYS.contains(&k.as_str()) || value_has_local_path_field(v)
+        }),
+        Value::Array(items) => items.iter().any(value_has_local_path_field),
+        _ => false,
+    }
 }
 
 /// The proxies `selection` takes of `candidates`, lowered.
@@ -187,6 +261,8 @@ fn select(
     candidates: Vec<Candidate>,
     selection: &Selection,
     mut warnings: Vec<String>,
+    provider_tag: Option<&str>,
+    external: bool,
 ) -> Result<Proxies> {
     // As Mihomo: each filter in turn over the proxies, so that those of the
     // first come first; a name once taken is not taken again.
@@ -196,7 +272,7 @@ fn select(
         selection.filters.iter().map(Some).collect()
     };
     let mut taken = std::collections::HashSet::new();
-    let mut proxies = Vec::new();
+    let mut lowered_items: Vec<(String, String, Value)> = Vec::new();
     let mut left_out = 0usize;
     let mut first_left_out = None;
     let mut unread = 0usize;
@@ -204,6 +280,13 @@ fn select(
     for filter in passes {
         for candidate in &candidates {
             let name = candidate.name.as_str();
+            if external && is_disallowed_external_type(&candidate.kind) {
+                warnings.push(format!(
+                    "proxy {:?} left out: type {:?} is not allowed in an external subscription",
+                    name, candidate.kind
+                ));
+                continue;
+            }
             if selection
                 .exclude_types
                 .iter()
@@ -231,8 +314,48 @@ fn select(
                 first_unread.get_or_insert_with(|| why.clone());
                 continue;
             }
-            match candidate.lower(selection) {
-                Ok(proxy) => proxies.push(proxy),
+            if external {
+                if let Form::Clash(Node::Map(map)) = &candidate.form {
+                    if clash_node_has_local_cert_or_key_path(&candidate.kind, map) {
+                        warnings.push(format!(
+                            "proxy {:?} left out: local certificate or key file path is not allowed in an external subscription",
+                            name
+                        ));
+                        continue;
+                    }
+                }
+                if let Form::Outbound(outbound) = &candidate.form {
+                    if value_has_local_path_field(outbound) {
+                        warnings.push(format!(
+                            "proxy {:?} left out: local file path is not allowed in an external subscription",
+                            name
+                        ));
+                        continue;
+                    }
+                }
+            }
+            match candidate.lower(selection, external) {
+                Ok((final_name, proxy)) => {
+                    let proto = proxy
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if external && is_disallowed_external_type(proto) {
+                        warnings.push(format!(
+                            "proxy {:?} left out: type {:?} is not allowed in an external subscription",
+                            name, proto
+                        ));
+                        continue;
+                    }
+                    if external && value_has_local_path_field(&proxy) {
+                        warnings.push(format!(
+                            "proxy {:?} left out: local file path is not allowed in an external subscription",
+                            name
+                        ));
+                        continue;
+                    }
+                    lowered_items.push((candidate.name.clone(), final_name, proxy));
+                }
                 Err(e) if e.to_string().contains("sail does not implement") => {
                     left_out += 1;
                     first_left_out.get_or_insert(format!("{:?}: {}", name, e));
@@ -241,6 +364,57 @@ fn select(
             }
         }
     }
+    let host_sets_detour =
+        selection.dialer_proxy.is_some() || selection.overrides.fields.contains_key("dialer-proxy");
+    let proxies = if external && !host_sets_detour {
+        let mut raw_to_final = std::collections::HashMap::with_capacity(lowered_items.len());
+        let mut final_names = std::collections::HashSet::with_capacity(lowered_items.len());
+        for (raw, final_name, _) in &lowered_items {
+            raw_to_final
+                .entry(raw.clone())
+                .or_insert_with(|| final_name.clone());
+            final_names.insert(final_name.clone());
+        }
+        let mut scoped = Vec::with_capacity(lowered_items.len());
+        for (_, final_name, mut proxy) in lowered_items {
+            let candidate_detour = proxy
+                .get("detour")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            if let Some(target) = candidate_detour {
+                let resolved = if final_names.contains(&target) {
+                    Some(target.clone())
+                } else {
+                    raw_to_final.get(&target).cloned()
+                };
+                match resolved {
+                    Some(resolved_target) if resolved_target != final_name => {
+                        let rewritten = match provider_tag {
+                            Some(ptag) => format!("{}/{}", ptag, resolved_target),
+                            None => resolved_target,
+                        };
+                        if let Some(obj) = proxy.as_object_mut() {
+                            obj.insert("detour".into(), json!(rewritten));
+                        }
+                    }
+                    _ => {
+                        warnings.push(format!(
+                            "proxy {:?} left out: dialer-proxy {:?} is not in this subscription",
+                            final_name, target
+                        ));
+                        continue;
+                    }
+                }
+            }
+            scoped.push((final_name, proxy));
+        }
+        scoped
+    } else {
+        lowered_items
+            .into_iter()
+            .map(|(_, final_name, proxy)| (final_name, proxy))
+            .collect()
+    };
     if let Some(first) = first_left_out {
         warnings.push(format!(
             "{} proxies left out, as sail does not implement them yet; the first, {}",
@@ -394,14 +568,26 @@ fn cut(mut name: String) -> String {
 
 impl Candidate {
     /// The outbound, with the provider's changes, tagged with its name.
-    fn lower(&self, selection: &Selection) -> Result<(String, Value)> {
+    fn lower(&self, selection: &Selection, external: bool) -> Result<(String, Value)> {
         let name = selection.overrides.name(&self.name);
-        let outbound = match &self.form {
+        let mut outbound = match &self.form {
             Form::Clash(node) => {
                 let Node::Map(map) = node else {
                     unreachable!("a map, taken as one")
                 };
                 let mut map = map.clone();
+                if external {
+                    for stripped in [
+                        "interface-name",
+                        "routing-mark",
+                        "protect-path",
+                        "protect_path",
+                        "listen-port",
+                        "listen_port",
+                    ] {
+                        map.shift_remove(stripped);
+                    }
+                }
                 if let Some(via) = &selection.dialer_proxy {
                     map.insert("dialer-proxy".into(), Node::Str(via.clone()));
                 }
@@ -414,12 +600,36 @@ impl Candidate {
             }
             Form::Outbound(outbound) => {
                 let mut outbound = outbound.clone();
+                if external {
+                    if let Some(obj) = outbound.as_object_mut() {
+                        for stripped in [
+                            "bind_interface",
+                            "routing_mark",
+                            "protect_path",
+                            "listen_port",
+                        ] {
+                            obj.remove(stripped);
+                        }
+                    }
+                }
                 override_outbound(&mut outbound, selection)?;
                 outbound["tag"] = json!(name);
                 outbound
             }
             Form::Unread(why) => return Err(anyhow!("{}", why)),
         };
+        if external {
+            if let Some(obj) = outbound.as_object_mut() {
+                obj.remove("protect_path");
+                obj.remove("listen_port");
+                if !selection.overrides.fields.contains_key("interface-name") {
+                    obj.remove("bind_interface");
+                }
+                if !selection.overrides.fields.contains_key("routing-mark") {
+                    obj.remove("routing_mark");
+                }
+            }
+        }
         Ok((name, outbound))
     }
 }
@@ -654,5 +864,72 @@ proxies:
         assert!(crate::config::surge::external(link, &mut Vec::new())
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn external_subscription_sanitizes_untrusted_fields_and_preserves_host_selection() {
+        let pem_cert = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----";
+        let pem_key = "-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----";
+        let yaml = format!(
+            "proxies:\n\
+             - {{ name: skip-direct, type: direct }}\n\
+             - {{ name: skip-reject, type: reject }}\n\
+             - {{ name: skip-dns, type: dns }}\n\
+             - {{ name: bad-cert, type: trojan, server: c.example, port: 443, password: p, \
+                  certificate: /etc/ssl/cert.pem, private-key: /etc/ssl/key.pem }}\n\
+             - {{ name: inline-pem, type: trojan, server: p.example, port: 443, password: p, \
+                  certificate: {:?}, private-key: {:?}, interface-name: eth9, routing-mark: 42 }}\n\
+             - {{ name: hop, type: ss, server: h.example, port: 443, cipher: aes-128-gcm, \
+                  password: p, dialer-proxy: inline-pem }}\n\
+             - {{ name: wg-ok, type: wireguard, server: w.example, port: 51820, ip: 10.0.0.2, \
+                  private-key: AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=, \
+                  public-key: AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI= }}\n\
+             - {{ name: cross, type: ss, server: x.example, port: 443, cipher: aes-128-gcm, \
+                  password: p, dialer-proxy: private-main-outbound }}\n",
+            pem_cert, pem_key
+        );
+
+        let read_scoped = read_for_provider(&yaml, &Selection::default(), "sub").unwrap();
+        assert_eq!(names(&read_scoped), ["inline-pem", "hop", "wg-ok"]);
+        // Candidate-supplied interface-name and routing-mark are stripped, inline PEM stays.
+        let first = &read_scoped.proxies[0].1;
+        assert!(first.get("bind_interface").is_none());
+        assert!(first.get("routing_mark").is_none());
+        assert!(first["tls"]["client_certificate"]
+            .as_str()
+            .unwrap()
+            .contains("BEGIN CERTIFICATE"));
+        // Same-provider dialer-proxy is rewritten to `<provider>/<target>`, while
+        // cross-boundary `private-main-outbound` was skipped with a warning.
+        assert_eq!(read_scoped.proxies[1].1["detour"], "sub/inline-pem");
+        assert_eq!(read_scoped.proxies[2].1["type"], "wireguard");
+        assert!(read_scoped.proxies[2].1.get("listen_port").is_none());
+        assert!(
+            read_scoped.warnings.len() >= 5,
+            "expected warnings for skipped nodes: {:?}",
+            read_scoped.warnings
+        );
+
+        // Host-configured Selection overrides (`interface-name`, `routing-mark`, `detour`)
+        // continue to apply cleanly after external sanitization.
+        let mut warn = Vec::new();
+        let host_overrides = serde_json::json!({
+            "interface-name": "utun9",
+            "routing-mark": 777
+        });
+        let host_sel = Selection::of(
+            &[],
+            &[],
+            &[],
+            Some("host-relay"),
+            host_overrides.as_object(),
+            &mut warn,
+        )
+        .unwrap();
+        let with_host = read_for_provider(&yaml, &host_sel, "sub").unwrap();
+        let node = &with_host.proxies[0].1;
+        assert_eq!(node["bind_interface"], "utun9");
+        assert_eq!(node["routing_mark"], 777);
+        assert_eq!(node["detour"], "host-relay");
     }
 }

@@ -507,6 +507,32 @@ impl RuntimeManager {
         (**self.clash_view.load()).clone()
     }
 
+    /// Updates this instance's runtime log level (and `ConfigView` when the
+    /// Clash API is enabled), touching the process-wide subscriber filter
+    /// only when running standalone with no other active instances.
+    #[cfg(feature = "clash-api")]
+    pub(crate) fn set_log_level(&self, level: Option<config::model::LogLevel>) {
+        if let Some(log) = self.logs() {
+            log.set_level(level);
+        }
+        #[cfg(feature = "clash-api")]
+        {
+            use config::model::LogLevel;
+            let mut view = self.clash_view();
+            view.log_level = match level {
+                None => "silent",
+                Some(LogLevel::Trace | LogLevel::Debug) => "debug",
+                Some(LogLevel::Info) => "info",
+                Some(LogLevel::Warn) => "warning",
+                Some(LogLevel::Error | LogLevel::Fatal | LogLevel::Panic) => "error",
+            };
+            self.clash_view.store(Arc::new(view));
+        }
+        if !self.env.host.embedded && runtime_managers().len() <= 1 {
+            app::logger::set_level(level);
+        }
+    }
+
     /// What the Clash API and the modes tell of `config`, as it is now.
     /// `modes`, those of `config`'s rules, found before the router took
     /// them.

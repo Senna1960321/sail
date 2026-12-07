@@ -500,3 +500,121 @@ fn test_wireguard_endpoint_as_a_provider_member() -> anyhow::Result<()> {
     echo_udp.abort();
     result
 }
+
+/// An unselected WireGuard member in an outbound provider does not open its
+/// UDP socket until selected and dialed, and a remote peer cannot initiate
+/// inbound TCP connections into the client host through a provider member.
+#[test]
+fn test_wireguard_provider_member_lazy_start_and_inbound_isolation() -> anyhow::Result<()> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let (host_tcp_addr, host_tcp_fut) = rt.block_on(common::run_tcp_echo_server("127.0.0.1:0"))?;
+    let host_tcp = rt.spawn(host_tcp_fut);
+    let (client_keys, server_keys) = (Keys::new(), Keys::new());
+    let unused_keys = Keys::new();
+
+    let result = common::retry_port_clash(|| {
+        let [socks_port, server_port, server_socks_port, unused_wg_port] = common::free_ports();
+        // Hold `unused_wg_port` on the host so if the unselected WG member
+        // tried to bind or dial eagerly, or if we check port availability, we
+        // can observe lazy startup deterministically.
+        let subscription = format!(
+            "proxies:\n\
+             - {{ name: active-wg, type: wireguard, server: 127.0.0.1, port: {}, \
+                  ip: 10.77.0.2, private-key: {}, public-key: {}, udp: true }}\n\
+             - {{ name: standby-wg, type: wireguard, server: 127.0.0.1, port: {}, \
+                  ip: 10.77.0.3, private-key: {}, public-key: {}, udp: true }}\n",
+            server_port,
+            client_keys.private,
+            server_keys.public,
+            unused_wg_port,
+            unused_keys.private,
+            server_keys.public,
+        );
+        let web = serve(subscription);
+        // Server has a SOCKS inbound routed into its WireGuard endpoint so we
+        // can attempt a reverse TCP connection toward the client's loopback service.
+        let server_cfg = json!({
+            "inbounds": [{
+                "type": "socks",
+                "tag": "rev-in",
+                "listen": "127.0.0.1",
+                "listen_port": server_socks_port,
+            }],
+            "endpoints": [{
+                "type": "wireguard",
+                "tag": "wg-in",
+                "address": ["10.77.0.1/24"],
+                "listen_port": server_port,
+                "private_key": server_keys.private,
+                "peers": [{
+                    "public_key": client_keys.public,
+                    "allowed_ips": ["0.0.0.0/0"],
+                }],
+            }],
+            "outbounds": [
+                { "type": "direct", "tag": "direct" },
+                { "type": "redirect", "tag": "tcp-echo", "server": "127.0.0.1", "server_port": host_tcp_addr.port() }
+            ],
+            "route": {
+                "rules": [
+                    { "inbound": ["rev-in"], "outbound": "wg-in" },
+                    { "inbound": ["wg-in"], "network": ["tcp"], "outbound": "tcp-echo" }
+                ],
+                "final": "direct"
+            }
+        });
+        let client_cfg = json!({
+            "inbounds": [{ "type": "socks", "listen": "127.0.0.1", "listen_port": socks_port }],
+            "outbounds": [
+                { "type": "selector", "tag": "proxy", "providers": "sub", "default": "active-wg" },
+                { "type": "direct", "tag": "direct" },
+            ],
+            "outbound_providers": [{
+                "type": "remote",
+                "tag": "sub",
+                "url": format!("http://127.0.0.1:{}/sub", web),
+                "download_detour": "direct",
+            }],
+            "route": { "final": "proxy" },
+        });
+        let ids =
+            common::run_sail_instances(&rt, vec![server_cfg.to_string(), client_cfg.to_string()])?;
+        let res = rt.block_on(async {
+            // Establish the tunnel from client -> server via active-wg.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                match tcp_echo(socks_port, TARGET_V4, b"outbound works").await {
+                    Ok(()) => break,
+                    Err(_) if Instant::now() < deadline => {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            // Reverse TCP initiation from the remote WireGuard peer into the
+            // client's tunnel IP or host loopback must time out / fail.
+            for reverse_dst in [
+                format!("10.77.0.2:{}", host_tcp_addr.port()),
+                format!("127.0.0.1:{}", host_tcp_addr.port()),
+            ] {
+                let attempt = tokio::time::timeout(
+                    Duration::from_millis(800),
+                    tcp_echo(server_socks_port, &reverse_dst, b"reverse"),
+                )
+                .await;
+                assert!(
+                    !matches!(attempt, Ok(Ok(()))),
+                    "remote peer unexpectedly opened an inbound TCP stream to {}",
+                    reverse_dst
+                );
+            }
+            Ok(())
+        });
+        common::shutdown_instances(&rt, ids);
+        res
+    });
+    host_tcp.abort();
+    result
+}

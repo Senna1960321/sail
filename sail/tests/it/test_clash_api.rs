@@ -1001,3 +1001,114 @@ async fn a_dashboard_s_streams_end_with_the_instance() -> anyhow::Result<()> {
     assert!(report.clean(), "{:?}", report);
     Ok(())
 }
+
+#[cfg(all(feature = "clash-api", feature = "outbound-direct"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ui_omits_default_wildcard_cors_and_patch_log_level_stays_instance_scoped(
+) -> anyhow::Result<()> {
+    use sail::embed::{Config, Instance, Options};
+
+    let dir = std::env::temp_dir().join(format!("sail-clash-ui-cors-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join("index.html"), b"<html>dashboard</html>")?;
+
+    let secret_a = sail::generate::secret();
+    let secret_b = sail::generate::secret();
+    let [port_a, port_b] = common::free_ports();
+
+    let cfg_a = serde_json::json!({
+        "log": { "level": "info" },
+        "clash_api": {
+            "external_controller": format!("127.0.0.1:{}", port_a),
+            "secret": secret_a,
+            "external_ui": dir.to_str().unwrap(),
+        },
+        "outbounds": [{ "type": "direct", "tag": "direct" }],
+    })
+    .to_string();
+    let cfg_b = serde_json::json!({
+        "log": { "level": "info" },
+        "clash_api": {
+            "external_controller": format!("127.0.0.1:{}", port_b),
+            "secret": secret_b,
+            "external_ui": dir.to_str().unwrap(),
+            "access_control_allow_origin": ["https://panel.example"],
+        },
+        "outbounds": [{ "type": "direct", "tag": "direct" }],
+    })
+    .to_string();
+
+    let inst_a = Instance::new(Options::new())?;
+    let inst_b = Instance::new(Options::new())?;
+    inst_a.start(Config::Json(cfg_a)).await?;
+    inst_b.start(Config::Json(cfg_b)).await?;
+
+    // Unauthenticated `/ui/` with default empty origins does NOT emit CORS headers,
+    // while authenticated API routes still reflect `Origin` for dashboards.
+    let (status, ui_headers, _) = call(
+        port_a,
+        "GET",
+        "/ui/index.html",
+        None,
+        &[("Origin", "http://untrusted.example")],
+        "",
+    )
+    .await?;
+    assert_eq!(status, 200);
+    assert!(
+        !ui_headers
+            .iter()
+            .any(|(k, _)| k == "access-control-allow-origin"),
+        "{:?}",
+        ui_headers
+    );
+    let (status, api_headers, _) = call(
+        port_a,
+        "GET",
+        "/version",
+        Some(&secret_a),
+        &[("Origin", "http://yacd.example")],
+        "",
+    )
+    .await?;
+    assert_eq!(status, 200);
+    assert!(api_headers
+        .iter()
+        .any(|(k, v)| k == "access-control-allow-origin" && v == "http://yacd.example"));
+
+    // Explicit non-wildcard `access_control_allow_origin` allows that exact origin on `/ui/*`.
+    let (_, allowed_ui_headers, _) = call(
+        port_b,
+        "GET",
+        "/ui/index.html",
+        None,
+        &[("Origin", "https://panel.example")],
+        "",
+    )
+    .await?;
+    assert!(allowed_ui_headers
+        .iter()
+        .any(|(k, v)| k == "access-control-allow-origin" && v == "https://panel.example"));
+
+    // `PATCH /configs {"log-level": "silent"}` on `inst_a` updates `inst_a` without silencing `inst_b`.
+    let (status, _, _) = call(
+        port_a,
+        "PATCH",
+        "/configs",
+        Some(&secret_a),
+        &[],
+        r#"{"log-level":"silent"}"#,
+    )
+    .await?;
+    assert_eq!(status, 204);
+    let (_, _, body_a) = call(port_a, "GET", "/configs", Some(&secret_a), &[], "").await?;
+    let (_, _, body_b) = call(port_b, "GET", "/configs", Some(&secret_b), &[], "").await?;
+    assert_eq!(json(&body_a)["log-level"], "silent");
+    assert_eq!(json(&body_b)["log-level"], "info");
+
+    inst_a.stop().await?;
+    inst_b.stop().await?;
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

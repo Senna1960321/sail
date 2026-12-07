@@ -33,9 +33,30 @@ impl<T> From<T> for Secret<T> {
     }
 }
 
+/// Compares `a` and `b` in constant time without short-circuiting on length.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    use sha2::{Digest, Sha256};
+    use subtle::ConstantTimeEq;
+
+    let digest_a = Sha256::digest(a);
+    let digest_b = Sha256::digest(b);
+    let same_digest = digest_a.as_slice().ct_eq(digest_b.as_slice());
+    let same_len = (a.len() as u64).ct_eq(&(b.len() as u64));
+    bool::from(same_digest & same_len)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn constant_time_eq_checks_bytes_and_lengths() {
+        assert!(constant_time_eq(b"", b""));
+        assert!(constant_time_eq(b"secret-token", b"secret-token"));
+        assert!(!constant_time_eq(b"secret-token", b"secret-tokeN"));
+        assert!(!constant_time_eq(b"secret", b"secret-longer"));
+        assert!(!constant_time_eq(b"secret\0", b"secret"));
+    }
 
     #[test]
     fn a_secret_is_used_but_not_shown() {

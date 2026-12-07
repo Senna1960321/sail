@@ -98,7 +98,7 @@ pub fn token(
 /// Compares tokens in time independent of where they differ.
 #[cfg_attr(not(feature = "inbound-tuic"), allow(dead_code))]
 pub fn tokens_equal(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    crate::common::secret::constant_time_eq(a, b)
 }
 
 /// Relays running on a connection. Heartbeats are sent only while there

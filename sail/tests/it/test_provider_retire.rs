@@ -76,14 +76,18 @@ mod harness {
             .num_alive_tasks()
     }
 
-    /// Runs the client with a local provider that holds `keep`, a direct
-    /// member, then `member` too (named `X`, and selected), then `keep`
-    /// alone again; through `X`, a TCP stream and a UDP session to `echo`
-    /// open across the refresh that removes it.
-    pub fn member_retired(member: &str, echo: &Echo, evidence: &dyn Evidence) -> Result<()> {
+    /// Runs the client with a local provider that holds `keep` (an idle
+    /// member that spawns nothing), then `member` too (named `X`, and
+    /// selected), then `keep` alone again; through `X`, a TCP stream and a
+    /// UDP session to `echo` open across the refresh that removes it.
+    pub fn member_retired(
+        keep: &str,
+        member: &str,
+        echo: &Echo,
+        evidence: &dyn Evidence,
+    ) -> Result<()> {
         let dir = common::TempDir::new("provider-retire")?;
         let proxies = dir.join("proxies.yaml");
-        let keep = "  - { name: keep, type: direct }\n";
         let write =
             |members: &[&str]| std::fs::write(&proxies, format!("proxies:\n{}", members.concat()));
         write(&[keep])?;
@@ -370,12 +374,14 @@ fn a_hysteria2_member_retired_leaves_nothing_running() -> anyhow::Result<()> {
         let result = (|| {
             let (relay_port, relay) =
                 servers.block_on(relay(SocketAddr::from(([127, 0, 0, 1], port))))?;
+            let keep = "  - { name: keep, type: hysteria2, server: 127.0.0.1, port: 1, \
+                 password: k, sni: localhost, skip-cert-verify: true }\n";
             let member = format!(
                 "  - {{ name: X, type: hysteria2, server: 127.0.0.1, port: {}, password: hy2, \
                  sni: localhost, skip-cert-verify: true }}\n",
                 relay_port
             );
-            harness::member_retired(&member, &echo, &relay)
+            harness::member_retired(keep, &member, &echo, &relay)
         })();
         common::shutdown_instances(&servers, ids);
         result
@@ -428,13 +434,18 @@ fn a_tuic_member_retired_leaves_nothing_running() -> anyhow::Result<()> {
             let result = (|| {
                 let (relay_port, relay) =
                     servers.block_on(relay(SocketAddr::from(([127, 0, 0, 1], port))))?;
+                let keep = format!(
+                    "  - {{ name: keep, type: tuic, server: 127.0.0.1, port: 1, uuid: {}, \
+                     password: k, sni: localhost, skip-cert-verify: true }}\n",
+                    UUID
+                );
                 let member = format!(
                     "  - {{ name: X, type: tuic, server: 127.0.0.1, port: {}, uuid: {}, \
                      password: tuic, sni: localhost, skip-cert-verify: true, \
                      udp-relay-mode: {} }}\n",
                     relay_port, UUID, mode
                 );
-                harness::member_retired(&member, &echo, &relay)
+                harness::member_retired(&keep, &member, &echo, &relay)
             })()
             .map_err(|e| anyhow::anyhow!("{}: {:#}", mode, e));
             common::shutdown_instances(&servers, ids);
@@ -535,12 +546,17 @@ fn a_mux_member_retired_leaves_nothing_running() -> anyhow::Result<()> {
             let ids = common::run_sail_instances(&servers, vec![server.to_string()])?;
             let result = (|| {
                 let (relay_port, relay) = servers.block_on(relay(port))?;
+                let keep = format!(
+                    "  - {{ name: keep, type: ss, server: 127.0.0.1, port: 1, cipher: {}, \
+                     password: \"{}\" }}\n",
+                    METHOD, KEY
+                );
                 let member = format!(
                     "  - {{ name: X, type: ss, server: 127.0.0.1, port: {}, cipher: {}, \
                      password: \"{}\", smux: {{ enabled: true, protocol: {} }} }}\n",
                     relay_port, METHOD, KEY, protocol
                 );
-                harness::member_retired(&member, &echo, &relay)
+                harness::member_retired(&keep, &member, &echo, &relay)
             })()
             .map_err(|e| anyhow::anyhow!("{}: {:#}", protocol, e));
             common::shutdown_instances(&servers, ids);

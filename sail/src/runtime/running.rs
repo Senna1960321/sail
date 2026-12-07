@@ -117,6 +117,9 @@ fn digest(config: &Config) -> Option<(u64, u64)> {
     // What is not written out (`serde(skip)`, `skip_serializing`): the
     // test below counts those there are, and fails when one is added.
     serde_json::to_writer(&mut digest, &experimental.clash_api).ok()?;
+    for endpoint in endpoints {
+        digest.write_all(&[u8::from(endpoint.outbound_only)]).ok()?;
+    }
     unwritten(&route.rules, &mut digest)?;
     Some(digest.finish())
 }
@@ -371,9 +374,10 @@ mod tests {
     #[test]
     fn what_is_not_written_out_is_counted() {
         let model = include_str!("../config/model.rs");
-        // `Config::warnings`, six fields of `Rule` that are a DNS rule's,
-        // and `Rule::lines` and `Rule::index`, a lowering's merge.
-        assert_eq!(model.matches("#[serde(skip)]").count(), 9);
+        // `Config::warnings`, `Endpoint::outbound_only`, six fields of `Rule`
+        // that are a DNS rule's, and `Rule::lines` and `Rule::index`, a
+        // lowering's merge.
+        assert_eq!(model.matches("#[serde(skip)]").count(), 10);
         // `Experimental::clash_api`.
         assert_eq!(model.matches("skip_serializing)]").count(), 1);
     }

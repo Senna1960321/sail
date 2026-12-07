@@ -781,7 +781,15 @@ impl Instance {
         &self,
         limits: impl IntoIterator<Item = (String, UserLimits)>,
     ) -> Result<(), Error> {
-        self.manager()?.set_users_limits(limits);
+        let rm = self.manager()?;
+        let checked = limits
+            .into_iter()
+            .map(|(name, lim)| {
+                lim.check(&name).map_err(crate::Error::Config)?;
+                Ok((name, lim))
+            })
+            .collect::<Result<Vec<_>, crate::Error>>()?;
+        rm.set_users_limits(checked);
         Ok(())
     }
 

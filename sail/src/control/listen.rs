@@ -148,12 +148,7 @@ pub fn bind(address: &Address) -> Result<Listener, ListenError> {
 /// Whether the secret `given` is `secret`, in a time that does not tell
 /// how much of it was.
 pub fn same_secret(given: &[u8], secret: &[u8]) -> bool {
-    given.len() == secret.len()
-        && given
-            .iter()
-            .zip(secret)
-            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-            == 0
+    crate::common::secret::constant_time_eq(given, secret)
 }
 
 #[cfg(test)]

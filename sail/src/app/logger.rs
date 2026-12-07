@@ -465,6 +465,22 @@ impl InstanceLog {
             .store(redact_bits(config), std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Sets the level this instance's log keeps at run time (`None` for
+    /// silent), without touching other instances or a host's subscriber.
+    pub fn set_level(&self, level: Option<config::model::LogLevel>) {
+        use config::model::LogLevel;
+        let filter = match level {
+            None => LevelFilter::OFF,
+            Some(LogLevel::Trace) => LevelFilter::TRACE,
+            Some(LogLevel::Debug) => LevelFilter::DEBUG,
+            Some(LogLevel::Info) => LevelFilter::INFO,
+            Some(LogLevel::Warn) => LevelFilter::WARN,
+            Some(LogLevel::Error | LogLevel::Fatal | LogLevel::Panic) => LevelFilter::ERROR,
+        };
+        self.level
+            .store(level_rank(filter), std::sync::atomic::Ordering::Relaxed);
+    }
+
     fn takes(&self, level: &tracing::Level) -> bool {
         level_rank(LevelFilter::from_level(*level))
             <= self.level.load(std::sync::atomic::Ordering::Relaxed)

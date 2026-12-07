@@ -147,6 +147,9 @@ pub(crate) fn serve(
     }))
 }
 
+const MAX_CONCURRENT_CONNECTIONS: usize = 128;
+const HEADER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Serves `app` on what `listener` accepts, each connection on a task of
 /// the instance's scope (what its handlers spawn is the instance's, and it
 /// ends with the instance), where axum's own serve would spawn one with
@@ -154,10 +157,11 @@ pub(crate) fn serve(
 /// scope, see `streams`.
 async fn accept(listener: tokio::net::TcpListener, app: Router) {
     use hyper_util::{
-        rt::{TokioExecutor, TokioIo},
+        rt::{TokioExecutor, TokioIo, TokioTimer},
         server::conn::auto::Builder,
         service::TowerToHyperService,
     };
+    let permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
     loop {
         let stream = match listener.accept().await {
             Ok((stream, _)) => stream,
@@ -168,9 +172,19 @@ async fn accept(listener: tokio::net::TcpListener, app: Router) {
                 continue;
             }
         };
+        let Ok(permit) = permits.clone().try_acquire_owned() else {
+            drop(stream);
+            continue;
+        };
         let app = app.clone();
         crate::runtime::scope::spawn("clash api connection", async move {
-            let _ = Builder::new(TokioExecutor::new())
+            let _permit = permit;
+            let mut builder = Builder::new(TokioExecutor::new());
+            builder
+                .http1()
+                .timer(TokioTimer::new())
+                .header_read_timeout(HEADER_READ_TIMEOUT);
+            let _ = builder
                 .http1_only()
                 .serve_connection_with_upgrades(TokioIo::new(stream), TowerToHyperService::new(app))
                 .await;
@@ -235,14 +249,15 @@ fn router(clash: Arc<Clash>) -> Router {
         .route("/cache/fakeip/flush", post(dns::flush_fake_ips))
         .route("/cache/dns/flush", post(dns::flush_dns))
         .route("/upgrade/ui", post(ui::upgrade))
-        .route_layer(middleware::from_fn_with_state(clash.clone(), auth));
+        .route_layer(middleware::from_fn_with_state(clash.clone(), auth))
+        .layer(middleware::from_fn_with_state(clash.clone(), cors));
     Router::new()
         .route("/ui", get(ui::redirect))
         .route("/ui/", get(ui::file))
         .route("/ui/*path", get(ui::file))
+        .layer(middleware::from_fn_with_state(clash.clone(), ui_cors))
         .merge(api)
         .fallback(not_found)
-        .layer(middleware::from_fn_with_state(clash.clone(), cors))
         .with_state(clash)
 }
 
@@ -273,14 +288,15 @@ async fn auth(State(clash): State<Arc<Clash>>, req: Request, next: Next) -> Resp
             .and_then(|v| v.strip_prefix("Bearer "))
             .map(str::to_owned),
     };
-    let ok = given.is_some_and(|given| {
-        given.len() == clash.secret.len()
-            && given
-                .bytes()
-                .zip(clash.secret.bytes())
-                .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-                == 0
-    });
+    let ok = match given {
+        Some(given) => {
+            crate::common::secret::constant_time_eq(given.as_bytes(), clash.secret.as_bytes())
+        }
+        None => {
+            let _ = crate::common::secret::constant_time_eq(b"", clash.secret.as_bytes());
+            false
+        }
+    };
     if !ok {
         return ApiError(StatusCode::UNAUTHORIZED, "Unauthorized".into()).into_response();
     }
@@ -318,11 +334,27 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Cross-origin calls, as Mihomo and sing-box answer them: the origins
-/// allowed, the methods and headers dashboards use, and Private Network
-/// Access when allowed. Preflights are answered here, before the secret
-/// is asked for.
+/// Cross-origin calls on authenticated API endpoints, as Mihomo and
+/// sing-box answer them: the origins allowed, the methods and headers
+/// dashboards use, and Private Network Access when allowed. Preflights are
+/// answered here, before the secret is asked for.
 async fn cors(State(clash): State<Arc<Clash>>, req: Request, next: Next) -> Response {
+    cors_with(clash, req, next, true).await
+}
+
+/// Unauthenticated `/ui/*` static assets do not reflect arbitrary origins
+/// by default; cross-origin headers are attached only when the origin is
+/// explicitly listed (excluding `*`) in `access_control_allow_origin`.
+async fn ui_cors(State(clash): State<Arc<Clash>>, req: Request, next: Next) -> Response {
+    cors_with(clash, req, next, false).await
+}
+
+async fn cors_with(
+    clash: Arc<Clash>,
+    req: Request,
+    next: Next,
+    allow_wildcard_or_default: bool,
+) -> Response {
     let origin = req.headers().get(header::ORIGIN).cloned();
     let preflight = req.method() == Method::OPTIONS
         && req
@@ -332,26 +364,43 @@ async fn cors(State(clash): State<Arc<Clash>>, req: Request, next: Next) -> Resp
         .headers()
         .get("access-control-request-private-network")
         .is_some_and(|v| v == "true");
-    let mut response = if preflight {
+    let allowed = origin
+        .as_ref()
+        .is_some_and(|origin| origin_allowed(&clash, origin, allow_wildcard_or_default));
+    let mut response = if preflight && (allow_wildcard_or_default || allowed) {
         StatusCode::NO_CONTENT.into_response()
     } else {
         next.run(req).await
     };
-    if let Some(origin) = origin {
-        allow(&clash, &origin, preflight, private, response.headers_mut());
+    if let (Some(origin), true) = (origin, allowed) {
+        write_cors_headers(&clash, &origin, preflight, private, response.headers_mut());
     }
     response
 }
 
-fn allow(clash: &Clash, origin: &HeaderValue, preflight: bool, private: bool, h: &mut HeaderMap) {
-    let allowed = clash.origins.is_empty()
-        || clash
-            .origins
-            .iter()
-            .any(|o| o == "*" || origin.to_str().is_ok_and(|origin| origin == o));
-    if !allowed {
-        return;
+fn origin_allowed(clash: &Clash, origin: &HeaderValue, allow_wildcard_or_default: bool) -> bool {
+    if allow_wildcard_or_default {
+        clash.origins.is_empty()
+            || clash
+                .origins
+                .iter()
+                .any(|o| o == "*" || origin.to_str().is_ok_and(|origin| origin == o))
+    } else {
+        !clash.origins.is_empty()
+            && clash
+                .origins
+                .iter()
+                .any(|o| o != "*" && origin.to_str().is_ok_and(|origin| origin == o))
     }
+}
+
+fn write_cors_headers(
+    clash: &Clash,
+    origin: &HeaderValue,
+    preflight: bool,
+    private: bool,
+    h: &mut HeaderMap,
+) {
     h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin.clone());
     h.insert(header::VARY, HeaderValue::from_static("Origin"));
     if preflight {

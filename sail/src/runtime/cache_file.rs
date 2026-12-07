@@ -234,6 +234,10 @@ pub struct CacheFile {
     pub store_dns: bool,
 }
 
+/// Maximum number of `Write::DnsPut` entries buffered in-flight before
+/// excess opportunistic DNS disk-cache writes are skipped non-blockingly.
+const MAX_QUEUED_DNS_PUTS: usize = 4096;
+
 /// The open database, which reloads with the same file go on with.
 struct Shared {
     /// Tells this opening apart from any other, for what writes to it.
@@ -244,6 +248,8 @@ struct Shared {
     /// Feeds the thread that writes fake IPs and DNS answers; taken on
     /// close, which ends it.
     writes: Mutex<Option<mpsc::Sender<Write>>>,
+    /// In-flight `Write::DnsPut` items currently sitting in `writes`.
+    dns_puts_queued: Arc<std::sync::atomic::AtomicUsize>,
     /// The DNS tables pruned, with how long after expiring an answer is
     /// still of use: the optimistic timeout.
     pruned: Arc<Mutex<std::collections::HashMap<String, Duration>>>,
@@ -257,14 +263,67 @@ const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 #[cfg(test)]
 const LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
 
+fn ensure_regular_or_missing(path: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(anyhow!(
+                    "cache_file: {}: symbolic link is refused",
+                    path.display()
+                ));
+            }
+            if !meta.file_type().is_file() {
+                return Err(anyhow!(
+                    "cache_file: {}: not a regular file",
+                    path.display()
+                ));
+            }
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("cache_file: stat {}", path.display())),
+    }
+}
+
+fn tighten_new_cache_permissions(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .with_context(|| format!("cache_file: open {}", path.display()))?;
+        if !file
+            .metadata()
+            .with_context(|| format!("cache_file: stat {}", path.display()))?
+            .file_type()
+            .is_file()
+        {
+            return Err(anyhow!(
+                "cache_file: {}: not a regular file",
+                path.display()
+            ));
+        }
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("cache_file: permissions {}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 impl Shared {
     fn open(path: PathBuf) -> Result<Arc<Self>> {
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)
+            crate::common::path::create_private_dirs(dir)
                 .with_context(|| format!("cache_file: create {}", dir.display()))?;
         }
+        let existed = ensure_regular_or_missing(&path)?;
         let waited = std::time::Instant::now();
+        let mut created_fresh = !existed;
         let db = loop {
+            ensure_regular_or_missing(&path)?;
             match Database::create(&path) {
                 Ok(db) => break db,
                 Err(DatabaseError::DatabaseAlreadyOpen) if waited.elapsed() < LOCK_WAIT => {
@@ -280,6 +339,8 @@ impl Shared {
                     // Broken, or of a format this redb does not read: set
                     // aside, as sing-box resets a file it cannot open.
                     let aside = path.with_extension("db.broken");
+                    ensure_regular_or_missing(&path)?;
+                    ensure_regular_or_missing(&aside)?;
                     warn!(
                         "cache_file: {} cannot be read ({}); moved to {} and started afresh",
                         path.display(),
@@ -288,23 +349,30 @@ impl Shared {
                     );
                     std::fs::rename(&path, &aside)
                         .with_context(|| format!("cache_file: move {} aside", path.display()))?;
+                    ensure_regular_or_missing(&path)?;
+                    created_fresh = true;
                     break Database::create(&path)
                         .with_context(|| format!("cache_file: create {}", path.display()))?;
                 }
             }
         };
+        if created_fresh {
+            tighten_new_cache_permissions(&path)?;
+        }
         debug!("cache_file: {}", path.display());
         let db = Arc::new(RwLock::new(Some(db)));
         let (writes, queue) = mpsc::channel();
+        let dns_puts_queued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let pruned = Arc::new(Mutex::new(std::collections::HashMap::new()));
         let writer = std::thread::Builder::new()
             .name("sail-cache-file".into())
             .spawn({
-                let (db, pruned) = (db.clone(), pruned.clone());
+                let (db, pruned, dns_puts_queued) =
+                    (db.clone(), pruned.clone(), dns_puts_queued.clone());
                 let log = crate::app::logger::current();
                 move || {
                     let _log = crate::app::logger::enter(log);
-                    write(&db, queue, &pruned)
+                    write(&db, queue, &pruned, &dns_puts_queued)
                 }
             })
             .context("cache_file: start its writer")?;
@@ -314,6 +382,7 @@ impl Shared {
             path,
             db,
             writes: Mutex::new(Some(writes)),
+            dns_puts_queued,
             pruned,
             writer: Mutex::new(Some(writer)),
         }))
@@ -554,6 +623,10 @@ impl CacheFile {
     }
 
     fn queue(&self, write: Write) {
+        let _ = self.try_queue(write);
+    }
+
+    fn try_queue(&self, write: Write) -> bool {
         if let Some(writes) = self
             .shared
             .writes
@@ -561,7 +634,9 @@ impl CacheFile {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
         {
-            let _ = writes.send(write);
+            writes.send(write).is_ok()
+        } else {
+            false
         }
     }
 
@@ -599,12 +674,24 @@ impl CacheFile {
 
     /// Keeps `message` under `key` until `expires`, written in turn.
     pub(crate) fn store_dns(&self, key: String, message: Vec<u8>, expires: SystemTime) {
-        self.queue(Write::DnsPut {
+        let reserved = self
+            .shared
+            .dns_puts_queued
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < MAX_QUEUED_DNS_PUTS).then_some(n + 1)
+            })
+            .is_ok();
+        if !reserved {
+            return;
+        }
+        if !self.try_queue(Write::DnsPut {
             table: self.table(DNS),
             key,
             message,
             expires: millis(expires),
-        });
+        }) {
+            self.shared.dns_puts_queued.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 
     /// Forgets every DNS answer kept. Readers must ignore the old disk
@@ -745,6 +832,7 @@ fn write(
     db: &RwLock<Option<Database>>,
     queue: mpsc::Receiver<Write>,
     pruned: &Mutex<std::collections::HashMap<String, Duration>>,
+    dns_puts_queued: &std::sync::atomic::AtomicUsize,
 ) {
     let mut last_pruned = std::time::Instant::now();
     let mut clears: Vec<Write> = Vec::new();
@@ -757,12 +845,26 @@ fn write(
             wait = wait.min(CLEAR_RETRY);
         }
         let mut writes = std::mem::take(&mut clears);
+        let mut drained_puts = 0usize;
         match queue.recv_timeout(wait) {
-            Ok(first) => writes.push(first),
+            Ok(first) => {
+                if matches!(first, Write::DnsPut { .. }) {
+                    drained_puts += 1;
+                }
+                writes.push(first);
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         }
-        writes.extend(queue.try_iter());
+        for item in queue.try_iter() {
+            if matches!(item, Write::DnsPut { .. }) {
+                drained_puts += 1;
+            }
+            writes.push(item);
+        }
+        if drained_puts > 0 {
+            dns_puts_queued.fetch_sub(drained_puts, Ordering::AcqRel);
+        }
         if last_pruned.elapsed() >= interval {
             last_pruned = std::time::Instant::now();
             let tables = pruned.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -1190,6 +1292,75 @@ pub(crate) mod tests {
         }
         drop(cache);
         slot.replace(None, &env).unwrap().keep();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_file_refuses_symlinks_and_sets_private_permissions_without_touching_parent() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = temp_dir("symlink-and-perms");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sub = base.join("nested");
+        let env_sub = env(&sub);
+        let slot = CacheFileSlot::default();
+        slot.replace(Some(&enabled()), &env_sub).unwrap().keep();
+
+        // Existing parent `base` keeps 0o755; newly created `nested` is 0o700 and `cache.db` is 0o600.
+        let base_mode = std::fs::metadata(&base).unwrap().permissions().mode() & 0o777;
+        let sub_mode = std::fs::metadata(&sub).unwrap().permissions().mode() & 0o777;
+        let db_mode = std::fs::metadata(sub.join(DEFAULT_NAME))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(base_mode, 0o755);
+        assert_eq!(sub_mode, 0o700);
+        assert_eq!(db_mode, 0o600);
+        slot.replace(None, &env_sub).unwrap().keep();
+
+        // Symlink at `cache.db` is rejected without overwriting the target file.
+        let target = base.join("precious.txt");
+        std::fs::write(&target, b"keep-me").unwrap();
+        let link_dir = base.join("link-cache");
+        std::fs::create_dir_all(&link_dir).unwrap();
+        std::os::unix::fs::symlink(&target, link_dir.join(DEFAULT_NAME)).unwrap();
+        let err = match slot.replace(Some(&enabled()), &env(&link_dir)) {
+            Ok(_) => panic!("symlink cache.db must be refused"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("symbolic link"), "{:#}", err);
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep-me");
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn dns_put_in_flight_limit_drops_excess_without_blocking_dns_clear() {
+        let dir = temp_dir("dns-put-cap");
+        let env = env(&dir);
+        let slot = CacheFileSlot::default();
+        slot.replace(Some(&enabled()), &env).unwrap().keep();
+        let cache = slot.get().unwrap();
+
+        let done = with(&cache.shared.db, |db| {
+            // Hold a write transaction so the background writer blocks while we flood `store_dns`.
+            let _tx = db.begin_write()?;
+            let expires = SystemTime::now() + Duration::from_secs(60);
+            for i in 0..(MAX_QUEUED_DNS_PUTS + 1024) {
+                cache.store_dns(format!("k{}", i), vec![1, 2, 3, 4], expires);
+            }
+            assert!(cache.shared.dns_puts_queued.load(Ordering::Acquire) <= MAX_QUEUED_DNS_PUTS);
+            Ok(cache.clear_dns())
+        })
+        .unwrap();
+
+        slot.replace(None, &env).unwrap().keep();
+        assert!(done.load(Ordering::Acquire));
+        assert_eq!(cache.shared.dns_puts_queued.load(Ordering::Acquire), 0);
+        drop(cache);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -196,15 +196,30 @@ impl Updater {
     /// is left as it was when any of these fails. What the profile put in
     /// place says of its updates: none when it is no longer managed.
     fn update(&mut self, running: bool) -> Result<Option<Managed>, String> {
+        let redact_err = |msg: String, resolved: Option<&str>| -> String {
+            let mut out = msg;
+            if let Some(resolved) = resolved {
+                if !resolved.is_empty() && out.contains(resolved) {
+                    out = out.replace(resolved, &sail::common::redact::url(resolved));
+                }
+            }
+            if !self.managed.url.is_empty() && out.contains(&self.managed.url) {
+                out = out.replace(
+                    &self.managed.url,
+                    &sail::common::redact::url(&self.managed.url),
+                );
+            }
+            out
+        };
         let url = self
             .env
             .host
             .download_url(&self.managed.url)
-            .map_err(|e| format!("{:#}", e))?;
+            .map_err(|e| redact_err(format!("{:#}", e), None))?;
         let body = self
             .rt
             .block_on(sail::fetch::fetch(&url, &Default::default()))
-            .map_err(|e| format!("{:#}", e))?;
+            .map_err(|e| redact_err(format!("{:#}", e), Some(&url)))?;
         let text = String::from_utf8(body).map_err(|_| "what it gave is not text".to_string())?;
         // Beside the profile, as a .conf: what it names by path is found
         // where the profile's own is.
@@ -216,8 +231,11 @@ impl Updater {
         let next = self
             .config
             .with_file_name(format!(".{}.managed.conf", name));
-        std::fs::write(&next, &text).map_err(|e| format!("{}: {}", next.display(), e))?;
-        let taken = self.take(&next, &text, running);
+        sail::common::path::write_private_new(&next, text.as_bytes())
+            .map_err(|e| format!("{}: {}", next.display(), e))?;
+        let taken = self
+            .take(&next, &text, running)
+            .map_err(|e| redact_err(e, Some(&url)));
         let _ = std::fs::remove_file(&next);
         taken?;
         let managed = sail::config::surge::managed(&text);

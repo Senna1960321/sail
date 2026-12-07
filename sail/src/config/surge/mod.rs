@@ -172,6 +172,9 @@ pub fn parse_with(
             e.inner()
         )
     })?;
+    for endpoint in &mut config.endpoints {
+        endpoint.outbound_only = true;
+    }
     config
         .validate()
         .map_err(|e| anyhow!("{}", super::inline::original(&format!("{:#}", e), &told)))?;

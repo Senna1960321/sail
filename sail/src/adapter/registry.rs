@@ -191,6 +191,8 @@ pub struct OutboundContext<'a> {
     /// configuration's own, `Contained` for a provider's members, whose
     /// failure takes that member down and leaves the instance running.
     pub task_class: TaskClass,
+    /// For endpoints: whether inbound routing from the tunnel is disabled.
+    pub endpoint_outbound_only: bool,
     #[cfg(feature = "outbound-select")]
     pub selectors: &'a mut crate::app::outbound::Selectors,
     #[cfg(feature = "plugin")]
@@ -479,6 +481,7 @@ pub fn build_outbounds_as(
                         env: state.env,
                         abort_handles: &mut tasks,
                         task_class: class,
+                        endpoint_outbound_only: endpoint.outbound_only,
                         #[cfg(feature = "outbound-select")]
                         selectors: state.selectors,
                         #[cfg(feature = "plugin")]
@@ -551,6 +554,7 @@ pub fn build_outbounds_as(
                 env: state.env,
                 abort_handles: &mut tasks,
                 task_class: class,
+                endpoint_outbound_only: false,
                 #[cfg(feature = "outbound-select")]
                 selectors: state.selectors,
                 #[cfg(feature = "plugin")]
@@ -648,6 +652,11 @@ pub struct BuiltEndpoint {
 /// An endpoint's running side: the inbound half, and whatever it shares
 /// with the outbound half.
 pub trait EndpointServer: Send + Sync {
+    /// Whether this endpoint runs outbound-only without inbound routing.
+    fn outbound_only(&self) -> bool {
+        false
+    }
+
     /// Starts the endpoint, routing what comes in through `dispatcher`. It
     /// runs until the returned future is dropped. Called once.
     fn start(
@@ -655,6 +664,15 @@ pub trait EndpointServer: Send + Sync {
         dispatcher: Arc<crate::app::dispatcher::Dispatcher>,
         nat_manager: Arc<crate::app::nat_manager::NatManager>,
     ) -> Result<crate::Runner>;
+
+    /// Starts an outbound-only endpoint without attaching a dispatcher or
+    /// NAT manager. Called once.
+    fn start_outbound(&self) -> Result<crate::Runner> {
+        Err(anyhow!("endpoint does not support outbound-only start"))
+    }
+
+    /// Arms a lazy start callback triggered on the first outbound dial.
+    fn set_on_demand(&self, _trigger: Box<dyn FnOnce() + Send + Sync>) {}
 
     /// Stops the endpoint for good, at once: what it holds in the system
     /// (a socket, a stack) is let go of though its outbound is still held,
@@ -678,8 +696,30 @@ pub fn start_member(
 ) -> Result<MemberRun> {
     let handle = tokio::runtime::Handle::try_current()
         .map_err(|_| anyhow!("an endpoint is started within a runtime"))?;
-    let (runner, abort) = futures::future::abortable(server.start(dispatcher, nat)?);
+    let started = if server.outbound_only() {
+        server.start_outbound()?
+    } else {
+        server.start(dispatcher, nat)?
+    };
+    let (runner, abort) = futures::future::abortable(started);
     scope.spawn_on(&handle, "endpoint member", async move {
+        let _ = runner.await;
+    });
+    Ok(MemberRun {
+        server: server.clone(),
+        abort,
+    })
+}
+
+/// Starts an outbound-only provider member endpoint on `handle` within
+/// `scope`, without holding or requiring a dispatcher or NAT manager.
+pub fn start_outbound_member(
+    server: &AnyEndpointServer,
+    handle: &tokio::runtime::Handle,
+    scope: &TaskScope,
+) -> Result<MemberRun> {
+    let (runner, abort) = futures::future::abortable(server.start_outbound()?);
+    scope.spawn_on(handle, "endpoint member", async move {
         let _ = runner.await;
     });
     Ok(MemberRun {

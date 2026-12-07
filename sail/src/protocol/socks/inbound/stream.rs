@@ -162,7 +162,7 @@ async fn read_nul_terminated(stream: &mut Handshake) -> io::Result<Vec<u8>> {
 /// Compares without an early exit, so that timing does not tell how much of
 /// a guessed password was right.
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    crate::common::secret::constant_time_eq(a, b)
 }
 
 pub struct Handler {
@@ -371,11 +371,20 @@ impl Handler {
             stream.read_exact(&mut buf[..]).await?;
             let password = String::from_utf8_lossy(&buf).to_string();
 
-            let accepted = users.get(&username).filter(|(expected, user)| {
-                constant_time_eq(expected.as_bytes(), password.as_bytes())
-                    && !crate::user::shut_out(user)
-            });
-            if let Some((_, user)) = accepted {
+            let accepted = match users.get(&username) {
+                Some((expected, user))
+                    if constant_time_eq(expected.as_bytes(), password.as_bytes())
+                        && !crate::user::shut_out(user) =>
+                {
+                    Some(user)
+                }
+                Some(_) => None,
+                None => {
+                    let _ = constant_time_eq(b"", password.as_bytes());
+                    None
+                }
+            };
+            if let Some(user) = accepted {
                 stream.write_all(&[0x01, 0x00]).await?;
                 sess.user = user.clone();
             } else {

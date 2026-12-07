@@ -602,7 +602,7 @@ fn user_names<'a>(inbounds: &'a [Inbound], endpoints: &'a [Endpoint]) -> HashSet
         .chain(
             endpoints
                 .iter()
-                .filter(|e| e.protocol == "wireguard")
+                .filter(|e| e.protocol == "wireguard" && !e.outbound_only)
                 .flat_map(|e| named(e.options.get("peers"), &["public_key"])),
         )
         .collect()
@@ -1928,6 +1928,10 @@ pub struct Endpoint {
     /// without traffic; 5m when unset, as for an inbound.
     #[serde(default, with = "duration", skip_serializing_if = "Option::is_none")]
     pub udp_timeout: Option<std::time::Duration>,
+    /// Internal flag for endpoints lowered from Clash/Surge outbound proxies
+    /// or `outbound_providers`, disabling inbound routing from the tunnel.
+    #[serde(skip)]
+    pub outbound_only: bool,
     #[serde(flatten)]
     pub options: Options,
 }
@@ -3641,6 +3645,35 @@ impl Config {
                 ));
             }
             self.clash_api = Some(api);
+        }
+        if let Some(ui) = self
+            .clash_api
+            .as_ref()
+            .and_then(|api| api.external_ui.as_deref())
+            .filter(|p| !p.is_empty())
+        {
+            let path = std::path::Path::new(ui);
+            if !path.is_absolute() && crate::common::path::local(path).is_none() {
+                return Err(anyhow!(
+                    "clash_api.external_ui: {:?} must not traverse outside the data directory",
+                    ui
+                ));
+            }
+        }
+        if let Some(cache_path) = self
+            .experimental
+            .cache_file
+            .as_ref()
+            .and_then(|c| c.path.as_deref())
+            .filter(|p| !p.is_empty())
+        {
+            let path = std::path::Path::new(cache_path);
+            if !path.is_absolute() && crate::common::path::local(path).is_none() {
+                return Err(anyhow!(
+                    "experimental.cache_file.path: {:?} must not traverse outside the cache directory",
+                    cache_path
+                ));
+            }
         }
         for inbound in &mut self.inbounds {
             if inbound.tag.is_empty() {
@@ -5531,5 +5564,24 @@ mod tests {
         dialled.unwrap();
         accepted.unwrap();
         assert_eq!(protected.count(), 1);
+    }
+
+    #[test]
+    fn native_json_allows_absolute_ui_and_cache_paths_but_rejects_relative_traversal() {
+        assert!(Config::from_json(
+            r#"{ "clash_api": { "external_ui": "/var/lib/sail/ui" },
+                 "experimental": { "cache_file": { "enabled": true, "path": "/var/lib/sail/cache.db" } } }"#
+        )
+        .is_ok());
+        assert!(Config::from_json(
+            r#"{ "clash_api": { "external_ui": "dashboard/ui" },
+                 "experimental": { "cache_file": { "enabled": true, "path": "state/cache.db" } } }"#
+        )
+        .is_ok());
+        assert!(Config::from_json(r#"{ "clash_api": { "external_ui": "../outside" } }"#).is_err());
+        assert!(Config::from_json(
+            r#"{ "experimental": { "cache_file": { "enabled": true, "path": "../../outside.db" } } }"#
+        )
+        .is_err());
     }
 }

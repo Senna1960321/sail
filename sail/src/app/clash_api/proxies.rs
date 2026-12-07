@@ -83,6 +83,8 @@ pub(super) fn delay_error(e: ControlError) -> ApiError {
     }
 }
 
+const MAX_DELAY_TIMEOUT_MS: u64 = 60_000;
+
 /// The URL and timeout of a delay test, as dashboards give them.
 pub(super) fn test_params(
     params: &HashMap<String, String>,
@@ -91,6 +93,7 @@ pub(super) fn test_params(
         .get("timeout")
         .and_then(|t| t.parse().ok())
         .filter(|t| *t > 0)
+        .map(|t: u64| t.min(MAX_DELAY_TIMEOUT_MS))
         .ok_or_else(|| ApiError::bad_request("Body invalid"))?;
     let url = params
         .get("url")
