@@ -261,11 +261,11 @@ mod tests {
         use crate::common::replay::ReplayCache;
         use crate::session::{Session, SocksAddr, SocksAddrWireType};
         use bytes::BytesMut;
-        use rand::RngCore;
+        use rand::Rng;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let mut pw_bytes = [0u8; 16];
-        rand::thread_rng().fill_bytes(&mut pw_bytes);
+        let mut rng = rand::thread_rng();
+        let pw_bytes: Vec<u8> = (0..16).map(|_| rng.r#gen::<u8>()).collect();
         let pw = base64::engine::general_purpose::STANDARD.encode(pw_bytes);
 
         let salts = Arc::new(ReplayCache::new());

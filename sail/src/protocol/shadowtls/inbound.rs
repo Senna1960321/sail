@@ -510,7 +510,8 @@ mod tests {
         let mut hello = vec![CLIENT_HELLO];
         hello.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
         hello.extend_from_slice(&body);
-        let sid = session_id(password, &hello, [0x42; 28]).unwrap();
+        let sid_rand: [u8; 28] = std::array::from_fn(|_| rand::Rng::r#gen(&mut rand::thread_rng()));
+        let sid = session_id(password, &hello, sid_rand).unwrap();
         let sid_at = 4 + 2 + 32 + 1;
         hello[sid_at..sid_at + 32].copy_from_slice(&sid);
 
@@ -557,15 +558,14 @@ mod tests {
             relayed_hello.to_vec()
         });
 
-        use rand::RngCore;
-        let mut secret = [0u8; 16];
-        let mut client_rand = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut secret);
-        rand::thread_rng().fill_bytes(&mut client_rand);
+        use rand::Rng;
+        let mut rng = rand::thread_rng();
+        let secret: Vec<u8> = (0..16).map(|_| rng.r#gen::<u8>()).collect();
+        let client_rand: [u8; 32] = std::array::from_fn(|_| rng.r#gen::<u8>());
 
         let dialer = InstanceDial::default().default_dialer();
         let handler = Handler {
-            users: vec![(None, secret.to_vec())],
+            users: vec![(None, secret.clone())],
             default: Some(Target {
                 server: "127.0.0.1".to_string(),
                 port: site_port,

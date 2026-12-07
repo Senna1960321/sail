@@ -492,9 +492,11 @@ mod tests {
     }
 
     fn random_test_password() -> String {
-        let mut raw = [0u8; 16];
-        StdRng::from_entropy().fill_bytes(&mut raw);
-        raw.iter().map(|b| format!("{:02x}", b)).collect()
+        use rand::Rng;
+        let mut rng = StdRng::from_entropy();
+        (0..16)
+            .map(|_| format!("{:02x}", rng.r#gen::<u8>()))
+            .collect()
     }
 
     #[test]
@@ -573,12 +575,12 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
 
         // Forged chunk lengths 0 and > 0x3fff are rejected.
+        use rand::Rng;
         let cipher = AeadCipher::new("aes-128-gcm").unwrap();
         let psk = kdf(&pw, cipher.key_len()).unwrap();
         let mut rng = StdRng::from_entropy();
         for bad_len in [0u16, 0x4000u16, 0xffffu16] {
-            let mut salt = [0u8; 16];
-            rng.fill_bytes(&mut salt);
+            let salt: Vec<u8> = (0..16).map(|_| rng.r#gen::<u8>()).collect();
             let key = hkdf_sha1(&psk, &salt, b"ss-subkey".to_vec(), cipher.key_len()).unwrap();
             let nonce = ShadowsocksNonceSequence::new(cipher.nonce_len());
             let mut enc = cipher.encryptor(&key, nonce).unwrap();
