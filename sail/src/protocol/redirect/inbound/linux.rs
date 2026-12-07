@@ -45,7 +45,8 @@ impl InboundHandler for Handler {
         // which rules on IPv4 addresses would not match.
         sess.source = unmapped(sess.source);
         sess.local_addr = unmapped(sess.local_addr);
-        sess.destination = SocksAddr::from(original_destination(&socket, sess.source)?);
+        sess.destination =
+            SocksAddr::from(original_destination(&socket, sess.source, sess.local_addr)?);
         Ok(())
     }
 }

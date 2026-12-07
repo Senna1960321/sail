@@ -22,9 +22,13 @@ static INSTANCES: Mutex<Table<Instance>> = Mutex::new(Table::new());
 /// The lines an instance keeps of its log, unless the settings say: what
 /// both sing-box apps keep (their `LogMaxLines`).
 const LOG_LINES: usize = 3000;
+const MAX_LOG_LINES: usize = 100_000;
 
 /// The stack of each worker thread, unless the settings say: tokio's.
 const STACK_SIZE: usize = 2 * 1024 * 1024;
+const MIN_STACK_SIZE: usize = 64 * 1024;
+const MAX_STACK_SIZE: usize = 64 * 1024 * 1024;
+const MAX_WORKER_THREADS: usize = 256;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -123,15 +127,35 @@ pub(crate) fn state_json(state: &embed::State) -> json::State {
 impl Instance {
     fn new(settings: Option<&str>, platform: SailPlatform) -> Result<Arc<Self>, Failure> {
         let (ffi, core) = split_settings(settings)?;
+        if let Some(n) = ffi.worker_threads {
+            if n > MAX_WORKER_THREADS {
+                return Err(Failure::invalid(
+                    "settings: worker_threads must be at most 256",
+                ));
+            }
+        }
+        let stack_size = match ffi.stack_size.filter(|&s| s > 0) {
+            Some(s) if !(MIN_STACK_SIZE..=MAX_STACK_SIZE).contains(&s) => {
+                return Err(Failure::invalid(
+                    "settings: stack_size must be 0 or between 65536 and 67108864",
+                ));
+            }
+            Some(s) => s,
+            None => STACK_SIZE,
+        };
+        if let Some(lines) = ffi.log_lines {
+            if lines > MAX_LOG_LINES {
+                return Err(Failure::invalid(
+                    "settings: log_lines must be at most 100000",
+                ));
+            }
+        }
         let settings = crate::tools::parse_settings(core.as_deref())?;
         let mut options = embed::Options::new();
         // A host that says nothing gets the profile's threads, as the CLI
         // and the embedding do.
         if let Some(n) = ffi.worker_threads.filter(|&n| n > 0) {
-            options = options.threads(embed::Threads::Workers(
-                n,
-                ffi.stack_size.unwrap_or(STACK_SIZE),
-            ));
+            options = options.threads(embed::Threads::Workers(n, stack_size));
         }
         if let Some(ms) = ffi.stop_within_ms {
             options = options.stop_within(std::time::Duration::from_millis(ms));

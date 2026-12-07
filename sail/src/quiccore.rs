@@ -536,7 +536,7 @@ fn derive_key(psk: &Psk, alpn: &[u8]) -> io::Result<DerivedKey> {
 
 /// Parses the RFC 6066 `host_name` from a `ClientHello` `server_name`
 /// extension payload.
-fn parse_sni_extension(mut ext: &[u8]) -> Option<&str> {
+pub(crate) fn parse_sni_extension(mut ext: &[u8]) -> Option<&str> {
     if ext.len() < 2 {
         return None;
     }

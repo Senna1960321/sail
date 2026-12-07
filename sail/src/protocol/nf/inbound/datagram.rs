@@ -58,6 +58,16 @@ impl InboundDatagram for Datagram {
     }
 }
 
+fn unmapped_addr(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => SocketAddr::new(std::net::IpAddr::V4(v4), v6.port()),
+            None => addr,
+        },
+        v4 => v4,
+    }
+}
+
 /// The last field is the buffer a packet is read into, reused.
 pub struct DatagramRecvHalf(Box<dyn InboundDatagramRecvHalf>, Arc<FakeDns>, Vec<u8>);
 
@@ -69,7 +79,17 @@ impl InboundDatagramRecvHalf for DatagramRecvHalf {
     ) -> ProxyResult<(usize, DatagramSource, SocksAddr)> {
         self.2.resize(buf.len(), 0);
         let (n, mut src_addr, _) = self.0.recv_from(&mut self.2).await?;
-        // Any local process can send here, not only udpSend.
+        let Some(expected_sender) = super::udp_send_local_addr() else {
+            return Err(ProxyError::DatagramWarn(anyhow!(
+                "nf udp sender is not initialized"
+            )));
+        };
+        if unmapped_addr(src_addr.address) != unmapped_addr(expected_sender) {
+            return Err(ProxyError::DatagramWarn(anyhow!(
+                "unexpected nf datagram sender {}",
+                src_addr.address
+            )));
+        }
         let recv_buf = &self.2[..n];
         let dst_addr = SocksAddr::try_from((recv_buf, SocksAddrWireType::PortLast))
             .map_err(|e| ProxyError::DatagramWarn(anyhow!("parse target address failed: {}", e)))?;
@@ -152,52 +172,43 @@ fn udp_post_receive(
     src_addr: SocketAddr,
     buf: &[u8],
 ) -> io::Result<usize> {
-    if let Some(id) = super::UDP_ENDPOINT.lock().get(local_addr) {
-        if let Some(options) = super::UDP_OPTIONS.lock().get(id) {
-            // SAFETY: `addr` and `buf` live across the call, and `options`
-            // holds the udp options the driver gave for this endpoint.
-            let status = unsafe {
-                match src_addr {
-                    SocketAddr::V4(addr) => {
-                        let addr: SOCKADDR_IN = addr.into();
-                        let addr = &addr as *const SOCKADDR_IN as *const u8;
-                        (super::nf().udp_post_receive)(
-                            *id,
-                            addr,
-                            buf.as_ptr(),
-                            buf.len() as _,
-                            options.as_ptr() as *const _ as *mut _,
-                        )
-                    }
-                    SocketAddr::V6(addr) => {
-                        let addr: SOCKADDR_IN6 = addr.into();
-                        let addr = &addr as *const SOCKADDR_IN6 as *const u8;
-                        (super::nf().udp_post_receive)(
-                            *id,
-                            addr,
-                            buf.as_ptr(),
-                            buf.len() as _,
-                            options.as_ptr() as *const _ as *mut _,
-                        )
-                    }
-                }
-            };
-            if status != super::NF_STATUS_SUCCESS {
-                Err(io::Error::other(format!("status={}", status)))
-            } else {
-                Ok(buf.len())
-            }
-        } else {
-            Err(io::Error::other(format!(
-                "local socket not found, id={}",
-                id
-            )))
-        }
-    } else {
-        Err(io::Error::other(format!(
+    let Some(id) = super::UDP_ENDPOINT.lock().get(local_addr).copied() else {
+        return Err(io::Error::other(format!(
             "local socket not found, local_addr={}",
             local_addr
-        )))
+        )));
+    };
+    let Some(options) = super::UDP_OPTIONS.lock().get(&id).cloned() else {
+        return Err(io::Error::other(format!(
+            "local socket not found, id={}",
+            id
+        )));
+    };
+    let options_ptr = if options.is_empty() {
+        std::ptr::null_mut()
+    } else {
+        options.as_ptr() as *const _ as *mut _
+    };
+    // SAFETY: `addr` and `buf` live across the call, and `options`
+    // holds the udp options the driver gave for this endpoint (or null).
+    let status = unsafe {
+        match src_addr {
+            SocketAddr::V4(addr) => {
+                let addr: SOCKADDR_IN = addr.into();
+                let addr = &addr as *const SOCKADDR_IN as *const u8;
+                (super::nf().udp_post_receive)(id, addr, buf.as_ptr(), buf.len() as _, options_ptr)
+            }
+            SocketAddr::V6(addr) => {
+                let addr: SOCKADDR_IN6 = addr.into();
+                let addr = &addr as *const SOCKADDR_IN6 as *const u8;
+                (super::nf().udp_post_receive)(id, addr, buf.as_ptr(), buf.len() as _, options_ptr)
+            }
+        }
+    };
+    if status != super::NF_STATUS_SUCCESS {
+        Err(io::Error::other(format!("status={}", status)))
+    } else {
+        Ok(buf.len())
     }
 }
 

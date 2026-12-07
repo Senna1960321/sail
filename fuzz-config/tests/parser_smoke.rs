@@ -60,8 +60,8 @@ fn valid_jsonc_is_accepted_and_format_errors_are_clean() {
 
     let clash = include_str!("../seeds/config_auto/clash-like.yaml");
     let surge = include_str!("../seeds/config_auto/surge-like.conf");
-    assert!(sail::config::from_string(clash).is_err());
-    assert!(sail::config::from_string(surge).is_err());
+    assert!(sail::config::from_string(clash).is_ok());
+    assert!(sail::config::from_string(surge).is_ok());
 }
 
 #[test]

@@ -1070,12 +1070,24 @@ pub(crate) fn options(inbound: &Inbound, host: &crate::runtime::Host) -> Result<
             )));
         }
     };
+    let name = options
+        .interface_name
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_NAME.to_string());
+    #[cfg(target_os = "windows")]
+    let name_ok = crate::platform::valid_windows_interface_name(&name);
+    #[cfg(not(target_os = "windows"))]
+    let name_ok = crate::platform::valid_unix_interface_name(&name);
+    if !name_ok {
+        return Err(error(format!(
+            "interface_name: invalid interface name {:?}",
+            name
+        )));
+    }
     Ok(TunSettings {
         endpoint_independent_nat,
         multi_queue: options.multi_queue,
-        name: options
-            .interface_name
-            .unwrap_or_else(|| DEFAULT_NAME.to_string()),
+        name,
         ipv4,
         ipv6,
         mtu,
@@ -1232,6 +1244,16 @@ fn route_selection(options: &TunInboundOptions) -> std::result::Result<RouteSele
     if !options.include_interface.is_empty() && !options.exclude_interface.is_empty() {
         return Err("include_interface and exclude_interface exclude each other".into());
     }
+    for (field, names) in [
+        ("include_interface", &options.include_interface),
+        ("exclude_interface", &options.exclude_interface),
+    ] {
+        for name in names {
+            if !crate::platform::valid_unix_interface_name(name) {
+                return Err(format!("{field}: invalid interface name {:?}", name));
+            }
+        }
+    }
     let dns_mode = match options.dns_mode.as_deref() {
         None | Some("") if options.auto_route => DnsMode::Hijack,
         None | Some("") | Some("disabled") => DnsMode::Disabled,
@@ -1365,6 +1387,9 @@ pub(crate) fn new(
                 field
             ));
         }
+        for message in route_family_warnings(&settings, cfg!(target_os = "macos")) {
+            tracing::warn!("[{}] inbound: {}", inbound.tag, message);
+        }
     }
     #[cfg(target_os = "windows")]
     let opened = open_wintun(
@@ -1392,6 +1417,33 @@ pub(crate) fn new(
     opened
 }
 
+/// Warnings for unconfigured address families under `auto_route`.
+fn route_family_warnings(settings: &TunSettings, is_macos: bool) -> Vec<&'static str> {
+    let mut warnings = Vec::new();
+    if !settings.auto_route {
+        return warnings;
+    }
+    if is_macos && settings.route.strict_route && settings.ipv6.is_none() {
+        warnings.push(
+            "strict_route on macOS does not block unconfigured IPv6 traffic; \
+             configure an IPv6 address on the TUN to capture IPv6",
+        );
+    }
+    if settings.ipv4.is_none() && settings.route.route_address.iter().any(|p| p.is_ipv4()) {
+        warnings.push(
+            "route_address includes IPv4 prefixes, but the TUN has no IPv4 address; \
+             IPv4 routes will not be installed",
+        );
+    }
+    if settings.ipv6.is_none() && settings.route.route_address.iter().any(|p| p.is_ipv6()) {
+        warnings.push(
+            "route_address includes IPv6 prefixes, but the TUN has no IPv6 address; \
+             IPv6 routes will not be installed",
+        );
+    }
+    warnings
+}
+
 /// Checks the dynamic device boundary without opening a device or asking
 /// the host to change its network. OS routes and DNS belong to a separate
 /// host transaction; construction must not silently enable auto routing.
@@ -1402,6 +1454,16 @@ pub(crate) fn dynamic_options(
 ) -> Result<TunSettings> {
     if inbound.protocol != "tun" {
         return Err(anyhow!("dynamic TUN: expected a tun inbound"));
+    }
+    if inbound
+        .options
+        .get("interface_name")
+        .and_then(serde_json::Value::as_str)
+        == Some("")
+    {
+        return Err(anyhow!(
+            "dynamic TUN: an explicit nonempty device identity is required"
+        ));
     }
     let settings = options(inbound, host)?;
     if settings.name.is_empty() {
@@ -1602,49 +1664,60 @@ fn open_device(
     let host_opened = platform.is_some();
     let mut verified_name = None;
     if let Some(platform) = platform {
-        let fd = platform
-            .open_tun(&settings.request())
-            .map_err(|e| anyhow!("the host did not open the tun: {}", e))?;
-        if !context.publish_name {
-            if fd < 0 {
-                return Err(super::device_identity::DeviceIdentityError::Query(
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "host returned a negative owned descriptor",
-                    ),
-                )
-                .into());
-            }
-            // SAFETY: open_tun transfers this owned duplicate, never the
-            // host's borrowed original. Query failure drops only this owner.
-            let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-            let verified = super::device_identity::verify(owned.as_raw_fd(), &settings.name)?;
-            let io = super::packet_io::OwnedHostIo::open(owned, |borrowed| {
-                cfg.raw_fd(borrowed).close_fd_on_drop(false);
-                let device = tun::create_as_async(&cfg).map_err(|error| {
-                    anyhow!(
-                        "[{}] inbound: borrow the host's tun: {}",
-                        inbound.tag,
-                        error
+        #[cfg(target_os = "freebsd")]
+        {
+            let _ = platform;
+            return Err(anyhow!(
+                "[{}] inbound: host-opened TUN descriptors are not supported on FreeBSD (tun ignores raw_fd)",
+                inbound.tag
+            ));
+        }
+        #[cfg(not(target_os = "freebsd"))]
+        {
+            let fd = platform
+                .open_tun(&settings.request())
+                .map_err(|e| anyhow!("the host did not open the tun: {}", e))?;
+            if !context.publish_name {
+                if fd < 0 {
+                    return Err(super::device_identity::DeviceIdentityError::Query(
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "host returned a negative owned descriptor",
+                        ),
                     )
+                    .into());
+                }
+                // SAFETY: open_tun transfers this owned duplicate, never the
+                // host's borrowed original. Query failure drops only this owner.
+                let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+                let verified = super::device_identity::verify(owned.as_raw_fd(), &settings.name)?;
+                let io = super::packet_io::OwnedHostIo::open(owned, |borrowed| {
+                    cfg.raw_fd(borrowed).close_fd_on_drop(false);
+                    let device = tun::create_as_async(&cfg).map_err(|error| {
+                        anyhow!(
+                            "[{}] inbound: borrow the host's tun: {}",
+                            inbound.tag,
+                            error
+                        )
+                    })?;
+                    TunPacketIo::new(device, mtu, netstack.batch_size).map_err(Into::into)
                 })?;
-                TunPacketIo::new(device, mtu, netstack.batch_size).map_err(Into::into)
-            })?;
-            let (queues, registration) = super::device_registration::track(vec![io]);
-            let mut opened = run(
-                inbound,
-                dispatcher.clone(),
-                nat_manager,
-                queues,
-                mtu,
-                netstack,
-                settings.endpoint_independent_nat,
-            )?;
-            opened.verified_name = Some(verified);
-            opened.registration = Some(registration);
-            return Ok(opened);
-        } else {
-            cfg.raw_fd(fd);
+                let (queues, registration) = super::device_registration::track(vec![io]);
+                let mut opened = run(
+                    inbound,
+                    dispatcher.clone(),
+                    nat_manager,
+                    queues,
+                    mtu,
+                    netstack,
+                    settings.endpoint_independent_nat,
+                )?;
+                opened.verified_name = Some(verified);
+                opened.registration = Some(registration);
+                return Ok(opened);
+            } else {
+                cfg.raw_fd(fd);
+            }
         }
     } else {
         #[cfg(target_os = "linux")]
@@ -2553,5 +2626,65 @@ mod tests {
         assert!(on.multi_queue);
         let warned = on.ignored.iter().any(|(field, _)| *field == "multi_queue");
         assert_eq!(warned, !cfg!(target_os = "linux"));
+    }
+
+    #[test]
+    fn empty_interface_name_falls_back_to_default_and_unsafe_names_are_rejected() {
+        use serde_json::json;
+        let empty = options(&tun(json!({
+            "interface_name": "",
+            "address": "172.19.0.1/30"
+        })))
+        .unwrap();
+        assert_eq!(empty.name, DEFAULT_NAME);
+
+        #[cfg(unix)]
+        {
+            let host = crate::runtime::Host::default();
+            let err = super::dynamic_options(
+                &tun(json!({
+                    "interface_name": "",
+                    "address": "172.19.0.1/30"
+                })),
+                &host,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains("explicit nonempty device identity"),
+                "unexpected error: {err}"
+            );
+        }
+
+        for bad in ["-tun0", "../dev/mem", "tun0;id", "tun0\"accept"] {
+            assert!(
+                options(&tun(json!({
+                    "interface_name": bad,
+                    "address": "172.19.0.1/30"
+                })))
+                .is_err(),
+                "expected {bad:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn route_family_warnings_report_macos_single_stack_and_unconfigured_prefixes() {
+        use serde_json::json;
+        let settings = options(&tun(json!({
+            "address": "172.19.0.1/30",
+            "auto_route": true,
+            "strict_route": true,
+            "route_address": ["10.0.0.0/8", "fd00::/8"]
+        })))
+        .unwrap();
+        let macos_warnings = super::route_family_warnings(&settings, true);
+        assert_eq!(macos_warnings.len(), 2, "{macos_warnings:?}");
+        assert!(macos_warnings[0].contains("strict_route on macOS"));
+        assert!(macos_warnings[1].contains("IPv6 prefixes"));
+
+        let linux_warnings = super::route_family_warnings(&settings, false);
+        assert_eq!(linux_warnings.len(), 1, "{linux_warnings:?}");
+        assert!(linux_warnings[0].contains("IPv6 prefixes"));
     }
 }

@@ -3,7 +3,6 @@
 
 use std::collections::HashMap;
 use std::ffi::CString;
-use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::mem::transmute;
 use std::net::{IpAddr, SocketAddr};
@@ -166,6 +165,11 @@ fn nf_tag() -> String {
 /// Kept so the receiver in `init_nf` blocks for the life of the process.
 static TX: Mutex<Option<std::sync::mpsc::Sender<bool>>> = Mutex::new(None);
 static UDP_SEND_SOCKET: RwLock<Option<std::net::UdpSocket>> = RwLock::new(None);
+static UDP_SEND_ADDR: RwLock<Option<SocketAddr>> = RwLock::new(None);
+
+pub(super) fn udp_send_local_addr() -> Option<SocketAddr> {
+    *UDP_SEND_ADDR.read()
+}
 
 /// How long a `TCP_INFO` entry waits for its redirected connection. A
 /// judgment value: the redirected connection reaches sail's listener within
@@ -234,12 +238,18 @@ struct NfTcpConnInfo {
 
 impl NfTcpConnInfo {
     unsafe fn get_local_address(info: *const NfTcpConnInfo) -> Result<SocketAddr> {
+        if info.is_null() {
+            return Err(anyhow!("null tcp conn_info"));
+        }
         sockaddr_to_socketaddr(
             &addr_of!((*info).localAddress).read_unaligned() as *const [u8; 28] as *const SOCKADDR,
         )
     }
 
     unsafe fn get_remote_address(info: *const NfTcpConnInfo) -> Result<SocketAddr> {
+        if info.is_null() {
+            return Err(anyhow!("null tcp conn_info"));
+        }
         sockaddr_to_socketaddr(
             &addr_of!((*info).remoteAddress).read_unaligned() as *const [u8; 28] as *const SOCKADDR,
         )
@@ -255,6 +265,9 @@ struct NfUdpConnInfo {
 
 impl NfUdpConnInfo {
     unsafe fn get_local_address(info: *const NfUdpConnInfo) -> Result<SocketAddr> {
+        if info.is_null() {
+            return Err(anyhow!("null udp conn_info"));
+        }
         sockaddr_to_socketaddr(
             &addr_of!((*info).localAddress).read_unaligned() as *const [u8; 28] as *const SOCKADDR,
         )
@@ -304,178 +317,210 @@ struct NfEventHandler {
     udpCanSend: unsafe extern "C" fn(EndpointId),
 }
 
+macro_rules! catch_callback {
+    ($body:block) => {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| $body));
+    };
+}
+
 unsafe extern "C" fn threadStart() {
-    trace!("threadStart tid={:?}", thread::current().id());
+    catch_callback!({
+        trace!("threadStart tid={:?}", thread::current().id());
+    });
 }
 
 unsafe extern "C" fn threadEnd() {
-    trace!("threadEnd tid={:?}", thread::current().id());
+    catch_callback!({
+        trace!("threadEnd tid={:?}", thread::current().id());
+    });
 }
 
 unsafe extern "C" fn tcpConnectRequest(id: EndpointId, conn_info: *mut NfTcpConnInfo) {
-    let Ok(local_addr) = NfTcpConnInfo::get_local_address(conn_info) else {
-        debug!("unable to get local address");
-        return;
-    };
-    let Ok(remote_addr) = NfTcpConnInfo::get_remote_address(conn_info) else {
-        debug!("unable to get remote address");
-        return;
-    };
+    catch_callback!({
+        let Ok(local_addr) = NfTcpConnInfo::get_local_address(conn_info) else {
+            debug!("unable to get local address");
+            return;
+        };
+        let Ok(remote_addr) = NfTcpConnInfo::get_remote_address(conn_info) else {
+            debug!("unable to get remote address");
+            return;
+        };
 
-    trace!(
-        "tcpConnectRequest id={} local={} remote={}",
-        id,
-        &local_addr,
-        &remote_addr
-    );
+        trace!(
+            "tcpConnectRequest id={} local={} remote={}",
+            id,
+            &local_addr,
+            &remote_addr
+        );
 
-    if remote_addr.is_ipv6() {
-        // Block IPv6.
-        addr_of_mut!((*conn_info).filteringFlag).write_unaligned(NfFilteringFlag::NfBlock.value());
-        return;
-    }
+        if remote_addr.is_ipv6() {
+            // Block IPv6.
+            addr_of_mut!((*conn_info).filteringFlag)
+                .write_unaligned(NfFilteringFlag::NfBlock.value());
+            return;
+        }
 
-    if remote_addr.ip().is_loopback() {
-        return;
-    }
+        if remote_addr.ip().is_loopback() {
+            return;
+        }
 
-    let process_id = addr_of!((*conn_info).processId).read_unaligned();
-    let process_name = get_process_name(process_id).ok();
+        let process_id = addr_of!((*conn_info).processId).read_unaligned();
+        let process_name = get_process_name(process_id).ok();
 
-    debug!(
-        "tcpConnectRequest id={} local={} remote={} process_id={} process_name={}",
-        id,
-        &local_addr,
-        &remote_addr,
-        process_id,
-        process_name.as_deref().unwrap_or("Unknown")
-    );
+        debug!(
+            "tcpConnectRequest id={} local={} remote={} process_id={} process_name={}",
+            id,
+            &local_addr,
+            &remote_addr,
+            process_id,
+            process_name.as_deref().unwrap_or("Unknown")
+        );
 
-    {
-        let now = Instant::now();
-        let mut tcp_info = TCP_INFO.lock();
-        prune(&mut tcp_info, now);
-        if tcp_info
-            .insert(
-                local_addr.port(),
-                ConnInfo {
-                    remote_addr,
-                    process_name,
-                    inserted: now,
-                },
-            )
-            .is_some()
         {
-            warn!("duplicated local_addr.port={}", local_addr.port());
+            let now = Instant::now();
+            let mut tcp_info = TCP_INFO.lock();
+            prune(&mut tcp_info, now);
+            if tcp_info
+                .insert(
+                    local_addr.port(),
+                    ConnInfo {
+                        remote_addr,
+                        process_name,
+                        inserted: now,
+                    },
+                )
+                .is_some()
+            {
+                warn!("duplicated local_addr.port={}", local_addr.port());
+            }
         }
-    }
 
-    let tag = nf_tag();
-    let network = crate::session::Network::Tcp;
-    let Some(new_remote_addr) = crate::app::inbound::get_network_listen_addr(&tag, network) else {
-        debug!("cannot get listen address, tag={} network={}", tag, network);
-        return;
-    };
+        let tag = nf_tag();
+        let network = crate::session::Network::Tcp;
+        let Some(new_remote_addr) = crate::app::inbound::get_network_listen_addr(&tag, network)
+        else {
+            debug!("cannot get listen address, tag={} network={}", tag, network);
+            return;
+        };
 
-    match new_remote_addr {
-        SocketAddr::V4(addr) => {
-            let new_remote_addr: SOCKADDR_IN = addr.into();
-            let addr_ptr = &new_remote_addr as *const SOCKADDR_IN as *const u8;
-            let addr_len = std::mem::size_of::<packed::SOCKADDR_IN>();
-            let new_remote_addr_data = std::slice::from_raw_parts(addr_ptr, addr_len);
-            let mut write_buf = [0u8; 28];
-            write_buf[..addr_len].copy_from_slice(&new_remote_addr_data[..addr_len]);
-            addr_of_mut!((*conn_info).remoteAddress).write_unaligned(write_buf);
+        match new_remote_addr {
+            SocketAddr::V4(addr) => {
+                let new_remote_addr: SOCKADDR_IN = addr.into();
+                let addr_ptr = &new_remote_addr as *const SOCKADDR_IN as *const u8;
+                let addr_len = std::mem::size_of::<packed::SOCKADDR_IN>();
+                let new_remote_addr_data = std::slice::from_raw_parts(addr_ptr, addr_len);
+                let mut write_buf = [0u8; 28];
+                write_buf[..addr_len].copy_from_slice(&new_remote_addr_data[..addr_len]);
+                addr_of_mut!((*conn_info).remoteAddress).write_unaligned(write_buf);
+            }
+            SocketAddr::V6(addr) => {
+                let new_remote_addr: SOCKADDR_IN6 = addr.into();
+                let addr_ptr = &new_remote_addr as *const SOCKADDR_IN6 as *const u8;
+                let addr_len = std::mem::size_of::<SOCKADDR_IN6>();
+                let new_remote_addr_data = std::slice::from_raw_parts(addr_ptr, addr_len);
+                let mut write_buf = [0u8; 28];
+                write_buf[..addr_len].copy_from_slice(&new_remote_addr_data[..addr_len]);
+                addr_of_mut!((*conn_info).remoteAddress).write_unaligned(write_buf);
+            }
         }
-        SocketAddr::V6(addr) => {
-            let new_remote_addr: SOCKADDR_IN6 = addr.into();
-            let addr_ptr = &new_remote_addr as *const SOCKADDR_IN6 as *const u8;
-            let addr_len = std::mem::size_of::<SOCKADDR_IN6>();
-            let new_remote_addr_data = std::slice::from_raw_parts(addr_ptr, addr_len);
-            let mut write_buf = [0u8; 28];
-            write_buf[..addr_len].copy_from_slice(&new_remote_addr_data[..addr_len]);
-            addr_of_mut!((*conn_info).remoteAddress).write_unaligned(write_buf);
-        }
-    }
 
-    // SAFETY: a driver callback, so `nf_init` has run with `id` live; the
-    // function comes from the loaded `nfapi.dll`.
-    (nf().tcp_disable_filtering)(id);
+        // SAFETY: a driver callback, so `nf_init` has run with `id` live; the
+        // function comes from the loaded `nfapi.dll`.
+        (nf().tcp_disable_filtering)(id);
+    });
 }
 
 unsafe extern "C" fn tcpConnected(id: EndpointId, _conn_info: *mut NfTcpConnInfo) {
-    trace!("tcpConnected id={}", id);
+    catch_callback!({
+        trace!("tcpConnected id={}", id);
+    });
 }
 
 unsafe extern "C" fn tcpClosed(id: EndpointId, _conn_info: *mut NfTcpConnInfo) {
-    trace!("tcpClosed id={}", id);
+    catch_callback!({
+        trace!("tcpClosed id={}", id);
+    });
 }
 
 unsafe extern "C" fn tcpReceive(id: EndpointId, buf: *const u8, len: i32) {
-    trace!(
-        "tcpReceive tid={:?} id={} len={}",
-        thread::current().id(),
-        id,
-        len
-    );
-    // SAFETY: passes on the buffer the driver gave this callback, unchanged.
-    (nf().tcp_post_receive)(id, buf, len);
+    catch_callback!({
+        trace!(
+            "tcpReceive tid={:?} id={} len={}",
+            thread::current().id(),
+            id,
+            len
+        );
+        // SAFETY: passes on the buffer the driver gave this callback, unchanged.
+        (nf().tcp_post_receive)(id, buf, len);
+    });
 }
 
 unsafe extern "C" fn tcpSend(id: EndpointId, _buf: *const u8, len: i32) {
-    trace!(
-        "tcpSend tid={:?} id={} len={}",
-        thread::current().id(),
-        id,
-        len
-    );
+    catch_callback!({
+        trace!(
+            "tcpSend tid={:?} id={} len={}",
+            thread::current().id(),
+            id,
+            len
+        );
+    });
 }
 
 unsafe extern "C" fn tcpCanReceive(id: EndpointId) {
-    trace!("tcpCanReceive id={}", id);
+    catch_callback!({
+        trace!("tcpCanReceive id={}", id);
+    });
 }
 
 unsafe extern "C" fn tcpCanSend(id: EndpointId) {
-    trace!("tcpCanSend id={}", id);
+    catch_callback!({
+        trace!("tcpCanSend id={}", id);
+    });
 }
 
 unsafe extern "C" fn udpCreated(id: EndpointId, conn_info: *mut NfUdpConnInfo) {
-    let Ok(local_address) = NfUdpConnInfo::get_local_address(conn_info) else {
-        debug!("unable to get local address");
-        return;
-    };
+    catch_callback!({
+        let Ok(local_address) = NfUdpConnInfo::get_local_address(conn_info) else {
+            debug!("unable to get local address");
+            return;
+        };
 
-    let process_id = addr_of!((*conn_info).processId).read_unaligned();
-    let process_name = get_process_name(process_id).ok();
+        let process_id = addr_of!((*conn_info).processId).read_unaligned();
+        let process_name = get_process_name(process_id).ok();
 
-    debug!(
-        "udpCreated id={} local={} process_id={} process_name={}",
-        id,
-        &local_address,
-        process_id,
-        process_name.as_deref().unwrap_or("Unknown")
-    );
+        debug!(
+            "udpCreated id={} local={} process_id={} process_name={}",
+            id,
+            &local_address,
+            process_id,
+            process_name.as_deref().unwrap_or("Unknown")
+        );
 
-    // The local address here can be 0.0.0.0:0, we will check and override in udpSend.
-    UDP_LOCAL_INFO.lock().insert(
-        id,
-        UdpLocalInfo {
-            local_address,
-            process_name,
-        },
-    );
-    UDP_ENDPOINT.lock().insert(local_address, id);
+        // The local address here can be 0.0.0.0:0, we will check and override in udpSend.
+        UDP_LOCAL_INFO.lock().insert(
+            id,
+            UdpLocalInfo {
+                local_address,
+                process_name,
+            },
+        );
+        UDP_ENDPOINT.lock().insert(local_address, id);
+    });
 }
 
 unsafe extern "C" fn udpConnectRequest(id: EndpointId, _conn_req: *mut NfUdpConnRequest) {
-    trace!("udpConnectRequest id={}", id);
+    catch_callback!({
+        trace!("udpConnectRequest id={}", id);
+    });
 }
 
 unsafe extern "C" fn udpClosed(id: EndpointId, _conn_info: *mut NfUdpConnInfo) {
-    UDP_OPTIONS.lock().remove(&id);
-    if let Some(info) = UDP_LOCAL_INFO.lock().remove(&id) {
-        UDP_ENDPOINT.lock().remove(&info.local_address);
-    }
+    catch_callback!({
+        UDP_OPTIONS.lock().remove(&id);
+        if let Some(info) = UDP_LOCAL_INFO.lock().remove(&id) {
+            UDP_ENDPOINT.lock().remove(&info.local_address);
+        }
+    });
 }
 
 unsafe extern "C" fn udpReceive(
@@ -485,10 +530,14 @@ unsafe extern "C" fn udpReceive(
     len: i32,
     options: *mut NfUdpOptions,
 ) {
-    trace!("udpReceive id={}", id);
-    // SAFETY: passes on the pointers the driver gave this callback, unchanged.
-    (nf().udp_post_receive)(id, remote_address, buf, len, options);
+    catch_callback!({
+        trace!("udpReceive id={}", id);
+        // SAFETY: passes on the pointers the driver gave this callback, unchanged.
+        (nf().udp_post_receive)(id, remote_address, buf, len, options);
+    });
 }
+
+const MAX_UDP_OPTIONS_LEN: i32 = 65_536;
 
 unsafe extern "C" fn udpSend(
     id: EndpointId,
@@ -497,101 +546,113 @@ unsafe extern "C" fn udpSend(
     len: i32,
     options: *mut NfUdpOptions,
 ) {
-    let Ok(remote_addr) =
-        sockaddr_to_socketaddr(transmute::<*const u8, *const SOCKADDR>(remote_address))
-    else {
-        debug!("unable to get remote address");
-        return;
-    };
+    catch_callback!({
+        let Ok(remote_addr) =
+            sockaddr_to_socketaddr(transmute::<*const u8, *const SOCKADDR>(remote_address))
+        else {
+            debug!("unable to get remote address");
+            return;
+        };
 
-    trace!("udpSend id={} remote={} len={}", id, &remote_addr, len);
+        trace!("udpSend id={} remote={} len={}", id, &remote_addr, len);
 
-    // Drop IPv6
-    if remote_addr.is_ipv6() {
-        trace!("Pass IPv6");
-        // SAFETY: passes on the pointers the driver gave this callback, unchanged.
-        let status = (nf().udp_post_send)(id, remote_address, buf, len, options);
+        if len < 0 || (len > 0 && buf.is_null()) {
+            debug!("invalid udpSend buffer len={}", len);
+            return;
+        }
+
+        // Drop IPv6
+        if remote_addr.is_ipv6() {
+            trace!("Pass IPv6");
+            // SAFETY: passes on the pointers the driver gave this callback, unchanged.
+            let status = (nf().udp_post_send)(id, remote_address, buf, len, options);
+            if status != NF_STATUS_SUCCESS {
+                debug!("send to local failed, status={}", status);
+            }
+            return;
+        }
+
+        if remote_addr.ip().is_loopback() {
+            // SAFETY: a driver callback, so `nf_init` has run with `id` live.
+            (nf().udp_disable_filtering)(id);
+            return;
+        }
+
+        let mut conn_info = NfUdpConnInfo::default();
+        // SAFETY: `conn_info` is a live, writable `NfUdpConnInfo` for the call.
+        let status = (nf().get_udp_conn_info)(id, &mut conn_info as *mut _);
         if status != NF_STATUS_SUCCESS {
-            debug!("send to local failed, status={}", status);
+            debug!("get udp conn info failed id={} status={}", id, status);
+            return;
         }
-        return;
-    }
+        let Ok(local_address) =
+            NfUdpConnInfo::get_local_address(&conn_info as *const NfUdpConnInfo)
+        else {
+            debug!("unable to get local address");
+            return;
+        };
 
-    if remote_addr.ip().is_loopback() {
-        // SAFETY: a driver callback, so `nf_init` has run with `id` live.
-        (nf().udp_disable_filtering)(id);
-        return;
-    }
+        UDP_LOCAL_INFO.lock().entry(id).and_modify(|x| {
+            if x.local_address.port() == 0 {
+                x.local_address = local_address;
+                UDP_ENDPOINT.lock().insert(local_address, id);
+            }
+        });
 
-    let mut conn_info = NfUdpConnInfo::default();
-    // SAFETY: `conn_info` is a live, writable `NfUdpConnInfo` for the call.
-    let status = (nf().get_udp_conn_info)(id, &mut conn_info as *mut _);
-    if status != NF_STATUS_SUCCESS {
-        debug!("get udp conn info failed id={} status={}", id, status);
-        return;
-    }
-    let Ok(local_address) = NfUdpConnInfo::get_local_address(&conn_info as *const NfUdpConnInfo)
-    else {
-        debug!("unable to get local address");
-        return;
-    };
+        let opts_buf = if options.is_null() {
+            Vec::new()
+        } else {
+            let opts_len = addr_of!((*options).optionsLength).read_unaligned();
+            if !(0..=MAX_UDP_OPTIONS_LEN).contains(&opts_len) {
+                debug!("invalid udp options length {}", opts_len);
+                return;
+            }
+            let opts_data_len = std::mem::size_of::<NfUdpOptions>() - 1 + opts_len as usize;
+            std::slice::from_raw_parts(options as *const u8, opts_data_len).to_vec()
+        };
+        UDP_OPTIONS.lock().entry(id).or_insert(opts_buf);
 
-    UDP_LOCAL_INFO.lock().entry(id).and_modify(|x| {
-        if x.local_address.port() == 0 {
-            x.local_address = local_address;
-            UDP_ENDPOINT.lock().insert(local_address, id);
+        let mut new_buf = BytesMut::new();
+        let dst_addr = crate::session::SocksAddr::from(remote_addr);
+        dst_addr.write_buf(&mut new_buf, crate::session::SocksAddrWireType::PortLast);
+        new_buf.put_u64(id);
+        let payload = if len == 0 {
+            &[][..]
+        } else {
+            std::slice::from_raw_parts(buf, len as usize)
+        };
+        new_buf.put_slice(payload);
+
+        let tag = nf_tag();
+        let network = crate::session::Network::Udp;
+        let Some(new_remote_addr) = crate::app::inbound::get_network_listen_addr(&tag, network)
+        else {
+            debug!("cannot get listen address tag={} network={}", tag, network);
+            return;
+        };
+
+        // Set only after nf_init, so a datagram can come first.
+        let socket = UDP_SEND_SOCKET.read();
+        let Some(socket) = socket.as_ref() else {
+            debug!("udp send socket not ready id={}", id);
+            return;
+        };
+        if let Err(e) = socket.send_to(&new_buf, new_remote_addr) {
+            debug!("send to local failed: {}", e);
         }
     });
-
-    UDP_OPTIONS.lock().entry(id).or_insert_with(|| {
-        let opts_len = (*options).optionsLength;
-        let opts_data_len = std::mem::size_of::<NfUdpOptions>() - 1 + opts_len as usize;
-        let mut opts_buf = vec![0u8; opts_data_len];
-        let options_data = std::slice::from_raw_parts(options as *mut u8, opts_data_len);
-        opts_buf[..opts_data_len]
-            .as_mut()
-            .copy_from_slice(&options_data[..opts_data_len]);
-        opts_buf
-    });
-
-    let Ok(original_remote_addr) =
-        sockaddr_to_socketaddr(transmute::<*const u8, *const SOCKADDR>(remote_address))
-    else {
-        debug!("unable to get original remote address");
-        return;
-    };
-
-    let mut new_buf = BytesMut::new();
-    let dst_addr = crate::session::SocksAddr::from(original_remote_addr);
-    dst_addr.write_buf(&mut new_buf, crate::session::SocksAddrWireType::PortLast);
-    new_buf.put_u64(id);
-    let buf = std::slice::from_raw_parts(buf, len as _);
-    new_buf.put_slice(buf);
-
-    let tag = nf_tag();
-    let network = crate::session::Network::Udp;
-    let Some(new_remote_addr) = crate::app::inbound::get_network_listen_addr(&tag, network) else {
-        debug!("cannot get listen address tag={} network={}", tag, network);
-        return;
-    };
-
-    // Set only after nf_init, so a datagram can come first.
-    let socket = UDP_SEND_SOCKET.read();
-    let Some(socket) = socket.as_ref() else {
-        debug!("udp send socket not ready id={}", id);
-        return;
-    };
-    if let Err(e) = socket.send_to(&new_buf, new_remote_addr) {
-        debug!("send to local failed: {}", e);
-    }
 }
 
 unsafe extern "C" fn udpCanReceive(id: EndpointId) {
-    trace!("udpCanReceive id={}", id);
+    catch_callback!({
+        trace!("udpCanReceive id={}", id);
+    });
 }
 
 unsafe extern "C" fn udpCanSend(id: EndpointId) {
-    trace!("udpCanSend id={}", id);
+    catch_callback!({
+        trace!("udpCanSend id={}", id);
+    });
 }
 
 pub mod packed {
@@ -777,6 +838,9 @@ pub mod packed {
 }
 
 unsafe fn sockaddr_to_socketaddr(addr: *const packed::SOCKADDR) -> Result<SocketAddr> {
+    if addr.is_null() {
+        return Err(anyhow!("null sockaddr"));
+    }
     match addr_of!((*addr).sa_family).read_unaligned() {
         packed::AF_INET => {
             let addr: *const packed::SOCKADDR_IN = transmute(addr);
@@ -804,14 +868,40 @@ unsafe fn nf_fn<T: Copy>(lib: &libloading::Library, name: &[u8]) -> Result<T> {
     Ok(*lib.get::<T>(name)?)
 }
 
-unsafe fn init_nf_fns<P: AsRef<OsStr>>(nfapi: P) -> Result<()> {
+fn validate_nfapi_name(nfapi: &str) -> Result<()> {
+    if nfapi.contains(['/', '\\', ':', '\0']) || nfapi.contains("..") || nfapi != "nfapi.dll" {
+        return Err(anyhow!(
+            "nfapi: only \"nfapi.dll\" in the executable directory is permitted"
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_nfapi_path(nfapi: &str) -> Result<std::path::PathBuf> {
+    validate_nfapi_name(nfapi)?;
+    let exe = std::env::current_exe()
+        .map_err(|e| anyhow!("nfapi: cannot determine executable path: {}", e))?;
+    let dir = exe
+        .parent()
+        .ok_or_else(|| anyhow!("nfapi: executable path has no parent directory"))?;
+    let full = dir.join("nfapi.dll");
+    if !full.is_absolute()
+        || !std::fs::symlink_metadata(&full).is_ok_and(|meta| meta.file_type().is_file())
+    {
+        return Err(anyhow!("nfapi: {} not found", full.display()));
+    }
+    Ok(full)
+}
+
+unsafe fn init_nf_fns(nfapi: &str) -> Result<()> {
     if NF.get().is_some() {
         // A second init: the library from the first stays loaded and its
         // functions stay set.
         return Ok(());
     }
 
-    let nfapi = libloading::Library::new(nfapi)?;
+    let nfapi_path = resolve_nfapi_path(nfapi)?;
+    let nfapi = libloading::Library::new(&nfapi_path)?;
 
     // SAFETY: each type alias matches the nfapi.dll export of that name.
     let fns = NfFns {
@@ -852,12 +942,12 @@ unsafe fn init_nf_fns<P: AsRef<OsStr>>(nfapi: P) -> Result<()> {
     Ok(())
 }
 
-unsafe fn init_nf<P: AsRef<OsStr>>(
+unsafe fn init_nf(
     driver_name: String,
-    nfapi: P,
+    nfapi: String,
     res_tx: std::sync::mpsc::Sender<bool>,
 ) -> Result<()> {
-    init_nf_fns(nfapi)?;
+    init_nf_fns(&nfapi)?;
     let fns = nf();
 
     // SAFETY: takes no arguments.
@@ -914,10 +1004,12 @@ unsafe fn init_nf<P: AsRef<OsStr>>(
         return Err(anyhow!("adding rule failed: {}", status));
     }
 
-    // Send-only, but Windows fails a send too for an earlier port
-    // unreachable, unless told not to.
-    let send = std::net::UdpSocket::bind("0.0.0.0:0")?;
+    // Send-only, bound to loopback so external peers cannot inject packets,
+    // and its exact local address is checked by the receiver.
+    let send = std::net::UdpSocket::bind("127.0.0.1:0")?;
+    let send_addr = send.local_addr()?;
     crate::net::no_udp_connreset(socket2::SockRef::from(&send));
+    *UDP_SEND_ADDR.write() = Some(send_addr);
     *UDP_SEND_SOCKET.write() = Some(send);
 
     let (tx, rx) = std::sync::mpsc::channel();
@@ -932,8 +1024,7 @@ unsafe fn init_nf<P: AsRef<OsStr>>(
     Ok(())
 }
 
-fn init_if_needed<P: AsRef<OsStr>>(driver_name: String, nfapi: P) -> Result<()> {
-    let nfapi = nfapi.as_ref().to_string_lossy().to_string();
+fn init_if_needed(driver_name: String, nfapi: String) -> Result<()> {
     let (res_tx, res_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         unsafe {
@@ -983,7 +1074,8 @@ impl Users {
     }
 }
 
-fn init<P: AsRef<OsStr>>(driver_name: String, nfapi: P) -> Result<()> {
+fn init(driver_name: String, nfapi: String) -> Result<()> {
+    validate_nfapi_name(&nfapi)?;
     NF_USERS
         .lock()
         .acquire(|| init_if_needed(driver_name, nfapi))
@@ -1165,5 +1257,26 @@ mod tests {
         prune(&mut map, start);
 
         assert_eq!(map.len(), 1);
+    }
+
+    #[test]
+    fn validate_nfapi_name_rejects_paths_unc_and_non_standard_names() {
+        assert!(validate_nfapi_name("nfapi.dll").is_ok());
+        for bad in [
+            "",
+            "\\\\10.0.0.1\\share\\nfapi.dll",
+            "//10.0.0.1/share/nfapi.dll",
+            "C:\\Windows\\Temp\\nfapi.dll",
+            ".\\nfapi.dll",
+            "../nfapi.dll",
+            "sub/nfapi.dll",
+            "evil.dll",
+            "nfapi.dll\0",
+        ] {
+            assert!(
+                validate_nfapi_name(bad).is_err(),
+                "expected {bad:?} to fail"
+            );
+        }
     }
 }

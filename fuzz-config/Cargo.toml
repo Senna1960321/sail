@@ -10,7 +10,15 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-sail = { path = "../sail", default-features = false, features = ["fuzzing"] }
+sail = { path = "../sail", default-features = false, features = [
+    "fuzzing",
+    "config-clash",
+    "config-surge",
+    "all-endpoints",
+    "outbound-provider",
+    "inbound-sail",
+    "outbound-sail",
+] }
 
 [workspace]
 

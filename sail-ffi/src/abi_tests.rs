@@ -2750,3 +2750,165 @@ mod dial {
         });
     }
 }
+
+#[test]
+fn ffi_settings_respect_zero_defaults_and_reject_out_of_range_values() {
+    let _serial = serial();
+    for valid in [
+        r#"{"worker_threads": 0, "log_lines": 0, "stack_size": 0}"#,
+        r#"{"worker_threads": 2, "log_lines": 100000, "stack_size": 65536}"#,
+    ] {
+        let instance = new_instance(Some(valid), None);
+        sail_instance_free(instance);
+    }
+    for invalid in [
+        r#"{"worker_threads": 257}"#,
+        r#"{"log_lines": 100001}"#,
+        r#"{"stack_size": 4096}"#,
+        r#"{"worker_threads": 1, "stack_size": 100000000}"#,
+    ] {
+        let settings = CString::new(invalid).unwrap();
+        let mut out = 0;
+        let got = code(|err| unsafe {
+            sail_instance_new(settings.as_ptr(), std::ptr::null(), &mut out, err)
+        });
+        assert_eq!(got, SAIL_ERR_INVALID_ARGUMENT, "for {invalid}");
+        assert_eq!(out, 0);
+    }
+}
+
+#[cfg(all(unix, feature = "command-server"))]
+#[test]
+fn client_connect_fd_rejects_non_connected_descriptors_without_closing_them() {
+    use std::os::fd::AsRawFd;
+    let _serial = serial();
+
+    let file = std::fs::File::open("/dev/null").unwrap();
+    let file_fd = file.as_raw_fd();
+    let opts = CString::new(format!(r#"{{"fd": {}}}"#, file_fd)).unwrap();
+    let mut client = 0;
+    assert_eq!(
+        code(|err| unsafe { sail_client_connect(opts.as_ptr(), &mut client, err) }),
+        SAIL_ERR_INVALID_ARGUMENT
+    );
+    // Caller still owns `file`: metadata on the descriptor still succeeds.
+    assert!(file.metadata().is_ok());
+
+    let dgram = std::os::unix::net::UnixDatagram::unbound().unwrap();
+    let dgram_fd = dgram.as_raw_fd();
+    let opts = CString::new(format!(r#"{{"fd": {}}}"#, dgram_fd)).unwrap();
+    assert_eq!(
+        code(|err| unsafe { sail_client_connect(opts.as_ptr(), &mut client, err) }),
+        SAIL_ERR_INVALID_ARGUMENT
+    );
+    assert!(dgram.local_addr().is_ok());
+
+    let neg = c"{\"fd\": -1}";
+    assert_ne!(
+        code(|err| unsafe { sail_client_connect(neg.as_ptr(), &mut client, err) }),
+        SAIL_OK
+    );
+}
+
+#[test]
+fn concurrent_subscribe_and_free_never_deadlocks_or_leaks_release() {
+    let _serial = serial();
+    within(Duration::from_secs(30), || {
+        extern "C" fn noop_event(_kind: u32, _json: *const c_char, _ctx: *mut c_void) {}
+        extern "C" fn count_release(ctx: *mut c_void) {
+            let released = unsafe { &*(ctx as *const AtomicUsize) };
+            released.fetch_add(1, Ordering::SeqCst);
+        }
+
+        for _ in 0..40 {
+            let instance = new_instance(None, None);
+            let succeeded = Arc::new(AtomicUsize::new(0));
+            let released = Arc::new(AtomicUsize::new(0));
+            let barrier = Arc::new(std::sync::Barrier::new(3));
+
+            let t1 = {
+                let succeeded = succeeded.clone();
+                let released = released.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    for _ in 0..16 {
+                        let mut sub = 0;
+                        let mut err = std::ptr::null_mut();
+                        let ctx = Arc::as_ptr(&released) as *mut c_void;
+                        let rc = unsafe {
+                            sail_subscribe(
+                                instance,
+                                SAIL_EVENT_STATE,
+                                std::ptr::null(),
+                                Some(noop_event),
+                                ctx,
+                                Some(count_release),
+                                &mut sub,
+                                &mut err,
+                            )
+                        };
+                        if rc == SAIL_OK {
+                            succeeded.fetch_add(1, Ordering::SeqCst);
+                            let _ = sail_unsubscribe(sub, std::ptr::null_mut());
+                        } else if !err.is_null() {
+                            unsafe { sail_free_string(err) };
+                        }
+                    }
+                })
+            };
+            let t2 = {
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    sail_instance_free(instance);
+                })
+            };
+            barrier.wait();
+            t1.join().unwrap();
+            t2.join().unwrap();
+            assert_eq!(
+                released.load(Ordering::SeqCst),
+                succeeded.load(Ordering::SeqCst)
+            );
+        }
+        assert_eq!(events::live_subscriptions(), 0);
+    });
+}
+
+#[cfg(all(unix, feature = "command-server"))]
+#[test]
+fn command_client_rejects_connection_record_event_as_unsupported() {
+    let _serial = serial();
+    within(Duration::from_secs(30), || {
+        extern "C" fn noop_event(_kind: u32, _json: *const c_char, _ctx: *mut c_void) {}
+        let path = std::env::temp_dir().join(format!("sail-evt15-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let instance = new_instance(None, None);
+        let addr = CString::new(format!(r#"{{"path": "{}"}}"#, path.display())).unwrap();
+        ok("serve", |err| unsafe {
+            sail_instance_serve(instance, addr.as_ptr(), err)
+        });
+        let mut client = 0;
+        ok("connect", |err| unsafe {
+            sail_client_connect(addr.as_ptr(), &mut client, err)
+        });
+        let mut sub = 0;
+        let got = code(|err| unsafe {
+            sail_subscribe(
+                client,
+                SAIL_EVENT_CONNECTION_RECORD,
+                std::ptr::null(),
+                Some(noop_event),
+                std::ptr::null_mut(),
+                None,
+                &mut sub,
+                err,
+            )
+        });
+        assert_eq!(got, SAIL_ERR_UNSUPPORTED);
+        sail_instance_free(client);
+        sail_instance_free(instance);
+        let _ = std::fs::remove_file(&path);
+    });
+}

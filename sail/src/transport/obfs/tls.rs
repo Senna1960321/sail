@@ -22,6 +22,7 @@ const RESPONSE_HANDSHAKE_SIZE: usize = 96 /* server hello */
 const LEN_HEADER_BUFFER_SIZE: usize = 3;
 const LEN_BUFFER_SIZE: usize = 5;
 const MAX_TLS_CHUNK_SIZE: u16 = 16 * 1024;
+const MAX_HOST_LEN: usize = 255;
 
 pub struct Handler {
     host: Arc<[u8]>,
@@ -72,6 +73,12 @@ impl OutboundStreamHandler for Handler {
         stream: Option<AnyStream>,
     ) -> io::Result<AnyStream> {
         tracing::trace!("handling outbound stream");
+        if self.host.len() > MAX_HOST_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "obfs tls host exceeds 255 bytes",
+            ));
+        }
         let stream = stream.ok_or_else(|| io::Error::other("invalid input"))?;
 
         Ok(Box::new(Stream::new(self.host.clone(), stream)))
@@ -265,6 +272,8 @@ impl AsyncWrite for Stream {
 fn generate_tls_request(host: &[u8], payload: &[u8]) -> Vec<u8> {
     use std::mem::{size_of_val, transmute};
     use std::time::SystemTime;
+    let host = &host[..host.len().min(MAX_HOST_LEN)];
+    let payload = &payload[..payload.len().min(MAX_TLS_CHUNK_SIZE as usize)];
     let mut rng = thread_rng();
 
     let mut hello = template::CLIENT_HELLO;
@@ -278,8 +287,9 @@ fn generate_tls_request(host: &[u8], payload: &[u8]) -> Vec<u8> {
         + size_of_val(&ticket)
         + size_of_val(&other);
 
-    hello.0.len = (total_len as u16 - 5).to_be();
-    hello.0.handshake_len_2 = (total_len as u16 - 9).to_be();
+    let total_u16 = u16::try_from(total_len).expect("bounded obfs tls ClientHello fits in u16");
+    hello.0.len = (total_u16 - 5).to_be();
+    hello.0.handshake_len_2 = (total_u16 - 9).to_be();
     hello.0.random_unix_time = (crate::clock::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default()
@@ -287,7 +297,9 @@ fn generate_tls_request(host: &[u8], payload: &[u8]) -> Vec<u8> {
         .to_be();
     rng.fill_bytes(&mut hello.0.random_bytes);
     rng.fill_bytes(&mut hello.0.session_id);
-    hello.0.ext_len = ((total_len - size_of_val(&hello)) as u16).to_be();
+    hello.0.ext_len = u16::try_from(total_len - size_of_val(&hello))
+        .expect("bounded obfs tls extensions fit in u16")
+        .to_be();
     ticket.0.session_ticket_ext_len = (payload.len() as u16).to_be();
     server_name.0.ext_len = (host.len() as u16 + 3 + 2).to_be();
     server_name.0.server_name_list_len = (host.len() as u16 + 3).to_be();
@@ -313,4 +325,35 @@ fn generate_header(payload_len: u16) -> [u8; LEN_BUFFER_SIZE] {
     tls_data_header[3] = payload_len.to_be_bytes()[0];
     tls_data_header[4] = payload_len.to_be_bytes()[1];
     tls_data_header
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn oversized_host_is_rejected_by_handler_and_bounded_by_generator() {
+        let sess = Session::default();
+        let (stream, _peer) = tokio::io::duplex(64);
+        let ok_handler = Handler::new(&vec![b'a'; 255]);
+        assert!(ok_handler
+            .handle(&sess, None, Some(Box::new(stream)))
+            .await
+            .is_ok());
+
+        let (stream, _peer) = tokio::io::duplex(64);
+        let bad_handler = Handler::new(&vec![b'a'; 256]);
+        let err = match bad_handler
+            .handle(&sess, None, Some(Box::new(stream)))
+            .await
+        {
+            Ok(_) => panic!("expected oversized host to fail"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        // Even with maximum chunk and oversized raw host slice, generator never overflows u16.
+        let req = generate_tls_request(&vec![b'x'; 1024], &vec![0u8; MAX_TLS_CHUNK_SIZE as usize]);
+        assert!(req.len() < usize::from(u16::MAX));
+    }
 }

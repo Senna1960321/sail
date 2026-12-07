@@ -131,6 +131,12 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+#[derive(Default)]
+struct Subscriptions {
+    closed: bool,
+    handles: Vec<SailSubscription>,
+}
+
 /// An instance's events thread: a runtime its subscriptions run on, and
 /// call their callbacks from.
 pub(crate) struct Events {
@@ -138,8 +144,8 @@ pub(crate) struct Events {
     stop: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     thread: Mutex<Option<JoinHandle<()>>>,
     thread_id: ThreadId,
-    /// The subscriptions it runs, by handle.
-    subscriptions: Mutex<Vec<SailSubscription>>,
+    /// The subscriptions it runs, by handle, and whether it has closed.
+    subscriptions: Mutex<Subscriptions>,
 }
 
 impl Events {
@@ -176,7 +182,7 @@ impl Events {
             stop: Mutex::new(Some(stop)),
             thread: Mutex::new(Some(thread)),
             thread_id,
-            subscriptions: Mutex::new(Vec::new()),
+            subscriptions: Mutex::new(Subscriptions::default()),
         })
     }
 
@@ -193,7 +199,12 @@ impl Events {
     /// Ends every subscription, and the thread. On the thread itself, it
     /// ends after the callback running returns.
     pub fn close(&self) {
-        for sub in std::mem::take(&mut *lock(&self.subscriptions)) {
+        let handles = {
+            let mut subs = lock(&self.subscriptions);
+            subs.closed = true;
+            std::mem::take(&mut subs.handles)
+        };
+        for sub in handles {
             if let Some(sub) = lock(&SUBSCRIPTIONS).remove(sub) {
                 sub.active.store(false, Ordering::SeqCst);
             }
@@ -351,6 +362,10 @@ pub unsafe extern "C" fn sail_subscribe(
                 crate::command::client::produce(kind, &options, client)?
             }
         };
+        let mut subs = lock(&events.subscriptions);
+        if subs.closed {
+            return Err(Failure::no_instance());
+        }
         let sink = Sink {
             kind,
             callback,
@@ -361,7 +376,8 @@ pub unsafe extern "C" fn sail_subscribe(
         let task = events.handle.spawn(make(sink));
         let _ = subscription.task.set(task.abort_handle());
         let handle = lock(&SUBSCRIPTIONS).insert(subscription);
-        lock(&events.subscriptions).push(handle);
+        subs.handles.push(handle);
+        drop(subs);
         out_value(out, handle)
     })
 }

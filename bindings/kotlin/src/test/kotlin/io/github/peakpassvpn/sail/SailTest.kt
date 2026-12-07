@@ -338,4 +338,43 @@ class SailTest {
         }
         assertFailsWith<SailException> { Sail.create("{\"nothing\": 1}") }
     }
+
+    @Test
+    fun supplementaryEmojiAndEmbeddedNulRoundTripCleanly() = runBlocking {
+        val us = "\uD83C\uDDFA\uD83C\uDDF8 US-1 \uD83D\uDE80"
+        val jp = "\uD83C\uDDEF\uD83C\uDDF5 JP-2 \uD83C\uDF89"
+        val loneIn = "bad-\uD800-tag"
+        val loneExpected = "bad-\uFFFD-tag"
+        val group = "\uD83C\uDF10 Group"
+        Sail.create("{\"log_lines\": 100}").use { sail ->
+            val port = freePort()
+            sail.start("""
+                {
+                  "log": { "level": "info" },
+                  "inbounds": [{ "type": "socks", "tag": "socks-in", "listen": "127.0.0.1", "listen_port": $port }],
+                  "outbounds": [
+                    { "type": "selector", "tag": "$group", "outbounds": ["$us", "$jp", "$loneIn"] },
+                    { "type": "direct", "tag": "$us" },
+                    { "type": "direct", "tag": "$jp" },
+                    { "type": "direct", "tag": "$loneIn" }
+                  ],
+                  "route": { "final": "$group" }
+                }
+            """.trimIndent())
+            assertEquals(listOf(group, us, jp, loneExpected), sail.outbounds().map { it.tag })
+            sail.select(group, jp)
+            assertEquals(jp, sail.groups().single().group?.selected)
+            sail.select(group, loneIn)
+            assertEquals(loneExpected, sail.groups().single().group?.selected)
+
+            val outboundsEvent = withTimeout(10_000) { sail.outboundUpdates(100).first() }
+            assertEquals(listOf(group, us, jp, loneExpected), outboundsEvent.map { it.tag })
+
+            // An embedded U+0000 in a C-string parameter is rejected rather than silently truncated.
+            val nulErr = assertFailsWith<SailException> { sail.select("$group\u0000ignored", us) }
+            assertEquals(SailException.INVALID_ARGUMENT, nulErr.code)
+
+            sail.stop()
+        }
+    }
 }

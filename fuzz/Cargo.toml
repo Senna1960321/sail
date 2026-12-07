@@ -31,6 +31,10 @@ sail = { path = "../sail", default-features = false, features = [
     "inbound-tuic", "outbound-tuic",
     "inbound-shadowtls", "outbound-shadowtls",
     "inbound-vless", "outbound-vless",
+    "inbound-sail", "outbound-sail",
+    "inbound-reality", "outbound-reality",
+    "inbound-vmess", "outbound-vmess",
+    "wireguard", "quiccore",
     "mux", "inbound-amux", "outbound-amux",
 ] }
 
@@ -180,6 +184,41 @@ bench = false
 [[bin]]
 name = "mux_session"
 path = "fuzz_targets/mux_session.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proto_sail"
+path = "fuzz_targets/proto_sail.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proto_reality"
+path = "fuzz_targets/proto_reality.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proto_wireguard"
+path = "fuzz_targets/proto_wireguard.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "proto_vmess"
+path = "fuzz_targets/proto_vmess.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "quiccore_sni"
+path = "fuzz_targets/quiccore_sni.rs"
 test = false
 doc = false
 bench = false

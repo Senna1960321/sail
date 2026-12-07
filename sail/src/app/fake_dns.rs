@@ -48,6 +48,13 @@ impl FakeDns {
 
     /// Giving addresses from `pool`, as others built with it do.
     pub fn in_pool(pool: FakePool, mode: FakeDnsMode, filters: Vec<String>) -> Self {
+        let filters = filters
+            .into_iter()
+            .map(|mut f| {
+                f.make_ascii_lowercase();
+                f
+            })
+            .collect();
         Self {
             pool,
             filter: Filter { mode, filters },
@@ -119,7 +126,7 @@ impl FakeDnsImpl {
         Self {
             ip_to_domain: HashMap::new(),
             domain_to_ip: HashMap::new(),
-            cursor: min_cursor,
+            cursor: min_cursor + 1,
             min_cursor,
             max_cursor,
             ttl: 1,
@@ -135,8 +142,13 @@ impl FakeDnsImpl {
     }
 
     pub(self) fn query_fake_ip(&self, domain: &str) -> Option<IpAddr> {
+        let lookup = if domain.bytes().any(|b| b.is_ascii_uppercase()) {
+            std::borrow::Cow::Owned(domain.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(domain)
+        };
         self.domain_to_ip
-            .get(domain)
+            .get(lookup.as_ref())
             .map(|v| IpAddr::V4(Self::u32_to_ip(v.to_owned())))
     }
 
@@ -162,12 +174,13 @@ impl FakeDnsImpl {
 
         let raw_name = query.name();
 
-        let domain = if raw_name.is_fqdn() {
+        let mut domain = if raw_name.is_fqdn() {
             let fqdn = raw_name.to_ascii();
             fqdn[..fqdn.len() - 1].to_string()
         } else {
             raw_name.to_ascii()
         };
+        domain.make_ascii_lowercase();
 
         // A fake address stands for a domain: not for the root, nor for a
         // name that is an address already.
@@ -180,18 +193,6 @@ impl FakeDnsImpl {
     pub(self) fn generate_fake_response(&mut self, req: &Message, domain: &str) -> Result<Vec<u8>> {
         let query = &req.queries()[0];
         let raw_name = query.name();
-        let domain = domain.to_owned();
-
-        let ip = if let Some(ip) = self.query_fake_ip(&domain) {
-            match ip {
-                IpAddr::V4(a) => a,
-                _ => return Err(anyhow!("unexpected Ipv6 fake IP")),
-            }
-        } else {
-            let ip = self.allocate_ip(&domain)?;
-            debug!("allocate {} for {}", &ip, &domain);
-            ip
-        };
 
         let mut resp = Message::new(0, MessageType::Query, OpCode::Query);
 
@@ -211,6 +212,16 @@ impl FakeDnsImpl {
         }
 
         if query.query_type() == RecordType::A {
+            let ip = if let Some(ip) = self.query_fake_ip(domain) {
+                match ip {
+                    IpAddr::V4(a) => a,
+                    _ => return Err(anyhow!("unexpected Ipv6 fake IP")),
+                }
+            } else {
+                let ip = self.allocate_ip(domain)?;
+                debug!("allocate {} for {}", &ip, domain);
+                ip
+            };
             let ans = Record::from_rdata(raw_name.clone(), self.ttl, RData::A(rdata::A(ip)));
             resp.add_answer(ans);
         }
@@ -345,5 +356,52 @@ mod tests {
         let ip1 = FakeDnsImpl::ip_to_u32(&ip);
         let ip2 = 2130706433u32;
         assert_eq!(ip1, ip2);
+    }
+
+    #[tokio::test]
+    async fn starts_at_dot_one_normalizes_case_and_skips_non_a_allocations() {
+        use hickory_proto::op::Query;
+        use hickory_proto::rr::Name;
+
+        let fake = FakeDns::new(FakeDnsMode::Exclude, Vec::new());
+
+        // Non-A queries return empty NoError answers without consuming an IPv4 slot.
+        for qtype in [RecordType::AAAA, RecordType::HTTPS] {
+            let mut msg = Message::new(7, MessageType::Query, OpCode::Query);
+            msg.add_query(Query::query(
+                Name::from_ascii("aaaa-only.example.").unwrap(),
+                qtype,
+            ));
+            let raw = fake
+                .generate_fake_response(&msg.to_vec().unwrap())
+                .await
+                .unwrap();
+            let parsed = Message::from_vec(&raw).unwrap();
+            assert_eq!(parsed.response_code(), ResponseCode::NoError);
+            assert!(parsed.answers().is_empty());
+            assert!(fake.query_fake_ip("aaaa-only.example").await.is_none());
+        }
+
+        // First A query allocates 198.18.0.1 (skipping network address 198.18.0.0).
+        let first = address(
+            &fake
+                .generate_fake_response(&query("Example.COM."))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(first, IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)));
+        assert_eq!(
+            fake.query_domain(&first).await.as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(fake.query_fake_ip("EXAMPLE.com").await, Some(first));
+
+        let same = address(
+            &fake
+                .generate_fake_response(&query("example.com."))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(first, same);
     }
 }

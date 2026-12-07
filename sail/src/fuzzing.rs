@@ -153,3 +153,156 @@ pub fn host_json(data: &[u8]) {
         crate::runtime::platform::ConnectionOwner,
     >(data));
 }
+
+/// Sail/1: tokens, session prelude headers, stream destination headers,
+/// status bytes, and frame decoding for both client and server roles.
+#[cfg(any(feature = "inbound-sail", feature = "outbound-sail"))]
+pub fn sail(data: &[u8]) {
+    use std::sync::{Arc, RwLock};
+
+    use bytes::BytesMut;
+    use futures::FutureExt;
+
+    use crate::protocol::anytls::padding::PaddingScheme;
+    use crate::protocol::sail::codec::{Role, Sail};
+    use crate::protocol::sail::{read_stream_header, token, Head, Status, PRELUDE_HEAD};
+    use crate::transport::muxcore::Codec;
+
+    if let Ok(text) = std::str::from_utf8(data) {
+        let _ = std::hint::black_box(token(text));
+    }
+    if let Some(raw_head) = data.get(..PRELUDE_HEAD) {
+        let head: &[u8; PRELUDE_HEAD] = raw_head.try_into().expect("PRELUDE_HEAD bytes");
+        let parsed = Head::parse(head);
+        let _ = std::hint::black_box((parsed.version, parsed.token, parsed.digest, parsed.pad));
+    }
+    let _ = std::hint::black_box(read_stream_header(&mut &data[..]).now_or_never());
+    if let Some(&b) = data.first() {
+        let _ = std::hint::black_box(Status::error(b));
+    }
+
+    let scheme = Arc::new(PaddingScheme::default());
+    for role in [
+        Role::Server(scheme.clone()),
+        Role::Client(Arc::new(RwLock::new(scheme))),
+    ] {
+        let codec = Sail { role };
+        let mut decoder = codec.decoder(false);
+        let mut buf = BytesMut::from(data);
+        while let Ok(Some(ev)) = decoder.decode(&mut buf) {
+            let _ = std::hint::black_box(ev);
+        }
+    }
+}
+
+/// REALITY: key/short-id parsing, ClientHello record scanning and session-ID
+/// decryption, and ServerHello/flight reply shaping.
+#[cfg(any(feature = "inbound-reality", feature = "outbound-reality"))]
+pub fn reality(data: &[u8]) {
+    crate::transport::reality::fuzz(data);
+}
+
+/// WireGuard: wire message parsers and the sans-IO device state machine.
+#[cfg(feature = "wireguard")]
+pub fn wireguard(data: &[u8]) {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+    use std::time::Instant;
+
+    use crate::protocol::wireguard::messages::{CookieReply, DataHeader, Initiation, Response};
+    use crate::protocol::wireguard::{crypto, Device, DeviceConfig, PeerConfig};
+
+    let _ = std::hint::black_box(Initiation::parse(data));
+    let _ = std::hint::black_box(Response::parse(data));
+    let _ = std::hint::black_box(CookieReply::parse(data));
+    let _ = std::hint::black_box(DataHeader::parse(data));
+
+    let Some((keys, packet)) = data.split_first_chunk::<64>() else {
+        return;
+    };
+    let local_key: [u8; 32] = keys[..32].try_into().expect("32 bytes");
+    let peer_secret: [u8; 32] = keys[32..].try_into().expect("32 bytes");
+    let now = Instant::now();
+    let mut device = Device::new(DeviceConfig::new(local_key), now);
+    let peer_pub = crypto::public_key(&peer_secret);
+    let mut peer = PeerConfig::new(peer_pub);
+    peer.endpoint = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 51820));
+    peer.allowed_ips = vec![
+        (IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+        (IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+    ];
+    if device.add_peer(peer).is_ok() {
+        let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 51820);
+        let _ = std::hint::black_box(device.handle_incoming(now, src, packet));
+        while let Some(tx) = device.poll_transmit() {
+            let _ = std::hint::black_box(tx);
+        }
+        let _ = std::hint::black_box(device.encapsulate(now, packet));
+    }
+}
+
+/// VMess: AEAD request authentication, response header opening, chunked body
+/// stream decoding (masking, global padding, AEAD/none), and XUDP frames.
+#[cfg(any(feature = "inbound-vmess", feature = "outbound-vmess"))]
+pub fn vmess(data: &[u8]) {
+    use futures::FutureExt;
+    use tokio::io::AsyncReadExt;
+
+    use crate::common::secret::Secret;
+    use crate::protocol::vmess::body::{Security, VmessStream};
+    use crate::protocol::vmess::header::{
+        open_response, Authenticator, ReplayFilter, RequestHeader, User, COMMAND_TCP,
+        OPTION_CHUNK_MASKING, OPTION_CHUNK_STREAM, OPTION_GLOBAL_PADDING, SECURITY_AES128_GCM,
+        SECURITY_CHACHA20_POLY1305, SECURITY_NONE,
+    };
+    use crate::protocol::vmess::xudp;
+
+    let _ = std::hint::black_box(xudp::parse_addr_port(data));
+    let _ = std::hint::black_box(xudp::read_addr_port(&mut &data[..]).now_or_never());
+    let _ = std::hint::black_box(xudp::read_metadata(&mut &data[..]).now_or_never());
+
+    let Some((seed, payload)) = data.split_first_chunk::<49>() else {
+        return;
+    };
+    let user_id: [u8; 16] = seed[..16].try_into().expect("16 bytes");
+    let body_iv: [u8; 16] = seed[16..32].try_into().expect("16 bytes");
+    let body_key: [u8; 16] = seed[32..48].try_into().expect("16 bytes");
+    let response_auth = seed[48];
+
+    let auth = Authenticator::with_replay(
+        vec![User::new(&user_id, ())],
+        std::sync::Arc::new(ReplayFilter::default()),
+    );
+    let _ = std::hint::black_box(auth.read_request(&mut &payload[..]).now_or_never());
+
+    for (option, security) in [
+        (OPTION_CHUNK_STREAM, SECURITY_AES128_GCM),
+        (
+            OPTION_CHUNK_STREAM | OPTION_CHUNK_MASKING | OPTION_GLOBAL_PADDING,
+            SECURITY_CHACHA20_POLY1305,
+        ),
+        (OPTION_CHUNK_STREAM | OPTION_CHUNK_MASKING, SECURITY_NONE),
+    ] {
+        let req = RequestHeader {
+            body_iv,
+            body_key: Secret(body_key),
+            response_auth,
+            option,
+            security,
+            command: COMMAND_TCP,
+            address: None,
+        };
+        let _ = std::hint::black_box(open_response(&req, payload));
+        if Security::from_wire(security).is_ok() {
+            if let Ok(mut stream) = VmessStream::server(payload, &req, false) {
+                let mut out = [0u8; 256];
+                let _ = std::hint::black_box(stream.read(&mut out).now_or_never());
+            }
+        }
+    }
+}
+
+/// quiccore: RFC 6066 `server_name` extension payload parser.
+#[cfg(feature = "quiccore")]
+pub fn quiccore_sni(data: &[u8]) {
+    let _ = std::hint::black_box(crate::quiccore::parse_sni_extension(data));
+}

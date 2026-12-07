@@ -76,7 +76,12 @@ impl Address {
                 }
                 Ok(Address::Tcp(port, secret))
             }
-            (None, None, Some(n)) if fd => Ok(Address::Fd(n)),
+            (None, None, Some(n)) if fd => {
+                if n < 0 {
+                    return Err(ListenError::Config("fd: must be non-negative".into()));
+                }
+                Ok(Address::Fd(n))
+            }
             _ => Err(ListenError::Config(if fd {
                 "one of path, port with secret, or fd".into()
             } else {
@@ -151,6 +156,46 @@ pub fn same_secret(given: &[u8], secret: &[u8]) -> bool {
     crate::common::secret::constant_time_eq(given, secret)
 }
 
+/// Checks that `fd` is an open, connected `SOCK_STREAM` socket without
+/// taking ownership of or closing it.
+#[cfg(unix)]
+pub fn check_connected_stream_fd(fd: std::os::fd::RawFd) -> Result<(), &'static str> {
+    if fd < 0 {
+        return Err("fd must be non-negative");
+    }
+    // SAFETY: getsockopt and getpeername only query the kernel's descriptor
+    // table using bounded stack buffers and never close or mutate `fd`.
+    unsafe {
+        let mut sock_type: libc::c_int = 0;
+        let mut len: libc::socklen_t = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        if libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_TYPE,
+            (&mut sock_type as *mut libc::c_int).cast(),
+            &mut len,
+        ) != 0
+        {
+            return Err("fd is not a socket");
+        }
+        if sock_type != libc::SOCK_STREAM {
+            return Err("fd is not a stream socket");
+        }
+        let mut peer: libc::sockaddr_storage = std::mem::zeroed();
+        let mut peer_len: libc::socklen_t =
+            std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        if libc::getpeername(
+            fd,
+            (&mut peer as *mut libc::sockaddr_storage).cast(),
+            &mut peer_len,
+        ) != 0
+        {
+            return Err("fd is not a connected stream socket");
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,8 +229,32 @@ mod tests {
             "a service takes no fd"
         );
         assert_eq!(Address::read(r#"{"fd": 3}"#, true), Ok(Address::Fd(3)));
+        assert!(Address::read(r#"{"fd": -1}"#, true).is_err());
         assert!(Address::read(r#"{"path": "/a", "port": 1}"#, false).is_err());
         assert!(Address::read(r#"{"nothing": 1}"#, false).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_connected_stream_fd_accepts_only_connected_stream_sockets() {
+        use std::os::fd::AsRawFd;
+        assert!(check_connected_stream_fd(-1).is_err());
+
+        let file = std::fs::File::open("/dev/null").unwrap();
+        assert!(check_connected_stream_fd(file.as_raw_fd()).is_err());
+
+        let dgram = std::os::unix::net::UnixDatagram::unbound().unwrap();
+        assert!(check_connected_stream_fd(dgram.as_raw_fd()).is_err());
+
+        let path = std::env::temp_dir().join(format!("sail-fd-check-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        assert!(check_connected_stream_fd(listener.as_raw_fd()).is_err());
+        drop(listener);
+        let _ = std::fs::remove_file(&path);
+
+        let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert_eq!(check_connected_stream_fd(a.as_raw_fd()), Ok(()));
     }
 
     #[test]

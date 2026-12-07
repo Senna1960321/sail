@@ -646,27 +646,29 @@ fn adapters(interface: Option<&str>) -> Result<Vec<Listed>> {
 
     let flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST;
     let mut size: u32 = 16 * 1024;
-    let mut buf: Vec<u64> = Vec::new();
-    for _ in 0..3 {
-        buf = vec![0u64; (size as usize).div_ceil(8)];
-        // SAFETY: the buffer is as long as `size` says, and aligned for the
-        // structures written into it.
-        let code = unsafe {
-            GetAdaptersAddresses(
-                AF_UNSPEC as u32,
-                flags,
-                std::ptr::null(),
-                buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
-                &mut size,
-            )
-        };
-        match code {
-            0 => break,
-            // ERROR_BUFFER_OVERFLOW: `size` is now what it needs.
-            111 => continue,
-            code => return Err(anyhow!("GetAdaptersAddresses: error {}", code)),
+    let buf: Vec<u64> = 'read: {
+        for _ in 0..3 {
+            let mut candidate = vec![0u64; (size as usize).div_ceil(8)];
+            // SAFETY: the buffer is as long as `size` says, and aligned for the
+            // structures written into it.
+            let code = unsafe {
+                GetAdaptersAddresses(
+                    AF_UNSPEC as u32,
+                    flags,
+                    std::ptr::null(),
+                    candidate.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
+                    &mut size,
+                )
+            };
+            match code {
+                0 => break 'read candidate,
+                // ERROR_BUFFER_OVERFLOW: `size` is now what it needs.
+                111 => continue,
+                code => return Err(anyhow!("GetAdaptersAddresses: error {}", code)),
+            }
         }
-    }
+        return Err(anyhow!("GetAdaptersAddresses: buffer overflow"));
+    };
     let mut ips = Vec::new();
     let mut adapter = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
     // SAFETY: a list GetAdaptersAddresses wrote into `buf`, which outlives

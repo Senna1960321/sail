@@ -704,6 +704,25 @@ fn scan_client_hello(raw: &[u8]) -> Scan {
     }
 }
 
+/// Exercises REALITY's ClientHello record scanner, extension parser and
+/// session-ID decryption on pure in-memory bytes.
+#[cfg(feature = "fuzzing")]
+pub(crate) fn fuzz_inbound(data: &[u8]) {
+    let Some((private_key, payload)) = data.split_first_chunk::<32>() else {
+        let _ = std::hint::black_box(parse_client_hello(data));
+        let _ = std::hint::black_box(scan_client_hello(data));
+        return;
+    };
+    if let Some(hello) = parse_client_hello(payload) {
+        let _ = std::hint::black_box(open_session_id(private_key, &hello));
+    }
+    if let Scan::Hello(msg) = scan_client_hello(payload) {
+        if let Some(hello) = parse_client_hello(&msg) {
+            let _ = std::hint::black_box(open_session_id(private_key, &hello));
+        }
+    }
+}
+
 /// A stream that first yields bytes already read from it.
 struct Prefixed<S> {
     prefix: Vec<u8>,

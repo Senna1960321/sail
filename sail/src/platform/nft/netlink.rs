@@ -44,8 +44,9 @@ impl Attrs {
     }
 
     pub fn bytes(&mut self, ty: u16, data: &[u8]) -> &mut Attrs {
-        let len = NLA_HDRLEN + data.len();
-        self.buf.extend_from_slice(&(len as u16).to_ne_bytes());
+        let len =
+            u16::try_from(NLA_HDRLEN + data.len()).expect("netlink attribute exceeds u16::MAX");
+        self.buf.extend_from_slice(&len.to_ne_bytes());
         self.buf.extend_from_slice(&ty.to_ne_bytes());
         self.buf.extend_from_slice(data);
         self.buf.resize(align(self.buf.len()), 0);
@@ -86,7 +87,8 @@ impl Attrs {
         let start = self.buf.len();
         self.buf.extend_from_slice(&[0; NLA_HDRLEN]);
         f(self);
-        let len = (self.buf.len() - start) as u16;
+        let len = u16::try_from(self.buf.len() - start)
+            .expect("netlink nested attribute exceeds u16::MAX");
         self.buf[start..start + 2].copy_from_slice(&len.to_ne_bytes());
         self.buf[start + 2..start + 4].copy_from_slice(&(ty | NLA_F_NESTED).to_ne_bytes());
         self
@@ -277,5 +279,12 @@ mod tests {
         put_message(&mut out, 1, 0, 1, &[0; 8]);
         out.truncate(20);
         assert!(messages(&out).next().unwrap().is_err());
+    }
+
+    #[test]
+    #[should_panic(expected = "netlink attribute exceeds u16::MAX")]
+    fn oversized_attribute_panics_cleanly_instead_of_truncating() {
+        let mut attrs = Attrs::new();
+        attrs.bytes(1, &vec![0u8; usize::from(u16::MAX)]);
     }
 }

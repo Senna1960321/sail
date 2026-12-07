@@ -514,7 +514,7 @@ mod backend {
             if let Some(server) = self.server.filter(|_| in_the_host_s_namespace()) {
                 let name = self.tun.as_str();
                 // Told of the server, resolved has the link's DNS to revert.
-                if resolvectl(&["dns", name, &server.to_string()]) {
+                if resolvectl(&["--", "dns", name, &server.to_string()]) {
                     steps.push(teardown.push({
                         let this = self.clone();
                         Step::new(
@@ -525,13 +525,13 @@ mod backend {
                                 if this.netlink.link_index(&this.tun).ok() != Some(this.index) {
                                     return Ok(());
                                 }
-                                command_within("resolvectl", &["revert", &this.tun], WITHIN)
+                                command_within("resolvectl", &["--", "revert", &this.tun], WITHIN)
                             },
                         )
-                        .clear(format!("resolvectl revert {}", self.tun))
+                        .clear(format!("resolvectl -- revert {}", self.tun))
                     }));
-                    let _ = resolvectl(&["domain", name, "~."])
-                        && resolvectl(&["default-route", name, "true"]);
+                    let _ = resolvectl(&["--", "domain", name, "~."])
+                        && resolvectl(&["--", "default-route", name, "true"]);
                 }
             }
             Ok(())

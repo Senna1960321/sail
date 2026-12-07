@@ -75,6 +75,10 @@ impl Client {
         if !matches!(address, Address::Tcp(..)) {
             return Err(super::off_unix());
         }
+        #[cfg(unix)]
+        if let Address::Fd(fd) = &address {
+            sail::control::listen::check_connected_stream_fd(*fd).map_err(Failure::invalid)?;
+        }
         let events = Events::new(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))?;
         let secret = match &address {
             Address::Tcp(_, secret) => Some(
@@ -366,8 +370,14 @@ pub(crate) fn produce(
                 "the network is followed in the tunnel process, as libbox's apps follow it",
             ))
         }
-        SAIL_EVENT_FAULT | SAIL_EVENT_ROUTED | SAIL_EVENT_DNS | SAIL_EVENT_GROUP
-        | SAIL_EVENT_DIAL | SAIL_EVENT_USER | SAIL_EVENT_SYSTEM => {
+        SAIL_EVENT_FAULT
+        | SAIL_EVENT_ROUTED
+        | SAIL_EVENT_DNS
+        | SAIL_EVENT_GROUP
+        | SAIL_EVENT_DIAL
+        | SAIL_EVENT_USER
+        | SAIL_EVENT_SYSTEM
+        | SAIL_EVENT_CONNECTION_RECORD => {
             return Err(Failure::new(
                 crate::SAIL_ERR_UNSUPPORTED,
                 "this kind of event is followed in the tunnel process",

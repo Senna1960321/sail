@@ -136,7 +136,8 @@ impl AutoRedirect {
                 .map(Item::Route),
         );
         let table_item = Item::NftTable(table.clone());
-        let drop_in = Item::File(openwrt::drop_in_path(&tun));
+        let drop_in_path = openwrt::drop_in_path(&tun)?;
+        let drop_in = Item::File(drop_in_path.clone());
         for item in routing.iter().chain([&table_item, &drop_in]) {
             ledger.record(item.clone());
         }
@@ -198,11 +199,11 @@ impl AutoRedirect {
             .map_err(|e| anyhow!("auto_redirect: nftables: {}", e))?;
         // Before it is written: a reload that fails leaves the file.
         this.steps.push(teardown.push({
-            let clear = openwrt::clear_command(&tun);
+            let clear = openwrt::clear_command(&tun)?;
             let tun = tun.clone();
             Step::new(
                 LeftKind::File,
-                format!("fw4's drop-in {}", openwrt::drop_in_path(&tun).display()),
+                format!("fw4's drop-in {}", drop_in_path.display()),
                 move || {
                     openwrt::undo(&tun)?;
                     ledger.forget(&drop_in);
@@ -535,7 +536,8 @@ fn session(
     tag: &str,
 ) -> std::io::Result<Session> {
     let socket = socket2::SockRef::from(stream);
-    let destination = original_destination(&socket, peer)?;
+    let local_addr = unmapped(stream.local_addr()?);
+    let destination = original_destination(&socket, peer, local_addr)?;
     let keepalive = socket2::TcpKeepalive::new().with_time(KEEPALIVE);
     if let Err(e) = socket.set_tcp_keepalive(&keepalive) {
         debug!("auto_redirect: keepalive: {}", e);
@@ -543,7 +545,7 @@ fn session(
     Ok(Session {
         network: Network::Tcp,
         source: unmapped(peer),
-        local_addr: unmapped(stream.local_addr()?),
+        local_addr,
         destination: SocksAddr::Ip(destination),
         inbound_tag: tag.to_owned(),
         ..Default::default()

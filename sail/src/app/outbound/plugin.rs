@@ -205,6 +205,71 @@ pub struct ExternalHandlers {
     libraries: HashMap<String, Arc<Library>>,
 }
 
+fn check_plugin_path_syntax(raw: &str) -> io::Result<&std::path::Path> {
+    use std::path::{Component, Path, Prefix};
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "plugin path must not be empty or contain NUL",
+        ));
+    }
+    if raw.starts_with("\\\\") || raw.starts_with("//") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "plugin UNC and device paths are not permitted",
+        ));
+    }
+    if raw.split(['/', '\\']).any(|seg| seg == "." || seg == "..") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "plugin path must not contain '.' or '..' components",
+        ));
+    }
+    let path = Path::new(raw);
+    if !path.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "plugin path must be an absolute local file path",
+        ));
+    }
+    for comp in path.components() {
+        match comp {
+            Component::ParentDir | Component::CurDir => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "plugin path must not contain '.' or '..' components",
+                ));
+            }
+            Component::Prefix(prefix)
+                if matches!(
+                    prefix.kind(),
+                    Prefix::UNC(..) | Prefix::VerbatimUNC(..) | Prefix::DeviceNS(..)
+                ) =>
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "plugin UNC and device paths are not permitted",
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(path)
+}
+
+fn validate_plugin_path(raw: &str) -> io::Result<std::path::PathBuf> {
+    let path = check_plugin_path_syntax(raw)?;
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| io::Error::new(e.kind(), format!("plugin path {}: {}", path.display(), e)))?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("plugin path {} is not a regular file", path.display()),
+        ));
+    }
+    Ok(path.to_path_buf())
+}
+
 impl ExternalHandlers {
     pub fn new() -> Self {
         Self::default()
@@ -221,22 +286,40 @@ impl ExternalHandlers {
     where
         P: AsRef<OsStr> + ToString + Clone,
     {
-        let lib = if let Some(lib) = self.libraries.get(&path.to_string()) {
+        let raw_path = path.to_string();
+        let validated = validate_plugin_path(&raw_path)?;
+        let key = validated.to_string_lossy().into_owned();
+        let lib = if let Some(lib) = self.libraries.get(&key) {
             lib.clone()
         } else {
-            let lib = Arc::new(Library::new(path.clone()).map_err(|e| {
-                io::Error::other(format!("load plugin {}: {}", path.to_string(), e))
-            })?);
-            self.libraries.insert(path.to_string(), lib.clone());
+            let lib = Arc::new(
+                Library::new(&validated)
+                    .map_err(|e| io::Error::other(format!("load plugin {}: {}", raw_path, e)))?,
+            );
+            self.libraries.insert(key, lib.clone());
             lib
         };
 
-        let plugin = lib
+        let spec_sym = lib
             .get::<*mut PluginSpec>(b"plugin_spec\0")
-            .map_err(|e| io::Error::other(format!("plugin {}: {}", path.to_string(), e)))?
-            .read();
+            .map_err(|e| io::Error::other(format!("plugin {}: {}", raw_path, e)))?;
+        if spec_sym.is_null() {
+            return Err(io::Error::other(format!(
+                "plugin {}: null plugin_spec",
+                raw_path
+            )));
+        }
+        let plugin = spec_sym.read();
         let mut registrar = PluginRegistrarImpl::new(Arc::clone(&lib));
-        (plugin.add_handler_fn)(&mut registrar, tag, args);
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            (plugin.add_handler_fn)(&mut registrar, tag, args);
+        }))
+        .map_err(|_| {
+            io::Error::other(format!(
+                "plugin {}: panicked during handler registration",
+                raw_path
+            ))
+        })?;
         self.stream_handlers.extend(registrar.stream_handlers);
         self.datagram_handlers.extend(registrar.datagram_handlers);
         Ok(())
@@ -434,5 +517,27 @@ mod tests {
     #[tokio::test]
     async fn by_default_it_goes_out_after_the_plugin_s_own_handshake() {
         assert_eq!(through(Arc::new(Plain)).await, b"Hhello");
+    }
+
+    #[test]
+    fn plugin_paths_reject_relative_traversal_and_unc() {
+        for bad in [
+            "",
+            "plugin.so",
+            "./plugin.so",
+            "../plugin.so",
+            "\\\\10.0.0.1\\share\\evil.dll",
+            "//10.0.0.1/share/evil.so",
+            "/opt/plugins/../evil.so",
+            "/opt/plugins/./evil.so",
+            "/opt/plugins/evil\0.so",
+        ] {
+            assert!(
+                check_plugin_path_syntax(bad).is_err(),
+                "expected {bad:?} to fail"
+            );
+        }
+        #[cfg(unix)]
+        assert!(check_plugin_path_syntax("/opt/sail/plugins/libss.so").is_ok());
     }
 }

@@ -18,7 +18,7 @@ use crate::adapter::*;
 const RESPONSE_BUFFER_SIZE: usize = 1024;
 
 pub struct Handler {
-    req_line: Arc<[u8]>,
+    req_line: Option<Arc<[u8]>>,
 }
 
 enum ReadState {
@@ -39,8 +39,20 @@ struct Stream {
     write_state: WriteState,
 }
 
+fn has_forbidden_header_bytes(bytes: &[u8], forbid_space: bool) -> bool {
+    bytes
+        .iter()
+        .any(|&b| b == b'\r' || b == b'\n' || b < 0x20 || b == 0x7f || (forbid_space && b == b' '))
+}
+
 impl Handler {
     pub fn new(path: &[u8], host: &[u8]) -> Self {
+        if path.is_empty()
+            || has_forbidden_header_bytes(path, true)
+            || has_forbidden_header_bytes(host, false)
+        {
+            return Self { req_line: None };
+        }
         let mut req_line = Vec::with_capacity(120 + path.len() + host.len());
         req_line.extend_from_slice(b"GET ");
         req_line.extend_from_slice(path);
@@ -55,7 +67,7 @@ impl Handler {
             b"\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-Websocket-Key: ",
         );
         Self {
-            req_line: req_line.into(),
+            req_line: Some(req_line.into()),
         }
     }
 }
@@ -73,9 +85,15 @@ impl OutboundStreamHandler for Handler {
         stream: Option<AnyStream>,
     ) -> io::Result<AnyStream> {
         tracing::trace!("handling outbound stream");
+        let req_line = self.req_line.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "obfs http host or path contains CR/LF or control characters",
+            )
+        })?;
         let stream = stream.ok_or_else(|| io::Error::other("invalid input"))?;
 
-        Ok(Box::new(Stream::new(self.req_line.clone(), stream)))
+        Ok(Box::new(Stream::new(req_line.clone(), stream)))
     }
 }
 
@@ -190,4 +208,38 @@ fn generate_http_request(req_line: &[u8], body: &[u8]) -> Vec<u8> {
     req.extend_from_slice(b"\r\n\r\n");
     req.extend_from_slice(body);
     req
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn crlf_and_control_bytes_are_rejected_in_http_obfs() {
+        let sess = Session::default();
+        let (stream, _peer) = tokio::io::duplex(64);
+        assert!(Handler::new(b"/ws", b"cdn.example.com")
+            .handle(&sess, None, Some(Box::new(stream)))
+            .await
+            .is_ok());
+
+        for (path, host) in [
+            (&b"/\r\nX-Injected: 1"[..], &b"example.com"[..]),
+            (&b"/path\n"[..], &b"example.com"[..]),
+            (&b"/path with space"[..], &b"example.com"[..]),
+            (&b"/"[..], &b"example.com\r\nX-Injected: 1"[..]),
+            (&b"/"[..], &b"example.com\n"[..]),
+            (&b"/"[..], &b"example\0.com"[..]),
+        ] {
+            let (stream, _peer) = tokio::io::duplex(64);
+            let err = match Handler::new(path, host)
+                .handle(&sess, None, Some(Box::new(stream)))
+                .await
+            {
+                Ok(_) => panic!("expected {:?} / {:?} to be rejected", path, host),
+                Err(err) => err,
+            };
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+    }
 }

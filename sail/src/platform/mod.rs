@@ -147,3 +147,127 @@ pub fn default_interface() -> Result<(Option<std::net::Ipv4Addr>, Option<std::ne
         "route.auto_detect_interface: not supported on this platform"
     ))
 }
+
+/// Whether `name` is a safe Unix network interface name: 1..=15 ASCII bytes
+/// (`< IFNAMSIZ`), starting with `[A-Za-z0-9_]` (forbidding leading `-` or `.`)
+/// followed by `[A-Za-z0-9_.-]*`.
+#[cfg_attr(
+    not(any(feature = "inbound-tun", target_os = "macos", test)),
+    allow(dead_code)
+)]
+pub(crate) fn valid_unix_interface_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if !(1..=15).contains(&bytes.len()) {
+        return false;
+    }
+    if !matches!(bytes[0], b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_') {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'-'))
+}
+
+/// Whether `name` is a safe Windows adapter alias: 1..=63 ASCII bytes, first
+/// and last in `[A-Za-z0-9_]`, middle in `[A-Za-z0-9 _.-]`. Preserves uppercase
+/// and internal spaces (such as `"SAIL"` and `"Sail Tunnel"`) while excluding
+/// quotes, shell metacharacters, slashes, and control characters.
+#[cfg_attr(
+    not(any(all(target_os = "windows", feature = "inbound-tun"), test)),
+    allow(dead_code)
+)]
+pub(crate) fn valid_windows_interface_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if !(1..=63).contains(&bytes.len()) {
+        return false;
+    }
+    let end_ok = |b: u8| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_');
+    if !end_ok(bytes[0]) || !end_ok(*bytes.last().expect("nonempty")) {
+        return false;
+    }
+    if bytes.len() > 2 {
+        bytes[1..bytes.len() - 1].iter().all(|b| {
+            matches!(
+                b,
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b' ' | b'_' | b'.' | b'-'
+            )
+        })
+    } else {
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{valid_unix_interface_name, valid_windows_interface_name};
+
+    #[test]
+    fn unix_interface_names_follow_whitelist() {
+        for ok in [
+            "sail0",
+            "utun233",
+            "tun7",
+            "if1",
+            "sailns-e2e",
+            "br-lan",
+            "eth0.10",
+            "lo",
+            "docker0",
+            "_tun0",
+            "a23456789012345",
+        ] {
+            assert!(valid_unix_interface_name(ok), "expected valid: {ok}");
+        }
+        for bad in [
+            "",
+            "-h",
+            "--help",
+            ".hidden",
+            "..",
+            "../dev/mem",
+            "tun/0",
+            "tun 0",
+            "tun0\"counter",
+            "tun0;id",
+            "a234567890123456",
+            "tun\0",
+        ] {
+            assert!(!valid_unix_interface_name(bad), "expected invalid: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn windows_interface_names_allow_uppercase_and_spaces_but_block_injection() {
+        for ok in [
+            "SAIL",
+            "Sail Tunnel",
+            "Clash Meta",
+            "Wintun_0",
+            "A",
+            "Adapter-1.2",
+        ] {
+            assert!(valid_windows_interface_name(ok), "expected valid: {ok}");
+        }
+        for bad in [
+            "",
+            " SAIL",
+            "SAIL ",
+            "-SAIL",
+            "SAIL-",
+            "SAIL' | iex",
+            "SAIL\" & calc",
+            "SAIL$env:PATH",
+            "SAIL`n",
+            "SAIL;whoami",
+            "SAIL%PATH%",
+            "SAIL\\sub",
+            "SAIL/sub",
+            &"A".repeat(64),
+        ] {
+            assert!(
+                !valid_windows_interface_name(bad),
+                "expected invalid: {bad:?}"
+            );
+        }
+    }
+}

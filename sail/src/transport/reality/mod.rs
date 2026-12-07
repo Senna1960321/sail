@@ -42,6 +42,21 @@ pub fn parse_short_id(short_id: &str) -> Result<[u8; 8]> {
     Ok(out)
 }
 
+#[cfg(feature = "fuzzing")]
+pub(crate) fn fuzz(data: &[u8]) {
+    if let Ok(text) = std::str::from_utf8(data) {
+        let _ = std::hint::black_box(parse_key("key", text));
+        let _ = std::hint::black_box(parse_short_id(text));
+    }
+    #[cfg(feature = "inbound-reality")]
+    {
+        inbound::fuzz_inbound(data);
+        let _ = std::hint::black_box(shape::parse_server_hello(data));
+        let _ = std::hint::black_box(shape::parse_reply(data, false));
+        let _ = std::hint::black_box(shape::parse_reply(data, true));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

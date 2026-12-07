@@ -23,26 +23,32 @@ pub static plugin_spec: PluginSpec = PluginSpec { add_handler_fn };
 
 #[no_mangle]
 pub fn add_handler_fn(registrar: &mut dyn PluginRegistrar, tag: &str, args: &str) {
-    let mut args = args.split(';');
-    let address: String = args.next().unwrap().to_string();
-    let port: u16 = args.next().unwrap().parse().unwrap();
-    let cipher: String = args.next().unwrap().to_string();
-    let password: String = args.next().unwrap().to_string();
-    registrar.add_handler(
-        tag,
-        Arc::new(TcpHandler {
-            address: address.clone(),
-            port,
-            cipher: cipher.clone(),
-            password: password.clone(),
-        }),
-        Arc::new(UdpHandler {
-            address,
-            port,
-            cipher,
-            password,
-        }),
-    );
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut parts = args.splitn(4, ';');
+        let (Some(address), Some(port), Some(cipher), Some(password)) = (
+            parts.next().filter(|s| !s.is_empty()).map(str::to_string),
+            parts.next().and_then(|p| p.parse::<u16>().ok()),
+            parts.next().filter(|s| !s.is_empty()).map(str::to_string),
+            parts.next().map(str::to_string),
+        ) else {
+            return;
+        };
+        registrar.add_handler(
+            tag,
+            Arc::new(TcpHandler {
+                address: address.clone(),
+                port,
+                cipher: cipher.clone(),
+                password: password.clone(),
+            }),
+            Arc::new(UdpHandler {
+                address,
+                port,
+                cipher,
+                password,
+            }),
+        );
+    }));
 }
 
 pub struct TcpHandler {
@@ -67,8 +73,8 @@ impl ExternalOutboundStreamHandler for TcpHandler {
         stream: Option<AnyStream>,
     ) -> BorrowingFfiFuture<'a, io::Result<AnyStream>> {
         async move {
-            let mut stream =
-                ShadowedStream::new(stream.unwrap(), &self.cipher, &self.password, None)?;
+            let stream = stream.ok_or_else(|| io::Error::other("no stream to the server"))?;
+            let mut stream = ShadowedStream::new(stream, &self.cipher, &self.password, None)?;
             let mut buf = BytesMut::new();
             sess.destination
                 .write_buf(&mut buf, SocksAddrWireType::PortLast);
@@ -286,5 +292,36 @@ mod tests {
         server.read_to_end(&mut read).await.unwrap();
         assert_eq!(&read[..header.len()], &header[..]);
         assert_eq!(&read[header.len()..], b"hello");
+    }
+
+    #[test]
+    fn malformed_plugin_args_do_not_panic() {
+        struct Count(usize);
+        impl PluginRegistrar for Count {
+            fn add_handler(
+                &mut self,
+                _tag: &str,
+                _stream: sail::app::outbound::plugin::AnyExternalOutboundStreamHandler,
+                _datagram: sail::app::outbound::plugin::AnyExternalOutboundDatagramHandler,
+            ) {
+                self.0 += 1;
+            }
+        }
+        let mut reg = Count(0);
+        for bad in [
+            "",
+            "127.0.0.1",
+            "127.0.0.1;notaport;aes-128-gcm;pw",
+            ";8388;aes-128-gcm;pw",
+        ] {
+            add_handler_fn(&mut reg, "ss", bad);
+        }
+        assert_eq!(reg.0, 0);
+        add_handler_fn(
+            &mut reg,
+            "ss",
+            "127.0.0.1;8388;aes-128-gcm;pw;with;semicolons",
+        );
+        assert_eq!(reg.0, 1);
     }
 }

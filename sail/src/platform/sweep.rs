@@ -143,7 +143,10 @@ impl Replaced {
         let family = if self.dst.0.is_ipv6() { " -inet6" } else { "" };
         let to = match self.gateway {
             Some(gateway) => gateway.to_string(),
-            None => format!("-interface {}", self.interface),
+            None if super::valid_unix_interface_name(&self.interface) => {
+                format!("-interface {}", self.interface)
+            }
+            None => "-interface <invalid-interface>".to_string(),
         };
         format!(
             "sudo route -n add{} -net {}/{} {}",
