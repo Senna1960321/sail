@@ -25,9 +25,11 @@ MUSL_CROSS_TAG=20260823
 # mipsel is tier 3: no prebuilt std, so a pinned nightly builds it from
 # rust-src (-Zbuild-std); the same as cross.sh's.
 SAIL_NIGHTLY=nightly-2026-10-02
-# Android: the NDK, r27 is the current LTS. Google publishes SHA-1 only.
+# Android: the NDK, r27 is the current LTS. Google publishes SHA-1; SHA-256
+# pins the verified archive bytes as well.
 NDK_VERSION=r27d
 NDK_SHA1=22105e410cf29afcf163760cc95522b9fb981121
+NDK_SHA256=601246087a682d1944e1e16dd85bc6e49560fe8b6d61255be2829178c8ed15d9
 
 sudo=
 if [ "$(id -u)" != 0 ]; then
@@ -135,6 +137,7 @@ install_android() {
 		curl -fsSL --retry 5 --retry-all-errors --speed-limit 10000 --speed-time 60 -C - -o "$zip" \
 			"https://dl.google.com/android/repository/android-ndk-$NDK_VERSION-linux.zip"
 		echo "$NDK_SHA1  $zip" | sha1sum -c -
+		echo "$NDK_SHA256  $zip" | sha256sum -c -
 		unzip -q "$zip" -d "$SAIL_CROSS_DIR"
 		rm "$zip"
 	fi

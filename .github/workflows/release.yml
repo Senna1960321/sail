@@ -184,7 +184,9 @@ jobs:
           components: llvm-tools
 
       - name: install cross toolchain
-        run: scripts/install_cross_toolchain.sh ${{ matrix.target }}
+        env:
+          TARGET: ${{ matrix.target }}
+        run: scripts/install_cross_toolchain.sh "$TARGET"
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -192,7 +194,11 @@ jobs:
           path: .
 
       - name: build
-        run: scripts/release/build-cli.sh ${{ matrix.target }} "${{ inputs.version }}" out ${{ matrix.variant }}
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ inputs.version }}
+          VARIANT: ${{ matrix.variant }}
+        run: scripts/release/build-cli.sh "$TARGET" "$VERSION" out "$VARIANT"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -220,10 +226,15 @@ jobs:
           toolchain: ${{ env.TOOLCHAIN }}
 
       - name: install cross toolchain
-        run: scripts/install_cross_toolchain.sh ${{ matrix.target }}
+        env:
+          TARGET: ${{ matrix.target }}
+        run: scripts/install_cross_toolchain.sh "$TARGET"
 
       - name: build
-        run: scripts/release/build-lib-android.sh ${{ matrix.target }} ${{ matrix.abi }} libs
+        env:
+          TARGET: ${{ matrix.target }}
+          ABI: ${{ matrix.abi }}
+        run: scripts/release/build-lib-android.sh "$TARGET" "$ABI" libs
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -268,9 +279,11 @@ jobs:
           merge-multiple: true
 
       - name: build and check
+        env:
+          VERSION: ${{ inputs.version }}
         run: |
           NDK_PATH=$(echo "$HOME"/.sail-cross/android-ndk-*) \
-            scripts/release/package-aar.sh "${{ inputs.version }}" libs out
+            scripts/release/package-aar.sh "$VERSION" libs out
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -314,7 +327,11 @@ jobs:
         run: command -v gtar || brew install gnu-tar
 
       - name: build
-        run: scripts/release/build-apple.sh "${{ inputs.version }}" out --slice ${{ matrix.target }} ${{ matrix.part }}
+        env:
+          VERSION: ${{ inputs.version }}
+          TARGET: ${{ matrix.target }}
+          PART: ${{ matrix.part }}
+        run: scripts/release/build-apple.sh "$VERSION" out --slice "$TARGET" "$PART"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -338,6 +355,8 @@ jobs:
           path: slices
 
       - name: XCFramework
+        env:
+          VERSION: ${{ inputs.version }}
         run: |
           mkdir -p out/ship out/symbols all/lib
           for d in slices/*/; do
@@ -346,7 +365,7 @@ jobs:
             [ -d "$d"ship ] && cp "$d"ship/* out/ship/
             [ -f "$d"ids.txt ] && cat "$d"ids.txt >> out/ids.txt
           done
-          scripts/release/build-apple.sh "${{ inputs.version }}" out --xcframework all
+          scripts/release/build-apple.sh "$VERSION" out --xcframework all
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -377,7 +396,9 @@ jobs:
           components: llvm-tools
 
       - name: install cross toolchain
-        run: scripts/install_cross_toolchain.sh ${{ matrix.target }}
+        env:
+          TARGET: ${{ matrix.target }}
+        run: scripts/install_cross_toolchain.sh "$TARGET"
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -385,7 +406,11 @@ jobs:
           path: .
 
       - name: build again
-        run: scripts/release/build-cli.sh ${{ matrix.target }} "${{ inputs.version }}" again ${{ matrix.variant }}
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ inputs.version }}
+          VARIANT: ${{ matrix.variant }}
+        run: scripts/release/build-cli.sh "$TARGET" "$VERSION" again "$VARIANT"
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:

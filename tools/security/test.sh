@@ -30,15 +30,63 @@ mkdir -p \
   "$fixture/sail" \
   "$fixture/sail-cli" \
   "$fixture/sail-ffi" \
-  "$fixture/sail-netstack" \
-  "$fixture/sail-plugins/shadowsocks"
+  "$fixture/sail-netstack/fuzz" \
+  "$fixture/sail-plugins/shadowsocks" \
+  "$fixture/fuzz/ffi" \
+  "$fixture/fuzz-config" \
+  "$fixture/tools/command-proto" \
+  "$fixture/website/tools/config-extract"
 cp "$script_dir/check_sources.py" "$script_dir/policy.toml" "$fixture/tools/security/"
 cp "$repo_root/Cargo.toml" "$repo_root/Cargo.lock" "$fixture/"
 cp "$repo_root/sail/Cargo.toml" "$fixture/sail/"
 cp "$repo_root/sail-cli/Cargo.toml" "$fixture/sail-cli/"
 cp "$repo_root/sail-ffi/Cargo.toml" "$fixture/sail-ffi/"
 cp "$repo_root/sail-netstack/Cargo.toml" "$fixture/sail-netstack/"
+cp "$repo_root/sail-netstack/fuzz/Cargo.toml" "$fixture/sail-netstack/fuzz/"
 cp "$repo_root/sail-plugins/shadowsocks/Cargo.toml" "$fixture/sail-plugins/shadowsocks/"
+cp "$repo_root/fuzz/Cargo.toml" "$fixture/fuzz/"
+cp "$repo_root/fuzz/ffi/Cargo.toml" "$fixture/fuzz/ffi/"
+cp "$repo_root/fuzz-config/Cargo.toml" "$fixture/fuzz-config/"
+cp "$repo_root/tools/command-proto/Cargo.toml" "$fixture/tools/command-proto/"
+cp "$repo_root/website/tools/config-extract/Cargo.toml" "$fixture/website/tools/config-extract/"
+if [[ -f "$repo_root/website/tools/config-extract/Cargo.lock" ]]; then
+  cp "$repo_root/website/tools/config-extract/Cargo.lock" "$fixture/website/tools/config-extract/"
+fi
+python3 "$fixture/tools/security/check_sources.py" >/dev/null
+
+# Standalone manifests (with or without an independent Cargo.lock) must also
+# reject unpinned Git sources, unapproved registries, and tampered lockfiles.
+cp "$fixture/fuzz/Cargo.toml" "$test_root/fuzz.Cargo.toml.bak"
+python3 - "$fixture/fuzz/Cargo.toml" <<'PY'
+from pathlib import Path
+import re
+import sys
+
+path = Path(sys.argv[1])
+text, count = re.subn(r'rev = "[0-9a-f]{40}"', 'tag = "v0.1.0"', path.read_text(), count=1)
+if count != 1:
+    sys.exit("no pinned revision in fuzz/Cargo.toml to unpin")
+path.write_text(text)
+PY
+expect_exit 1 python3 "$fixture/tools/security/check_sources.py"
+cp "$test_root/fuzz.Cargo.toml.bak" "$fixture/fuzz/Cargo.toml"
+
+cp "$fixture/tools/command-proto/Cargo.toml" "$test_root/command-proto.Cargo.toml.bak"
+printf '\nrogue = { version = "0.1.0", registry = "alt" }\n' >>"$fixture/tools/command-proto/Cargo.toml"
+expect_exit 1 python3 "$fixture/tools/security/check_sources.py"
+cp "$test_root/command-proto.Cargo.toml.bak" "$fixture/tools/command-proto/Cargo.toml"
+
+cat >"$fixture/tools/command-proto/Cargo.lock" <<'LOCK'
+version = 4
+
+[[package]]
+name = "rogue"
+version = "0.1.0"
+source = "registry+https://evil.example/index"
+checksum = "0000000000000000000000000000000000000000000000000000000000000000"
+LOCK
+expect_exit 1 python3 "$fixture/tools/security/check_sources.py"
+rm -f "$fixture/tools/command-proto/Cargo.lock"
 python3 "$fixture/tools/security/check_sources.py" >/dev/null
 
 python3 - "$fixture/Cargo.toml" <<'PY'

@@ -138,6 +138,13 @@ class Guard:
             self.report("proposed commit message")
         self.identities()
 
+    def text(self, label, data):
+        if b"\0" in data or not label.strip() or any(c in label for c in "\0\r\n"):
+            raise CheckError("cannot inspect text input")
+        if self.has(data):
+            safe_label = "(redacted label)" if self.has(os.fsencode(label)) else label
+            self.report(safe_label)
+
     def changes(self, base, head):
         base, head = (git("rev-parse", "--verify", "--end-of-options", ref + "^{commit}")
                       .decode("ascii").strip() for ref in (base, head))
@@ -167,24 +174,44 @@ class Guard:
                 self.report("commit " + short + ": author or committer")
 
 
+def parse_text_args(args):
+    if len(args) == 1:
+        return "text", None
+    if len(args) == 2:
+        return "text", (None if args[1] == "-" else Path(args[1]).absolute())
+    if len(args) == 3:
+        if args[1] == "--label":
+            return args[2], None
+        return args[1], (None if args[2] == "-" else Path(args[2]).absolute())
+    if len(args) == 4 and args[1] == "--label":
+        return args[2], (None if args[3] == "-" else Path(args[3]).absolute())
+    raise CheckError("invalid arguments")
+
+
 def main(args):
     if len(args) == 2 and args[0] == "message":
         args = ["message", str(Path(args[1]).absolute())]
+    text_spec = parse_text_args(args) if args[:1] == ["text"] else None
     guard = Guard()
-    # Direct invocations from a subdirectory must inspect the whole
-    # repository too. Relative message and local-rule paths refer to the
-    # caller's directory and were resolved/read before changing it.
-    os.chdir(os.fsdecode(git("rev-parse", "--show-toplevel").rstrip(b"\n")))
-    if args == ["index"]:
-        guard.snapshot(True)
-    elif args == ["tree"]:
-        guard.snapshot(False)
-    elif len(args) == 2 and args[0] == "message":
-        guard.message(args[1])
-    elif len(args) == 3 and args[0] == "range":
-        guard.changes(args[1], args[2])
+    if text_spec is not None:
+        label, source = text_spec
+        data = sys.stdin.buffer.read() if source is None else source.read_bytes()
+        guard.text(label, data)
     else:
-        raise CheckError("invalid arguments")
+        # Direct invocations from a subdirectory must inspect the whole
+        # repository too. Relative message and local-rule paths refer to the
+        # caller's directory and were resolved/read before changing it.
+        os.chdir(os.fsdecode(git("rev-parse", "--show-toplevel").rstrip(b"\n")))
+        if args == ["index"]:
+            guard.snapshot(True)
+        elif args == ["tree"]:
+            guard.snapshot(False)
+        elif len(args) == 2 and args[0] == "message":
+            guard.message(args[1])
+        elif len(args) == 3 and args[0] == "range":
+            guard.changes(args[1], args[2])
+        else:
+            raise CheckError("invalid arguments")
     if guard.failed:
         print("sensitive-check: failed; keep such content outside the repository", file=sys.stderr)
         return 1

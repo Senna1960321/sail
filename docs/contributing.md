@@ -24,13 +24,16 @@ content; Git's temporary index for a partial commit is respected.
 retained by `--cleanup=verbatim`, and identities again. Failed Git commands,
 unreadable inputs and invalid patterns refuse the commit.
 
-The existing `tree` command checks HEAD, and `range BASE HEAD` checks added
-lines/paths plus commit messages and identities. Rules are extended regular
-expressions. Optional local rules live in the user's Sail configuration
-directory, or in the file named by `SAIL_SENSITIVE_PATTERNS`; an explicitly
-named file must be readable. Findings show locations, never matched text.
-The `sensitive-check: allow` marker exempts a text-content line, not a path,
-message or identity. Binary bodies are outside this text check.
+The existing `tree` command checks HEAD, `range BASE HEAD` checks added
+lines/paths plus commit messages and identities, and `text [LABEL] [FILE|-]`
+checks arbitrary text metadata (such as pull request titles, descriptions and
+branch names) from a file or standard input without reading Git identities.
+Rules are extended regular expressions. Optional local rules live in the user's
+Sail configuration directory, or in the file named by `SAIL_SENSITIVE_PATTERNS`;
+an explicitly named file must be readable. Findings show locations, never
+matched text. The `sensitive-check: allow` marker exempts a text-content line,
+not a path, message, metadata text or identity. Binary bodies are outside the
+repository text check (`text` refuses NUL bytes).
 
 These are local checks, not a security boundary: Git can skip hooks, and
 someone can modify a local hook. CI and the push-time range check remain

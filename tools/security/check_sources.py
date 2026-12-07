@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate workspace manifests and Cargo.lock against the source policy."""
+"""Validate workspace and standalone manifests and Cargo.lock files against the source policy."""
 
 from __future__ import annotations
 
@@ -16,7 +16,8 @@ ROOT = Path(__file__).resolve().parents[2]
 POLICY_PATH = ROOT / "tools/security/policy.toml"
 FULL_REV = re.compile(r"[0-9a-f]{40}")
 CHECKSUM = re.compile(r"[0-9a-f]{64}")
-CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
+CRATES_IO_URL = "https://github.com/rust-lang/crates.io-index"
+CRATES_IO = f"registry+{CRATES_IO_URL}"
 
 
 def load_toml(path: Path) -> dict[str, Any]:
@@ -29,7 +30,7 @@ def load_toml(path: Path) -> dict[str, Any]:
 
 def dependency_specs(value: Any, location: str = ""):
     if isinstance(value, dict):
-        if "git" in value:
+        if "git" in value or "registry" in value or "registry-index" in value:
             yield location, value
         for key, child in value.items():
             child_location = f"{location}.{key}" if location else str(key)
@@ -41,6 +42,130 @@ def dependency_specs(value: Any, location: str = ""):
 
 def normalize_repo(url: str) -> str:
     return url[:-4] if url.endswith(".git") else url
+
+
+def check_manifest(
+    relative: str,
+    allowed: dict[str, str],
+    manifest_git_seen: set[str],
+    errors: list[str],
+    evidence: list[str],
+) -> None:
+    path = ROOT / relative
+    if not path.is_file():
+        errors.append(f"manifest does not exist: {relative}")
+        return
+    try:
+        manifest = load_toml(path)
+    except RuntimeError as error:
+        errors.append(str(error))
+        return
+    if "registries" in manifest:
+        errors.append(f"{relative}: custom [registries] table is forbidden")
+    if "source" in manifest:
+        errors.append(f"{relative}: custom [source] replacement table is forbidden")
+    for location, spec in dependency_specs(manifest):
+        if "registry" in spec:
+            errors.append(
+                f"{relative}:{location}: unapproved custom registry {spec.get('registry')!r}"
+            )
+        if "registry-index" in spec and spec.get("registry-index") != CRATES_IO_URL:
+            errors.append(
+                f"{relative}:{location}: unapproved registry-index {spec.get('registry-index')!r}"
+            )
+        if "git" not in spec:
+            continue
+        url = spec.get("git")
+        rev = spec.get("rev")
+        if not isinstance(url, str):
+            errors.append(f"{relative}:{location}: git URL is not a string")
+            continue
+        normalized = normalize_repo(url)
+        manifest_git_seen.add(normalized)
+        if "branch" in spec or "tag" in spec:
+            errors.append(f"{relative}:{location}: branch/tag Git specifiers are forbidden")
+        if not isinstance(rev, str) or not FULL_REV.fullmatch(rev):
+            errors.append(f"{relative}:{location}: rev must be a full lowercase 40-hex commit")
+            continue
+        expected = allowed.get(normalized)
+        if expected is None:
+            errors.append(f"{relative}:{location}: unapproved Git repository {url}")
+        elif rev != expected:
+            errors.append(
+                f"{relative}:{location}: revision {rev} differs from approved {expected}"
+            )
+        else:
+            evidence.append(f"manifest {relative}:{location} -> {url}@{rev}")
+
+
+def check_lock_packages(
+    lock_relative: str,
+    lock: dict[str, Any],
+    allowed: dict[str, str],
+    lock_git_seen: set[str],
+    errors: list[str],
+    evidence: list[str],
+    prefix_errors: bool = False,
+) -> int:
+    prefix = f"{lock_relative}: " if prefix_errors else ""
+    packages = lock.get("package", [])
+    if not isinstance(packages, list):
+        errors.append(f"{lock_relative}: invalid [[package]] table")
+        return 0
+    for package in packages:
+        if not isinstance(package, dict):
+            errors.append(f"{lock_relative}: invalid package entry")
+            continue
+        name = package.get("name", "<unknown>")
+        version = package.get("version", "<unknown>")
+        source = package.get("source")
+        if source is None:
+            continue
+        if not isinstance(source, str):
+            errors.append(f"{prefix}{name} {version}: non-string package source")
+            continue
+        if source.startswith("registry+"):
+            if source != CRATES_IO:
+                errors.append(f"{prefix}{name} {version}: unapproved registry source {source}")
+            checksum = package.get("checksum")
+            if not isinstance(checksum, str) or not CHECKSUM.fullmatch(checksum):
+                errors.append(
+                    f"{prefix}{name} {version}: registry package lacks a SHA-256 checksum"
+                )
+            continue
+        if not source.startswith("git+"):
+            errors.append(f"{prefix}{name} {version}: unsupported source {source}")
+            continue
+
+        parsed = urllib.parse.urlsplit(source[4:])
+        repo = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
+        normalized = normalize_repo(repo)
+        query = urllib.parse.parse_qs(parsed.query, strict_parsing=True)
+        revisions = query.get("rev", [])
+        locked_rev = parsed.fragment
+        lock_git_seen.add(normalized)
+        expected = allowed.get(normalized)
+        if expected is None:
+            errors.append(f"{prefix}{name} {version}: unapproved Git repository {repo}")
+        if len(revisions) != 1 or not FULL_REV.fullmatch(revisions[0]):
+            errors.append(
+                f"{prefix}{name} {version}: lock source must contain one full ?rev= commit"
+            )
+            continue
+        requested_rev = revisions[0]
+        if not FULL_REV.fullmatch(locked_rev):
+            errors.append(f"{prefix}{name} {version}: lock source fragment is not a full commit")
+        elif requested_rev != locked_rev:
+            errors.append(
+                f"{prefix}{name} {version}: requested revision {requested_rev} resolved to {locked_rev}"
+            )
+        if expected is not None and requested_rev != expected:
+            errors.append(
+                f"{prefix}{name} {version}: lock revision {requested_rev} differs from approved {expected}"
+            )
+        if expected == requested_rev == locked_rev:
+            evidence.append(f"lock {lock_relative} {name} {version} -> {repo}@{locked_rev}")
+    return len(packages)
 
 
 def main() -> int:
@@ -80,45 +205,52 @@ def main() -> int:
             manifest = match / "Cargo.toml" if match.is_dir() else match
             actual_manifests.add(manifest.relative_to(ROOT).as_posix())
 
-    configured_manifests = set(policy.get("manifests", []))
+    raw_manifests = policy.get("manifests", [])
+    if not isinstance(raw_manifests, list) or not all(isinstance(m, str) for m in raw_manifests):
+        print("source-check: ERROR: policy manifests must be a list of strings", file=sys.stderr)
+        return 2
+    configured_manifests = set(raw_manifests)
     for missing in sorted(actual_manifests - configured_manifests):
         errors.append(f"workspace manifest missing from policy: {missing}")
     for stale in sorted(configured_manifests - actual_manifests):
         errors.append(f"policy manifest is not a workspace member: {stale}")
 
+    raw_standalone = policy.get("standalone_manifests", [])
+    if not isinstance(raw_standalone, list) or not all(isinstance(m, str) for m in raw_standalone):
+        print(
+            "source-check: ERROR: policy standalone_manifests must be a list of strings",
+            file=sys.stderr,
+        )
+        return 2
+    if len(raw_standalone) != len(set(raw_standalone)):
+        print("source-check: ERROR: duplicate standalone_manifests entry", file=sys.stderr)
+        return 2
+    standalone_manifests = set(raw_standalone)
+    for overlap in sorted(configured_manifests & standalone_manifests):
+        errors.append(f"manifest listed in both manifests and standalone_manifests: {overlap}")
+
+    all_policy_manifests = configured_manifests | standalone_manifests
+    has_git = (ROOT / ".git").exists()
+    if has_git:
+        listed = subprocess.run(
+            ["git", "ls-files", "-z", "--", "Cargo.toml", "**/Cargo.toml"],
+            cwd=ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+        if listed.returncode == 0 and listed.stdout:
+            tracked_manifests = {
+                item.decode("utf-8") for item in listed.stdout[:-1].split(b"\0") if item
+            }
+            for untracked_policy in sorted(tracked_manifests - all_policy_manifests):
+                errors.append(f"tracked manifest missing from policy: {untracked_policy}")
+
     manifest_git_seen: set[str] = set()
     for relative in sorted(configured_manifests):
-        path = ROOT / relative
-        if not path.is_file():
-            errors.append(f"manifest does not exist: {relative}")
-            continue
-        try:
-            manifest = load_toml(path)
-        except RuntimeError as error:
-            errors.append(str(error))
-            continue
-        for location, spec in dependency_specs(manifest):
-            url = spec.get("git")
-            rev = spec.get("rev")
-            if not isinstance(url, str):
-                errors.append(f"{relative}:{location}: git URL is not a string")
-                continue
-            normalized = normalize_repo(url)
-            manifest_git_seen.add(normalized)
-            if "branch" in spec or "tag" in spec:
-                errors.append(f"{relative}:{location}: branch/tag Git specifiers are forbidden")
-            if not isinstance(rev, str) or not FULL_REV.fullmatch(rev):
-                errors.append(f"{relative}:{location}: rev must be a full lowercase 40-hex commit")
-                continue
-            expected = allowed.get(normalized)
-            if expected is None:
-                errors.append(f"{relative}:{location}: unapproved Git repository {url}")
-            elif rev != expected:
-                errors.append(
-                    f"{relative}:{location}: revision {rev} differs from approved {expected}"
-                )
-            else:
-                evidence.append(f"manifest {relative}:{location} -> {url}@{rev}")
+        check_manifest(relative, allowed, manifest_git_seen, errors, evidence)
+    for relative in sorted(standalone_manifests):
+        check_manifest(relative, allowed, manifest_git_seen, errors, evidence)
 
     lock_relative = policy.get("lockfile")
     if not isinstance(lock_relative, str):
@@ -135,7 +267,7 @@ def main() -> int:
             errors.append(str(error))
             lock = {}
 
-        if (ROOT / ".git").exists():
+        if has_git:
             tracked = subprocess.run(
                 ["git", "ls-files", "--error-unmatch", "--", lock_relative],
                 cwd=ROOT,
@@ -149,49 +281,53 @@ def main() -> int:
                 )
 
     lock_git_seen: set[str] = set()
-    for package in lock.get("package", []):
-        name = package.get("name", "<unknown>")
-        version = package.get("version", "<unknown>")
-        source = package.get("source")
-        if source is None:
-            continue
-        if source.startswith("registry+"):
-            if source != CRATES_IO:
-                errors.append(f"{name} {version}: unapproved registry source {source}")
-            checksum = package.get("checksum")
-            if not isinstance(checksum, str) or not CHECKSUM.fullmatch(checksum):
-                errors.append(f"{name} {version}: registry package lacks a SHA-256 checksum")
-            continue
-        if not source.startswith("git+"):
-            errors.append(f"{name} {version}: unsupported source {source}")
-            continue
+    locked_package_count = check_lock_packages(
+        lock_relative, lock, allowed, lock_git_seen, errors, evidence, prefix_errors=False
+    )
+    checked_locks = {lock_relative}
 
-        parsed = urllib.parse.urlsplit(source[4:])
-        repo = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
-        normalized = normalize_repo(repo)
-        query = urllib.parse.parse_qs(parsed.query, strict_parsing=True)
-        revisions = query.get("rev", [])
-        locked_rev = parsed.fragment
-        lock_git_seen.add(normalized)
-        expected = allowed.get(normalized)
-        if expected is None:
-            errors.append(f"{name} {version}: unapproved Git repository {repo}")
-        if len(revisions) != 1 or not FULL_REV.fullmatch(revisions[0]):
-            errors.append(f"{name} {version}: lock source must contain one full ?rev= commit")
+    for standalone_rel in sorted(standalone_manifests):
+        candidate_rel = (Path(standalone_rel).parent / "Cargo.lock").as_posix()
+        if candidate_rel in checked_locks:
             continue
-        requested_rev = revisions[0]
-        if not FULL_REV.fullmatch(locked_rev):
-            errors.append(f"{name} {version}: lock source fragment is not a full commit")
-        elif requested_rev != locked_rev:
-            errors.append(
-                f"{name} {version}: requested revision {requested_rev} resolved to {locked_rev}"
+        checked_locks.add(candidate_rel)
+        candidate_path = ROOT / candidate_rel
+        if not candidate_path.is_file():
+            continue
+        try:
+            standalone_lock = load_toml(candidate_path)
+        except RuntimeError as error:
+            errors.append(str(error))
+            continue
+        if has_git:
+            ignored = subprocess.run(
+                ["git", "check-ignore", "-q", "--", candidate_rel],
+                cwd=ROOT,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
             )
-        if expected is not None and requested_rev != expected:
-            errors.append(
-                f"{name} {version}: lock revision {requested_rev} differs from approved {expected}"
-            )
-        if expected == requested_rev == locked_rev:
-            evidence.append(f"lock {name} {version} -> {repo}@{locked_rev}")
+            if ignored.returncode != 0:
+                tracked = subprocess.run(
+                    ["git", "ls-files", "--error-unmatch", "--", candidate_rel],
+                    cwd=ROOT,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+                if tracked.returncode != 0:
+                    errors.append(
+                        f"{candidate_rel} is not tracked by Git; clean CI checkouts cannot audit it"
+                    )
+        locked_package_count += check_lock_packages(
+            candidate_rel,
+            standalone_lock,
+            allowed,
+            lock_git_seen,
+            errors,
+            evidence,
+            prefix_errors=True,
+        )
 
     for unused in sorted(set(allowed) - (manifest_git_seen | lock_git_seen)):
         errors.append(f"approved Git repository is unused: {unused}")
@@ -204,8 +340,9 @@ def main() -> int:
         print(f"source-check: FAIL ({len(errors)} violation(s))", file=sys.stderr)
         return 1
     print(
-        f"source-check: PASS ({len(configured_manifests)} manifests, "
-        f"{len(lock.get('package', []))} locked packages)"
+        f"source-check: PASS ({len(configured_manifests)} workspace manifests, "
+        f"{len(standalone_manifests)} standalone manifests, "
+        f"{locked_package_count} locked packages)"
     )
     return 0
 

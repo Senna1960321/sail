@@ -8,6 +8,14 @@ manifests = [
   "sail-netstack/Cargo.toml",
   "sail-plugins/shadowsocks/Cargo.toml",
 ]
+standalone_manifests = [
+  "fuzz/Cargo.toml",
+  "fuzz/ffi/Cargo.toml",
+  "fuzz-config/Cargo.toml",
+  "sail-netstack/fuzz/Cargo.toml",
+  "tools/command-proto/Cargo.toml",
+  "website/tools/config-extract/Cargo.toml",
+]
 
 # Git dependencies are an explicit, exact allowlist. A repository added here
 # still has to use this full 40-character revision in both its manifest and

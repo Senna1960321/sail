@@ -19,7 +19,7 @@ const root = fileURLToPath(new URL('../../', import.meta.url));
 const docs = path.join(root, 'website/src/content/docs');
 const args = new Set(process.argv.slice(2));
 
-const run = spawnSync('cargo', ['run', '--quiet', '--manifest-path', path.join(root, 'website/tools/config-extract/Cargo.toml'), '--', root], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+const run = spawnSync('cargo', ['run', '--quiet', '--locked', '--manifest-path', path.join(root, 'website/tools/config-extract/Cargo.toml'), '--', root], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
 if (run.status !== 0) throw new Error(run.stderr || String(run.error));
 const extract = JSON.parse(run.stdout);
 const json = file => JSON.parse(readFileSync(path.join(root, file), 'utf8'));

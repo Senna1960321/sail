@@ -67,12 +67,16 @@ and `3` means a pinned tool or required network service was unavailable. The
 `all` mode runs every check and reports each result; it never turns a missing
 scanner into success.
 
-The policy file lists all five workspace members plus the root manifest. The
-source checker compares that list to `[workspace].members`, so adding a member
-without extending the policy fails. Registry packages must come from crates.io
-and carry a SHA-256 checksum. Git repositories and their exact commits are
-listed in `tools/security/policy.toml`; `cargo-deny` independently rejects
-unknown Git sources and anything less specific than `rev`.
+The policy file lists all five workspace members plus the root manifest under
+`manifests`, and every non-workspace manifest (`fuzz*`, `tools/command-proto`,
+`website/tools/config-extract`) under `standalone_manifests`. The source checker
+compares `manifests` to `[workspace].members`, verifies that every Git-tracked
+`Cargo.toml` in the repository is covered by either `manifests` or
+`standalone_manifests`, and audits the root `Cargo.lock` plus any standalone
+`Cargo.lock` (such as `website/tools/config-extract/Cargo.lock`). Registry
+packages must come from crates.io and carry a SHA-256 checksum. Git repositories
+and their exact commits are listed in `tools/security/policy.toml`; `cargo-deny`
+independently rejects unknown Git sources and anything less specific than `rev`.
 
 CI runs it as the `dependency-security` job of `.github/workflows/ci.yml`,
 when a Cargo manifest, the root lock file, `THIRD_PARTY_LICENSES.md`,
@@ -99,19 +103,13 @@ which is where a drop condition is seen to be met.
 | `quinn` (`quinn-proto`) | The client's ClientHello scattered over its first Initial packets, as Chrome and quic-go do, so a middlebox decrypting them does not find the SNI in one piece. Tracks upstream's `0.11.x`. | When upstream quinn scatters the client's first CRYPTO data itself. |
 | `quinn-btls` | The `btls` crypto provider for `quinn`, with five fixes upstream lacks: the exporter context (TUIC's token), ECH retry configs read only after a rejection, no IP literal in SNI and no panics on fallible calls, the server's session ticket sent in 1-RTT, and `lru` 0.18 (`RUSTSEC-2026-0253`). | Not planned: upstream is archived. |
 
-`tun-rs`'s netlink crates, `netconfig-rs` 0.1.6 and `route_manager` 0.2.16,
-come from crates.io since 2026-10-22 (they were a fork and a pin of upstream's
-`main`, on `netlink-packet-core` 0.9); both are on `netlink-sys` 0.8, so the
-tree still has one. Through `netlink-packet-core` 0.8 they bring the
-unmaintained `paste` (`RUSTSEC-2024-0436`), a proc macro used at compile time
-only, allowed with its reason in `tools/security/deny.toml`, whose list
-`tools/security/check.sh` also passes to `cargo-audit`. It goes when
-`netconfig-rs` releases on `netlink-packet-core` 0.9 and `tun-rs` takes it
-(upstream PR `tun-rs/netconfig-rs#4`).
-
-Since 2026-10-02 `cargo-audit` reports no warning but that one: of the
-warnings below, `lru` 0.16.4 is closed by `quinn-btls`, and the yanked
-`yoke-derive` 0.8.3 by 0.8.4.
+`tun-rs`'s netlink crates, `netconfig-rs` 0.1.7 (on `netlink-packet-core` 0.9)
+and `route_manager` 0.2.16, come from crates.io without pulling in the
+unmaintained `paste` proc macro (`RUSTSEC-2024-0436`). `tools/security/deny.toml`
+carries an empty advisory ignore list (`ignore = []`), so both `cargo-audit`
+and `cargo-deny` enforce zero advisory exemptions (of the historical baseline
+warnings below, `lru` 0.16.4 was closed in `quinn-btls`, and yanked
+`yoke-derive` 0.8.3 by 0.8.4).
 
 ## Remediation status (2026-09-29)
 

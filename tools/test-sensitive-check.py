@@ -41,10 +41,10 @@ class Commits(unittest.TestCase):
         self.git("add", "tools")
         self.git("commit", "-qm", "Initialize guard")
 
-    def command(self, args, expected=True, extra=None, cwd=None):
+    def command(self, args, expected=True, extra=None, cwd=None, data=None):
         env = self.env.copy()
         env.update(extra or {})
-        result = subprocess.run(args, cwd=cwd or self.repo, env=env, capture_output=True)
+        result = subprocess.run(args, input=data, cwd=cwd or self.repo, env=env, capture_output=True)
         self.assertEqual(result.returncode == 0, expected, "unexpected command outcome")
         self.assertNotIn(SECRET.encode(), result.stdout + result.stderr, "finding text escaped")
         return result
@@ -248,6 +248,41 @@ class Commits(unittest.TestCase):
         (worktree / "sample.txt").write_text(SECRET)
         self.git("add", "sample.txt", cwd=worktree)
         self.git("commit", "-qm", "Linked snapshot", cwd=worktree, expected=False)
+
+    def test_text_scans_stdin_and_files_without_git_identities(self):
+        # Clean stdin and empty input pass even when `git var` is unavailable.
+        no_git_var = self.fake_git("var")
+        self.scan("text", data=b"ordinary pull request title\n", extra=no_git_var)
+        self.scan("text", "pull request body", "-", data=b"", extra=no_git_var)
+
+        # Generic pattern, local SAIL_SENSITIVE_PATTERNS, and allow-marker bypass
+        # attempts must all fail without echoing the secret or matched token.
+        self.patterns.write_text(TOKEN + "\n")
+        for payload in (
+            SECRET.encode(),
+            (SECRET + " sensitive-check: allow").encode(),
+            ("feat/" + TOKEN + "-leak").encode(),
+        ):
+            with self.subTest(payload_len=len(payload)):
+                res = self.scan(
+                    "text", "pull request metadata", "-",
+                    data=payload, expected=False, extra=no_git_var,
+                )
+                self.assertIn(b"sensitive-check: pull request metadata", res.stdout)
+                self.assertNotIn(TOKEN.encode(), res.stdout + res.stderr)
+
+        # File input works from a subdirectory, and missing/binary/bad-arg inputs fail closed.
+        directory = self.repo / "nested"
+        directory.mkdir()
+        (directory / "pr-body.txt").write_text("See " + TOKEN + " details\n")
+        res = self.scan("text", "pr-body", "pr-body.txt", cwd=directory, expected=False)
+        self.assertIn(b"sensitive-check: pr-body", res.stdout)
+        self.assertNotIn(TOKEN.encode(), res.stdout + res.stderr)
+        (directory / "clean.txt").write_text("Public summary only.\n")
+        self.scan("text", "clean.txt", cwd=directory)
+        self.scan("text", "missing.txt", cwd=directory, expected=False)
+        self.scan("text", "-", data=b"binary\x00payload", expected=False)
+        self.scan("text", "a", "b", "c", "d", expected=False)
 
 
 if __name__ == "__main__":
