@@ -1723,8 +1723,9 @@ A ClientHello cut by `fragment` or `record_fragment` (an outbound's `tls`, or th
 `tls_fragment` and `tls_record_fragment`) is cut at random inside its server name's first label, \
 as in sing-box, but never before the name's first byte: sing-box's cut may fall there, leaving \
 the whole name in the second piece. The two may be set together, each record then a segment of \
-its own, as sing-box allows; the wait between segments is always `fragment_fallback_delay`, \
-where sing-box waits for the segment's ACK on the platforms it can tell it.",
+its own, as sing-box allows; on directly dialed TCP, Linux/Android and Apple platforms wait for the previous segment \
+to be acknowledged, up to `fragment_fallback_delay`. ACKs first observed in under 20ms, unavailable \
+socket information, detours, and other platforms keep the fixed delay. Windows uses this fallback.",
     summary: "## Summary",
     area: "Section",
     total: "Fields",
@@ -1773,7 +1774,7 @@ Windows 无法实现的拨号字段在 Windows 上报错。已知缺口是 `tcp_
 
 出站保留的承载连接（Hysteria2 连接、quic 与 grpc 传输层池中的连接、HTTP 代理的 HTTP/2 连接、mux 与 amux 会话）在 60 秒内没有任何打开的流或 UDP 会话时关闭，下一个连接重新拨号。分组当前选中的成员也是如此；sing-box 1.14.3 起保留它，只关闭没有任何规则或分组选择引用的出站。
 
-`fragment` 或 `record_fragment`（出站的 `tls`，或路由选项 `tls_fragment` 与 `tls_record_fragment`）切分 ClientHello 时，同 sing-box 在服务器名第一个标签内随机切分，但切点不落在名字首字节之前：sing-box 的切点可能落在那里，第二段仍含完整的名字。两者可以同时设置，此时每个 record 各占一个分段，同 sing-box；分段之间总是等待 `fragment_fallback_delay`，sing-box 在能判断的平台上等待该分段的 ACK。",
+`fragment` 或 `record_fragment`（出站的 `tls`，或路由选项 `tls_fragment` 与 `tls_record_fragment`）切分 ClientHello 时，同 sing-box 在服务器名第一个标签内随机切分，但切点不落在名字首字节之前：sing-box 的切点可能落在那里，第二段仍含完整的名字。两者可以同时设置，此时每个 record 各占一个分段，同 sing-box；Linux/Android 与 Apple 平台上的直连 TCP 等待上一分段被确认，最多等待 `fragment_fallback_delay`。等待不足 20ms 就首次观测到的 ACK、不可用的套接字信息、detour 和其他平台仍使用固定延迟；Windows 也使用此回退。",
     summary: "## 汇总",
     area: "部分",
     total: "字段数",

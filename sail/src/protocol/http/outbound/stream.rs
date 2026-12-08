@@ -129,7 +129,8 @@ impl OutboundStreamHandler for Handler {
         let (head, rest) = read_response_head(&mut stream).await?;
         check_status(&head)?;
         if rest.is_empty() {
-            return Ok(stream);
+            // The carrier ACK belongs to the HTTP proxy, not the tunnel's peer.
+            return Ok(without_direct_tcp(stream));
         }
         Ok(Box::new(Prefixed {
             prefix: rest,

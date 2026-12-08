@@ -39,11 +39,44 @@ pub trait Tag {
 }
 
 /// A reliable transport for both inbound and outbound handlers.
-pub trait ProxyStream: AsyncRead + AsyncWrite + Send + Sync + Unpin {}
+pub trait ProxyStream: AsyncRead + AsyncWrite + Send + Sync + Unpin {
+    /// The directly dialed TCP stream, allowing only transparent byte metering.
+    /// Protocol and detour wrappers deliberately do not forward this capability:
+    /// their carrier's ACK does not acknowledge a write to the logical stream.
+    /// This optional query requires an owned/static stream; borrowed stream
+    /// types still implement ProxyStream and retain their existing I/O API.
+    fn direct_tcp(&self) -> Option<&tokio::net::TcpStream>
+    where
+        Self: 'static,
+    {
+        None
+    }
+}
 
-impl<S> ProxyStream for S where S: AsyncRead + AsyncWrite + Send + Sync + Unpin {}
+impl<S> ProxyStream for S
+where
+    S: AsyncRead + AsyncWrite + Send + Sync + Unpin,
+{
+    fn direct_tcp(&self) -> Option<&tokio::net::TcpStream>
+    where
+        Self: 'static,
+    {
+        let stream = self as &dyn std::any::Any;
+        stream.downcast_ref().or_else(|| {
+            stream
+                .downcast_ref::<crate::app::stat_manager::Stream>()?
+                .direct_tcp()
+        })
+    }
+}
 
 pub type AnyStream = Box<dyn ProxyStream>;
+
+/// Marks a logical tunnel boundary, without changing its I/O. The extra box
+/// delegates reads/writes but does not forward the underlying TCP capability.
+pub(crate) fn without_direct_tcp(stream: AnyStream) -> AnyStream {
+    Box::new(stream)
+}
 
 pub trait BaseHandler: Tag + Send + Sync + Unpin {}
 

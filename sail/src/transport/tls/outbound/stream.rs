@@ -94,7 +94,9 @@ impl Handler {
         };
         let ech_config_list = self.select_ech_config_list(&name, sess).await?;
         let stream: AnyStream = match self.fragment {
-            Some(how) => Box::new(crate::transport::fragment::FragmentStream::new(stream, how)),
+            Some(how) => Box::new(crate::transport::fragment::FragmentStream::from_proxy(
+                stream, how,
+            )),
             None => stream,
         };
         trace!(

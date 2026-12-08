@@ -26,7 +26,7 @@ The dial fields Windows cannot take are refused there. A known gap is `tcp_fast_
 
 An outbound closes the carriers it keeps -- a Hysteria2 connection, a pooled connection of the quic or grpc transport, an HTTP proxy's HTTP/2 connection, a mux or amux session -- once nothing has been open on one for 60 s; the next connection dials anew. So does the member a group selects, which sing-box 1.14.3 and later keep: they close only the outbounds no rule or group selection references.
 
-A ClientHello cut by `fragment` or `record_fragment` (an outbound's `tls`, or the route options `tls_fragment` and `tls_record_fragment`) is cut at random inside its server name's first label, as in sing-box, but never before the name's first byte: sing-box's cut may fall there, leaving the whole name in the second piece. The two may be set together, each record then a segment of its own, as sing-box allows; the wait between segments is always `fragment_fallback_delay`, where sing-box waits for the segment's ACK on the platforms it can tell it.
+A ClientHello cut by `fragment` or `record_fragment` (an outbound's `tls`, or the route options `tls_fragment` and `tls_record_fragment`) is cut at random inside its server name's first label, as in sing-box, but never before the name's first byte: sing-box's cut may fall there, leaving the whole name in the second piece. The two may be set together, each record then a segment of its own, as sing-box allows; on directly dialed TCP, Linux/Android and Apple platforms wait for the previous segment to be acknowledged, up to `fragment_fallback_delay`. ACKs first observed in under 20ms, unavailable socket information, detours, and other platforms keep the fixed delay. Windows uses this fallback.
 
 ## Summary
 

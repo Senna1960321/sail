@@ -160,7 +160,9 @@ impl DetourDialer {
                     handler.stream()?.handle(&sess, None, stream).await
                 };
                 match dialled.await {
-                    Ok(stream) => return Ok(stream),
+                    // A detour's socket must not be used to acknowledge writes to the
+                    // logical stream, even if its handler happens to return bare TCP.
+                    Ok(stream) => return Ok(crate::adapter::without_direct_tcp(stream)),
                     Err(e) => last = Some(e),
                 }
             }

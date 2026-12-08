@@ -280,7 +280,9 @@ impl OutboundStreamHandler for Handler {
         tracing::trace!("handling outbound stream");
         let mut stream = stream.ok_or_else(|| io::Error::other("invalid input"))?;
         if let Some(how) = self.fragment {
-            stream = Box::new(crate::transport::fragment::FragmentStream::new(stream, how));
+            stream = Box::new(crate::transport::fragment::FragmentStream::from_proxy(
+                stream, how,
+            ));
         }
         let mut stream = TlsStream::new(self.connection()?, stream, Some(VisionState::of(sess)));
         stream

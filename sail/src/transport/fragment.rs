@@ -6,7 +6,6 @@
 //! random within the name's first label, after its first byte.
 
 use std::collections::VecDeque;
-use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -15,6 +14,9 @@ use rand::Rng;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::session::TlsFragment;
+
+mod ack;
+use ack::{AckWait, TcpSocket};
 
 const RECORD_HEADER_LEN: usize = 5;
 
@@ -135,7 +137,9 @@ pub(crate) struct FragmentStream<S> {
     written: usize,
     /// The length of the write the pieces stand for.
     accepted: usize,
-    delay: Option<Pin<Box<tokio::time::Sleep>>>,
+    delay: Option<AckWait>,
+    /// An owned duplicate of the direct socket, never a borrowed raw descriptor.
+    socket: Option<TcpSocket>,
 }
 
 impl<S> FragmentStream<S> {
@@ -148,7 +152,20 @@ impl<S> FragmentStream<S> {
             written: 0,
             accepted: 0,
             delay: None,
+            socket: None,
         }
+    }
+}
+
+impl FragmentStream<crate::adapter::AnyStream> {
+    pub(crate) fn from_proxy(inner: crate::adapter::AnyStream, how: TlsFragment) -> Self {
+        let socket = how
+            .segments
+            .and_then(|_| inner.as_ref().direct_tcp())
+            .and_then(TcpSocket::of);
+        let mut stream = Self::new(inner, how);
+        stream.socket = socket;
+        stream
     }
 }
 
@@ -158,18 +175,44 @@ impl<S: AsyncRead + Unpin> AsyncRead for FragmentStream<S> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_read(cx, buf)
+        let result = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(result, Poll::Ready(Err(_))) {
+            self.socket = None;
+        }
+        result
     }
 }
 
 impl<S: AsyncWrite + Unpin> FragmentStream<S> {
+    fn prepare(&mut self, buf: &[u8]) {
+        self.first = false;
+        if let Some(pieces) = cut(buf, self.how) {
+            self.pending = pieces.into();
+            self.accepted = buf.len();
+            if self.socket.as_mut().is_some_and(|socket| !socket.begin()) {
+                self.socket = None;
+            }
+        } else {
+            self.socket = None;
+        }
+    }
+
     /// Writes the pieces left, each flushed to go out on its own, then
     /// `buf` as it is; once the pieces are out, the write they stand for is
     /// done.
     fn poll_pending(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let result = self.poll_pieces(cx, buf);
+        if matches!(result, Poll::Ready(Err(_))) {
+            self.socket = None; // Restore NODELAY even if the caller retains the failed stream.
+        }
+        result
+    }
+
+    fn poll_pieces(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         while let Some(piece) = self.pending.front() {
             if let Some(delay) = self.delay.as_mut() {
-                futures::ready!(delay.as_mut().poll(cx));
+                let socket = self.socket.as_ref();
+                futures::ready!(delay.poll(cx, || socket.and_then(TcpSocket::acknowledged)));
                 self.delay = None;
             }
             if self.written < piece.len() {
@@ -187,9 +230,10 @@ impl<S: AsyncWrite + Unpin> FragmentStream<S> {
             self.pending.pop_front();
             self.written = 0;
             if let (false, Some(delay)) = (self.pending.is_empty(), self.how.segments) {
-                self.delay = Some(Box::pin(tokio::time::sleep(delay)));
+                self.delay = Some(AckWait::new(delay));
             }
             if self.pending.is_empty() {
+                self.socket = None;
                 return Poll::Ready(Ok(self.accepted));
             }
         }
@@ -208,11 +252,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for FragmentStream<S> {
     ) -> Poll<io::Result<usize>> {
         let this = &mut *self;
         if this.first && !buf.is_empty() {
-            this.first = false;
-            if let Some(pieces) = cut(buf, this.how) {
-                this.pending = pieces.into();
-                this.accepted = buf.len();
-            }
+            this.prepare(buf);
         }
         this.poll_pending(cx, buf)
     }
@@ -229,10 +269,8 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for FragmentStream<S> {
             if whole.is_empty() {
                 return Poll::Ready(Ok(0));
             }
-            this.first = false;
-            if let Some(pieces) = cut(&whole, this.how) {
-                this.pending = pieces.into();
-                this.accepted = whole.len();
+            this.prepare(&whole);
+            if !this.pending.is_empty() {
                 return this.poll_pending(cx, &[]);
             }
         }
@@ -247,10 +285,17 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for FragmentStream<S> {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+        let result = Pin::new(&mut self.inner).poll_flush(cx);
+        if matches!(result, Poll::Ready(Err(_))) {
+            self.socket = None;
+        }
+        result
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        // The first write may have been cancelled during its inter-piece wait.
+        // Restore the option now even if the caller retains the read half.
+        self.socket = None;
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
@@ -466,5 +511,200 @@ mod tests {
         let mut got = Vec::new();
         far.read_to_end(&mut got).await.unwrap();
         assert_eq!(records_of(&got).len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn partial_pending_writes_finish_each_piece_before_starting_the_wait() {
+        #[derive(Default)]
+        struct Partial {
+            data: Vec<u8>,
+            flushed: Vec<(usize, tokio::time::Instant)>,
+            yield_next: bool,
+        }
+        impl AsyncWrite for Partial {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                if self.yield_next {
+                    self.yield_next = false;
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                let n = buf.len().min(3);
+                self.data.extend_from_slice(&buf[..n]);
+                self.yield_next = true;
+                Poll::Ready(Ok(n))
+            }
+            fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                let n = self.data.len();
+                self.flushed.push((n, tokio::time::Instant::now()));
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        let hello = client_hello("example.com");
+        let mut stream = FragmentStream::new(Partial::default(), segments(FALLBACK_DELAY));
+        stream.write_all(&hello).await.unwrap();
+        assert_eq!(stream.inner.data, hello);
+        assert_eq!(stream.inner.flushed.len(), 2);
+        let [(first, sent), (last, finished)] = stream.inner.flushed[..] else {
+            unreachable!()
+        };
+        assert!(first > 0 && first < last);
+        assert_eq!(last, hello.len());
+        assert_eq!(finished - sent, FALLBACK_DELAY);
+    }
+
+    async fn tcp_pair() -> (tokio::net::TcpStream, tokio::net::TcpStream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (near, far) = tokio::join!(
+            tokio::net::TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept(),
+        );
+        (near.unwrap(), far.unwrap().0)
+    }
+
+    #[tokio::test]
+    async fn only_bare_boxed_tcp_exposes_the_ack_socket() {
+        use crate::adapter::AnyStream;
+
+        fn accepts_borrowed_proxy(_: &mut dyn crate::adapter::ProxyStream) {}
+        let (mut near, _far) = tokio::io::duplex(16);
+        // The downcast capability must not add a 'static requirement to the
+        // existing blanket ProxyStream implementation for borrowed transports.
+        accepts_borrowed_proxy(&mut &mut near);
+
+        let (near, _far) = tcp_pair().await;
+        let bare: AnyStream = Box::new(near);
+        assert!(bare.as_ref().direct_tcp().is_some());
+        // Exactly the opaque I/O boundary used by DetourDialer::stream,
+        // including a detour whose handler returns a direct TCP stream.
+        let detour = crate::adapter::without_direct_tcp(bare);
+        assert!(detour.as_ref().direct_tcp().is_none());
+        assert!(FragmentStream::from_proxy(detour, segments(FALLBACK_DELAY))
+            .socket
+            .is_none());
+
+        let (near, _far) = tcp_pair().await;
+        assert!(FragmentStream::from_proxy(Box::new(near), RECORDS)
+            .socket
+            .is_none());
+
+        let stats = crate::app::stat_manager::StatManager::default();
+        let (near, _far) = tcp_pair().await;
+        let metered = stats.stat_stream(Box::new(near), Default::default());
+        assert!(metered.as_ref().direct_tcp().is_some());
+        let tunnel = crate::adapter::without_direct_tcp(metered);
+        assert!(tunnel.as_ref().direct_tcp().is_none());
+        let metered_tunnel = stats.stat_stream(tunnel, Default::default());
+        assert!(metered_tunnel.as_ref().direct_tcp().is_none());
+
+        let (near, _far) = tcp_pair().await;
+        let inbound = stats.stat_inbound_stream(Box::new(near), Default::default());
+        assert!(inbound.as_ref().direct_tcp().is_none());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    #[tokio::test]
+    async fn loopback_fragments_wait_and_restore_nodelay_on_completion_and_drop() {
+        let (near, mut far) = tcp_pair().await;
+        near.set_nodelay(false).unwrap();
+        let observer = socket2::SockRef::from(&near).try_clone().unwrap();
+        let mut stream =
+            FragmentStream::from_proxy(Box::new(near), segments(Duration::from_millis(80)));
+        // Some supported-platform environments expose only an older or
+        // unavailable query; the empty socket may then fall back, never report
+        // outstanding data. The wait/restoration assertions cover either path.
+        let initial_ack = stream.socket.as_ref().unwrap().acknowledged();
+        eprintln!(
+            "native TCP ACK query on {}: {initial_ack:?}",
+            std::env::consts::OS
+        );
+        assert_ne!(initial_ack, Some(false));
+        let hello = client_hello("www.example.com");
+        let start = tokio::time::Instant::now();
+        // A single poll sends/flushed the first piece, then waits for ACK/fallback.
+        assert!(futures::poll!(Box::pin(stream.write_all(&hello))).is_pending());
+        assert!(observer.nodelay().unwrap());
+        let mut received = vec![0; hello.len()];
+        let n = tokio::time::timeout(Duration::from_secs(1), far.read(&mut received))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            n > 0 && n < hello.len(),
+            "only the first piece may be on the wire"
+        );
+        // Finish the same logical write after its first poll was cancelled.
+        stream.write_all(&hello).await.unwrap();
+        assert!(start.elapsed() >= Duration::from_millis(20));
+        assert!(!observer.nodelay().unwrap());
+        eprintln!("TCP_NODELAY: false before fragments, true during wait, false after completion");
+        far.read_exact(&mut received[n..]).await.unwrap();
+        assert_eq!(received, hello);
+        assert!(
+            stream.socket.is_none(),
+            "the duplicate is released after fragmentation"
+        );
+
+        for previous in [false, true] {
+            let (near, _far) = tcp_pair().await;
+            near.set_nodelay(previous).unwrap();
+            let observer = socket2::SockRef::from(&near).try_clone().unwrap();
+            let mut stream = FragmentStream::from_proxy(Box::new(near), segments(FALLBACK_DELAY));
+            assert!(futures::poll!(Box::pin(stream.write_all(&hello))).is_pending());
+            assert!(observer.nodelay().unwrap());
+            drop(stream);
+            assert_eq!(observer.nodelay().unwrap(), previous);
+        }
+
+        let (near, _far) = tcp_pair().await;
+        near.set_nodelay(false).unwrap();
+        let observer = socket2::SockRef::from(&near).try_clone().unwrap();
+        let mut stream = FragmentStream::from_proxy(Box::new(near), segments(FALLBACK_DELAY));
+        assert!(futures::poll!(Box::pin(stream.write_all(&hello))).is_pending());
+        assert!(observer.nodelay().unwrap());
+        stream.shutdown().await.unwrap();
+        assert!(!observer.nodelay().unwrap());
+        assert!(stream.socket.is_none());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    #[tokio::test]
+    async fn write_error_restores_nodelay_even_when_fragment_stream_is_retained() {
+        struct Fails;
+        impl AsyncWrite for Fails {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                _: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        let (near, _far) = tcp_pair().await;
+        near.set_nodelay(false).unwrap();
+        let mut stream = FragmentStream::new(Fails, segments(FALLBACK_DELAY));
+        stream.socket = TcpSocket::of(&near);
+        assert_eq!(
+            stream
+                .write_all(&client_hello("example.com"))
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert!(!near.nodelay().unwrap());
+        assert!(stream.socket.is_none());
     }
 }

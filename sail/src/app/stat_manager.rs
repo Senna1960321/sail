@@ -965,6 +965,16 @@ pub struct Stream {
 }
 
 impl Stream {
+    /// Metering forwards bytes without buffering or encoding them. Only the
+    /// outbound side exposes a direct socket, and never through a tunnel.
+    pub(crate) fn direct_tcp(&self) -> Option<&tokio::net::TcpStream> {
+        if self.client {
+            None
+        } else {
+            self.inner.as_ref().direct_tcp()
+        }
+    }
+
     fn new(inner: AnyStream, accounts: Accounts, client: bool) -> Self {
         Stream {
             inner,

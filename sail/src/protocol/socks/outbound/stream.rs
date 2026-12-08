@@ -57,7 +57,8 @@ impl OutboundStreamHandler for Handler {
             }
         }
         tokio::io::AsyncWriteExt::flush(&mut buffered).await?;
-        Ok(buffered.into_inner())
+        // Do not expose the proxy carrier as a directly dialed destination.
+        Ok(without_direct_tcp(buffered.into_inner()))
     }
 }
 
