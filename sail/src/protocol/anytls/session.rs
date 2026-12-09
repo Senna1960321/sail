@@ -68,9 +68,9 @@ enum Role {
 struct Proto {
     role: Role,
     peer_version: AtomicU8,
-    /// Bumped by every `SYNACK`, so that a pending timeout can tell whether
-    /// one has come since it was armed.
-    synack_generation: AtomicU64,
+    /// The latest client OPEN awaiting a SYNACK, registered before publishing
+    /// its bytes; 0 after an ACK or a timeout claim. Later opens replace it.
+    synack_pending: AtomicU32,
     /// The stream whose `SYNACK` did not come in time, which closed the
     /// session: 0 for none.
     synack_missed: AtomicU32,
@@ -96,7 +96,7 @@ impl Proto {
         Arc::new(Proto {
             role,
             peer_version: AtomicU8::new(0),
-            synack_generation: AtomicU64::new(0),
+            synack_pending: AtomicU32::new(0),
             synack_missed: AtomicU32::new(0),
             created_at: Instant::now(),
             last_recv_ms: AtomicU64::new(0),
@@ -168,6 +168,15 @@ impl Proto {
         Duration::from_millis(now_ms.saturating_sub(last_ms))
     }
 
+    /// A newer open or any SYNACK cancels the prior watch. Stream IDs are
+    /// monotonic and never reused, so only the current unanswered open can
+    /// claim its timeout, even if cancellation raced the preceding checks.
+    fn claim_synack_timeout(&self, id: u32) -> bool {
+        self.synack_pending
+            .compare_exchange(id, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
     fn probe_timeout(&self) -> Duration {
         let srtt_us = self.srtt_us.load(Ordering::Acquire);
         if srtt_us == 0 {
@@ -220,6 +229,12 @@ impl Codec for AnyTls {
         }
         frame::put(&mut unit, CMD_SYN, id, &[]);
         frame::put(&mut unit, CMD_PSH, id, first);
+        if matches!(self.0.role, Role::Client { .. }) {
+            // Called under the core state lock after admission succeeds, but
+            // before OPEN is queued or its writer is woken. A fast SYNACK must
+            // be able to cancel this watch even before its timer is installed.
+            self.0.synack_pending.store(id, Ordering::Release);
+        }
         unit.freeze()
     }
 
@@ -434,7 +449,7 @@ impl Decoder for AnyTlsDecoder {
                     // A `SYNACK` is the server's to send: a server reads
                     // one and drops it.
                     if header.cmd == CMD_SYNACK && matches!(self.proto.role, Role::Client { .. }) {
-                        self.proto.synack_generation.fetch_add(1, Ordering::AcqRel);
+                        self.proto.synack_pending.store(0, Ordering::Release);
                     }
                     buf.advance(HEADER_LEN);
                     self.proto.record_recv();
@@ -671,11 +686,6 @@ impl Session {
     /// slow target dials. Stream `id`, which waits for it, hears that it
     /// was why (`Stream::synack_missed`).
     fn watch_synack(self: &Arc<Self>, id: u32, probe: Option<(u64, Duration)>) {
-        let generation = self
-            .proto
-            .synack_generation
-            .fetch_add(1, Ordering::AcqRel)
-            .wrapping_add(1);
         let session = Arc::downgrade(self);
         crate::runtime::scope::spawn("anytls synack watch", async move {
             let remaining = match probe {
@@ -684,18 +694,18 @@ impl Session {
                     let Some(live) = session.upgrade() else {
                         return;
                     };
-                    if live.is_closed()
-                        || live.proto.synack_generation.load(Ordering::Acquire) != generation
-                    {
+                    if live.is_closed() || live.proto.synack_pending.load(Ordering::Acquire) != id {
                         return;
                     }
                     if live.proto.recv_generation.load(Ordering::Acquire) == gen_before {
-                        debug!(
-                            "anytls reused session got no peer frame within {:?}, closing it",
-                            probe_timeout
-                        );
-                        live.proto.synack_missed.store(id, Ordering::Release);
-                        live.close();
+                        if live.proto.claim_synack_timeout(id) {
+                            debug!(
+                                "anytls reused session got no peer frame within {:?}, closing it",
+                                probe_timeout
+                            );
+                            live.proto.synack_missed.store(id, Ordering::Release);
+                            live.close();
+                        }
                         return;
                     }
                     drop(live);
@@ -705,8 +715,7 @@ impl Session {
             };
             tokio::time::sleep(remaining).await;
             if let Some(live) = session.upgrade() {
-                let current = live.proto.synack_generation.load(Ordering::Acquire);
-                if current == generation && !live.is_closed() {
+                if !live.is_closed() && live.proto.claim_synack_timeout(id) {
                     debug!("anytls session got no SYNACK in time, closing it");
                     live.proto.synack_missed.store(id, Ordering::Release);
                     live.close();
@@ -1224,6 +1233,103 @@ mod tests {
             assert!(buf[..1000].iter().all(|b| *b == 0));
             assert!(buf[2000..3000].iter().all(|b| *b == 2));
         });
+    }
+
+    // Exercise the valid internal ordering where the writer/reader tasks run
+    // after OPEN is queued but before its caller installs the SYNACK watch.
+    // The peer is represented by the normal decoder; no socket is involved.
+    #[tokio::test(start_paused = true)]
+    async fn early_synack_before_watch_keeps_reused_session_open() {
+        let (local, _peer) = tokio::io::duplex(64 * 1024);
+        let session = Session::client(Box::new(local), cell(), Tuning::default(), "early ack");
+        session.proto.peer_version.store(2, Ordering::Release);
+        let _first = session.core.open_with(b"first").await.unwrap();
+        let second = session.core.open_with(b"second").await.unwrap();
+        receive_control(&session, CMD_SYNACK, second.id());
+        session.watch_synack(second.id(), None);
+        advance_watch(SYNACK_TIMEOUT).await;
+        assert!(
+            !session.is_closed(),
+            "an ACK received before watch registration must keep the session alive"
+        );
+    }
+
+    fn receive_control(session: &Session, command: u8, id: u32) {
+        let mut decoder = AnyTls(session.proto.clone()).decoder(false);
+        events(decoder.as_mut(), &frame::encode(command, id, &[])).unwrap();
+    }
+
+    async fn advance_watch(by: Duration) {
+        tokio::task::yield_now().await;
+        tokio::time::advance(by).await;
+        tokio::task::yield_now().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn later_open_supersedes_old_watch_and_keeps_its_own_deadline() {
+        let (local, _peer) = tokio::io::duplex(64 * 1024);
+        let session = Session::client(Box::new(local), cell(), Tuning::default(), "new open");
+        session.proto.peer_version.store(2, Ordering::Release);
+        let _first = session.open_stream(b"first").await.unwrap();
+        let _second = session.open_stream(b"second").await.unwrap();
+        advance_watch(Duration::from_secs(1)).await;
+        let third = session.open_stream(b"third").await.unwrap();
+        advance_watch(Duration::from_secs(2)).await;
+        assert!(!session.is_closed(), "the older watch must be cancelled");
+        advance_watch(Duration::from_millis(999)).await;
+        assert!(!session.is_closed());
+        advance_watch(Duration::from_millis(1)).await;
+        assert!(
+            session.is_closed(),
+            "the latest unanswered open still times out"
+        );
+        assert!(third.synack_missed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_opens_keep_order_when_watchers_install_in_reverse() {
+        let (local, _peer) = tokio::io::duplex(64 * 1024);
+        let session = Session::client(Box::new(local), cell(), Tuning::default(), "concurrent");
+        let _first = session.core.open_with(b"first").await.unwrap();
+        let second = session.core.open_with(b"second").await.unwrap();
+        let third = session.core.open_with(b"third").await.unwrap();
+        // A caller paused after queueing resumes after the later caller has
+        // installed its timer. Installing the old timer cannot replace it.
+        session.watch_synack(third.id(), None);
+        session.watch_synack(second.id(), None);
+        advance_watch(SYNACK_TIMEOUT).await;
+        assert!(session.is_closed());
+        assert_eq!(
+            session.proto.synack_missed.load(Ordering::Acquire),
+            third.id()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_probe_keeps_fast_deadline_and_allows_a_live_peer_full_synack_time() {
+        for responds in [false, true] {
+            let (local, _peer) = tokio::io::duplex(64 * 1024);
+            let session = Session::client(Box::new(local), cell(), Tuning::default(), "probe");
+            let _first = session.core.open_with(b"first").await.unwrap();
+            let second = session.core.open_with(b"second").await.unwrap();
+            let before = session.proto.recv_generation.load(Ordering::Acquire);
+            session.watch_synack(second.id(), Some((before, MIN_PROBE_TIMEOUT)));
+            if responds {
+                receive_control(&session, CMD_HEART_RESPONSE, 0);
+            }
+            advance_watch(MIN_PROBE_TIMEOUT).await;
+            assert_eq!(session.is_closed(), !responds);
+            if responds {
+                advance_watch(SYNACK_TIMEOUT - MIN_PROBE_TIMEOUT - Duration::from_millis(1)).await;
+                assert!(!session.is_closed());
+                advance_watch(Duration::from_millis(1)).await;
+                assert!(session.is_closed());
+            }
+            assert_eq!(
+                session.proto.synack_missed.load(Ordering::Acquire),
+                second.id()
+            );
+        }
     }
 
     #[test]
