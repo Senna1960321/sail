@@ -60,7 +60,7 @@ pub(super) async fn fold(
         let (was_stream, produced) = match carried {
             AnyBaseInboundTransport::Stream(stream, sess) => {
                 let handler = actor.stream().map_err(attributed)?;
-                let handled = handler.handle(sess, stream);
+                let handled = handler.handle(*sess, stream);
                 (
                     true,
                     run(handled, handshake_timeout).await.map_err(attributed)?,
@@ -80,7 +80,9 @@ pub(super) async fn fold(
         };
 
         carried = match produced {
-            InboundTransport::Stream(stream, sess) => AnyBaseInboundTransport::Stream(stream, sess),
+            InboundTransport::Stream(stream, sess) => {
+                AnyBaseInboundTransport::Stream(stream, Box::new(sess))
+            }
             InboundTransport::Datagram(socket, sess) => {
                 if was_stream {
                     // A stream that has become a datagram is the end of the
@@ -101,10 +103,11 @@ pub(super) async fn fold(
                         );
                     }
                     return Ok(Folded::Done(AnyBaseInboundTransport::Datagram(
-                        socket, sess,
+                        socket,
+                        sess.map(Box::new),
                     )));
                 }
-                AnyBaseInboundTransport::Datagram(socket, sess)
+                AnyBaseInboundTransport::Datagram(socket, sess.map(Box::new))
             }
             InboundTransport::Incoming(incoming) => {
                 return Ok(Folded::Incoming(incoming, index + 1))

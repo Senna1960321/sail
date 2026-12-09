@@ -21,7 +21,7 @@ use super::super::padding::PaddingScheme;
 use super::super::session::{read_auth_padding, Session, Stream, AUTH_HASH_LEN, MAX_STREAMS};
 
 /// Streams handshaken and waiting for the listener to take them.
-const INCOMING_QUEUE: usize = 64;
+const INCOMING_QUEUE: usize = 16;
 
 pub struct Handler {
     /// Users by the SHA-256 of their password, with their names.
@@ -178,7 +178,10 @@ async fn accept(
     sess.stream_id = Some(StreamId::U64(sid as u64));
     sess.destination = destination;
     let _ = tx
-        .send(AnyBaseInboundTransport::Stream(Box::new(stream), sess))
+        .send(AnyBaseInboundTransport::Stream(
+            Box::new(stream),
+            Box::new(sess),
+        ))
         .await;
 }
 

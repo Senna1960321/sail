@@ -228,8 +228,8 @@ mod tests {
         };
 
         let incoming = futures::stream::iter(vec![
-            AnyBaseInboundTransport::Stream(Box::new(stream1), sess1),
-            AnyBaseInboundTransport::Stream(Box::new(stream2), sess2),
+            AnyBaseInboundTransport::Stream(Box::new(stream1), Box::new(sess1)),
+            AnyBaseInboundTransport::Stream(Box::new(stream2), Box::new(sess2)),
         ]);
         let mut incoming = Incoming::new(
             Box::new(incoming),
@@ -290,10 +290,10 @@ mod tests {
         let (s1, _) = duplex(64);
         tx2.send(AnyBaseInboundTransport::Stream(
             Box::new(s1),
-            Session {
+            Box::new(Session {
                 stream_id: Some(StreamId::U64(3)),
                 ..Default::default()
-            },
+            }),
         ))
         .unwrap();
         assert!(authed.next().await.is_some());
@@ -303,10 +303,10 @@ mod tests {
             let (s2, _) = duplex(64);
             tx2.send(AnyBaseInboundTransport::Stream(
                 Box::new(s2),
-                Session {
+                Box::new(Session {
                     stream_id: Some(StreamId::U64(4)),
                     ..Default::default()
-                },
+                }),
             ))
             .unwrap();
             tx2

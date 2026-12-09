@@ -101,6 +101,9 @@ pub(super) struct Inner {
     /// routes, DNS): the instance's, so that a subscription made before a
     /// run, or polled late, misses none of it.
     events: crate::control::events::EventHub,
+    /// Lock-free handle to the running instance's memory admission state,
+    /// populated when the run enters `Running` and cleared on teardown.
+    pub(super) admission: arc_swap::ArcSwapOption<crate::app::inbound::admission::Admission>,
     me: Weak<Inner>,
 }
 
@@ -208,6 +211,7 @@ impl Instance {
                 connection_records.unwrap_or(crate::control::events::RECORD_CAPACITY),
                 lossless_records,
             ),
+            admission: arc_swap::ArcSwapOption::empty(),
             me: me.clone(),
         });
         inner.events.set_record_interval(record_interval);
@@ -701,12 +705,14 @@ impl Inner {
             life.started_at = Some(SystemTime::now());
         }
         life.scope = Some(manager.env.scope.clone());
+        self.admission.store(manager.env.admission.clone());
         life.manager = Some(manager);
         self.publish(&life);
     }
 
     fn finished(&self, result: std::thread::Result<Result<(), crate::Error>>) {
         let mut life = lock(&self.life);
+        self.admission.store(None);
         life.manager = None;
         life.env = None;
         // Before the state is told: one who waits to dial sees no dialer,
@@ -1342,5 +1348,40 @@ mod internal_udp_policy_tests {
             .is_empty());
         first.stop().await.unwrap();
         second.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn admission_level_is_normal_when_idle_and_reads_live_state_when_running() {
+        let instance = Instance::new(
+            Options::new()
+                .settings_json(r#"{"profile":"server","set":["inbound.memory_reserve=1"]}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            instance.admission_level(),
+            super::super::AdmissionLevel::Normal
+        );
+        assert_eq!(instance.admission_free_bytes(), None);
+
+        instance.start(Config::Json("{}".into())).await.unwrap();
+        let level = instance.admission_level();
+        assert!(matches!(
+            level,
+            super::super::AdmissionLevel::Normal
+                | super::super::AdmissionLevel::Pressure
+                | super::super::AdmissionLevel::Hard
+        ));
+        #[cfg(target_os = "linux")]
+        assert!(
+            instance.admission_free_bytes().is_some(),
+            "Linux instance with memory_reserve enabled must report cached free bytes"
+        );
+        instance.stop().await.unwrap();
+        assert_eq!(
+            instance.admission_level(),
+            super::super::AdmissionLevel::Normal
+        );
+        assert_eq!(instance.admission_free_bytes(), None);
     }
 }

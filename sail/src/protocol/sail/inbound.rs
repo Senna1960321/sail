@@ -310,7 +310,7 @@ async fn accept(
     let _ = tx
         .send(AnyBaseInboundTransport::Stream(
             Box::new(ReplyStream::new(stream, reply)),
-            sess,
+            Box::new(sess),
         ))
         .await;
 }

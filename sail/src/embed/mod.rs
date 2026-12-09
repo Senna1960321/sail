@@ -867,6 +867,28 @@ impl Instance {
         Ok(self.manager()?.admission())
     }
 
+    /// Current admission pressure level, read in O(1) without locking or
+    /// per-call syscalls (refreshed at most every 250 ms via atomic CAS).
+    /// Returns [`AdmissionLevel::Normal`] when the instance is not running or
+    /// memory admission is disabled.
+    pub fn admission_level(&self) -> AdmissionLevel {
+        self.inner()
+            .admission
+            .load()
+            .as_deref()
+            .map_or(AdmissionLevel::Normal, |a| a.level())
+    }
+
+    /// Free memory in bytes as last observed by admission, if the instance is
+    /// running with memory admission enabled and a sample has been read.
+    pub fn admission_free_bytes(&self) -> Option<u64> {
+        self.inner()
+            .admission
+            .load()
+            .as_deref()
+            .and_then(|a| a.free_bytes())
+    }
+
     /// The panics of tasks the instance went on after, in this run.
     pub fn faults(&self) -> Result<u64, Error> {
         Ok(self.manager()?.env.scope.faults())

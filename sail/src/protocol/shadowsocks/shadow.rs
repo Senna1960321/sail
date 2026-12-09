@@ -19,14 +19,21 @@ use crate::common::{
 
 use super::crypto::{hkdf_sha1, kdf, ShadowsocksNonceSequence};
 
-/// Ciphertext requested from the inner stream per read, so one syscall can
-/// carry several chunks.
-const READ_AHEAD: usize = 64 * 1024;
-/// Plaintext sealed per write call; it is split into spec-sized chunks and
-/// written out together.
-const MAX_WRITE: usize = 64 * 1024;
+/// Initial ciphertext requested from the inner stream; grows up to
+/// `READ_AHEAD_MAX` on full reads and resets when idle.
+const READ_AHEAD_MIN: usize = 4 * 1024;
+/// Maximum ciphertext requested from the inner stream per read, so one syscall
+/// can carry several chunks under sustained throughput.
+const READ_AHEAD_MAX: usize = 64 * 1024;
+/// Compact a large read buffer on `Pending` when only a small partial chunk is
+/// buffered, releasing the 64 KiB backing allocation.
+const READ_COMPACT_LEN: usize = 4 * 1024;
+const READ_COMPACT_CAP: usize = 32 * 1024;
 /// 0x3fff is the mandatory maximum payload size in ss spec.
 const MAX_CHUNK: usize = 0x3fff;
+/// Plaintext sealed per write call (3 full chunks = 49,149 B; <= 49,283 B
+/// including AEAD overhead and salt so `write_buf` stays inside a 64 KiB slot).
+const MAX_WRITE: usize = 3 * MAX_CHUNK;
 
 // What the next ciphertext read is waiting for.
 enum ReadState {
@@ -49,6 +56,8 @@ pub struct ShadowedStream<T> {
     dec: Option<AeadDecryptor<ShadowsocksNonceSequence>>,
     // Ciphertext read from the inner stream but not yet decrypted.
     read_buf: BytesMut,
+    // Adaptive read-ahead target (`READ_AHEAD_MIN..=READ_AHEAD_MAX`).
+    read_ahead: usize,
     // Decrypted payload not yet handed to the caller.
     plain: BytesMut,
     write_buf: BytesMut,
@@ -101,6 +110,7 @@ impl<T> ShadowedStream<T> {
             dec: None,
 
             read_buf: BytesMut::new(),
+            read_ahead: READ_AHEAD_MIN,
             plain: BytesMut::new(),
             write_buf: BytesMut::new(),
 
@@ -125,18 +135,28 @@ where
     // the inner stream has ready in the same reads.
     fn poll_fill(&mut self, cx: &mut Context, need: usize) -> Poll<io::Result<()>> {
         while self.read_buf.len() < need {
-            self.read_buf
-                .reserve((need - self.read_buf.len()).max(READ_AHEAD));
-            let mut buf = ReadBuf::uninit(self.read_buf.spare_capacity_mut());
+            let want = (need - self.read_buf.len()).max(self.read_ahead);
+            self.read_buf.reserve(want);
+            let spare = self.read_buf.spare_capacity_mut();
+            let cap = spare.len().min(want);
+            let mut buf = ReadBuf::uninit(&mut spare[..cap]);
             let ptr = buf.filled().as_ptr();
             match Pin::new(&mut self.inner).poll_read(cx, &mut buf) {
                 Poll::Ready(Ok(())) => (),
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Pending => {
-                    // Don't keep read-ahead memory around while the
-                    // connection is idle.
+                    // Don't keep large read-ahead memory around while the
+                    // connection is idle or only holds a small partial chunk.
                     if self.read_buf.is_empty() {
                         self.read_buf = BytesMut::new();
+                        self.read_ahead = READ_AHEAD_MIN;
+                    } else if self.read_buf.len() < READ_COMPACT_LEN
+                        && self.read_buf.capacity() >= READ_COMPACT_CAP
+                    {
+                        let mut compact = BytesMut::with_capacity(self.read_buf.len());
+                        compact.extend_from_slice(&self.read_buf);
+                        self.read_buf = compact;
+                        self.read_ahead = READ_AHEAD_MIN;
                     }
                     return Poll::Pending;
                 }
@@ -148,6 +168,11 @@ where
             }
             // SAFETY: the inner reader initialized `n` bytes of spare capacity.
             unsafe { self.read_buf.set_len(self.read_buf.len() + n) };
+            if n == cap {
+                self.read_ahead = (self.read_ahead * 2).min(READ_AHEAD_MAX);
+            } else if n < self.read_ahead / 4 {
+                self.read_ahead = (self.read_ahead / 2).max(READ_AHEAD_MIN);
+            }
         }
         Poll::Ready(Ok(()))
     }
@@ -592,5 +617,49 @@ mod tests {
             let err = reader.read(&mut out).await.unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         }
+    }
+
+    #[tokio::test]
+    async fn write_buf_stays_within_64k_and_partial_read_compacts_on_pending() {
+        let pw = random_test_password();
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let mut writer = ShadowedStream::new(client_io, "aes-256-gcm", &pw, None).unwrap();
+        let mut reader = ShadowedStream::new(server_io, "aes-256-gcm", &pw, None).unwrap();
+
+        // Single large write seals at most MAX_WRITE so the sealed frame + salt stays < 64 KiB.
+        let payload = vec![0x42u8; 128 * 1024];
+        let written = writer.write(&payload).await.unwrap();
+        assert_eq!(written, MAX_WRITE);
+        assert!(
+            writer.write_buf.capacity() <= 64 * 1024,
+            "write_buf exceeded 64 KiB slot: {}",
+            writer.write_buf.capacity()
+        );
+        writer.flush().await.unwrap();
+        assert_eq!(writer.write_buf.capacity(), 0);
+
+        let mut out = vec![0u8; written];
+        reader.read_exact(&mut out).await.unwrap();
+        assert_eq!(out, payload[..written]);
+
+        // Simulate a 64 KiB read buffer holding only a 2-byte partial header when inner returns Pending.
+        reader.read_buf = BytesMut::with_capacity(READ_AHEAD_MAX);
+        reader.read_buf.extend_from_slice(&[0x01, 0x02]);
+        reader.read_ahead = READ_AHEAD_MAX;
+
+        let mut dst = [0u8; 16];
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut read_buf = ReadBuf::new(&mut dst);
+        assert!(Pin::new(&mut reader)
+            .poll_read(&mut cx, &mut read_buf)
+            .is_pending());
+        assert!(
+            reader.read_buf.capacity() < READ_COMPACT_CAP,
+            "partial read_buf must compact on Pending instead of pinning 64 KiB (cap={})",
+            reader.read_buf.capacity()
+        );
+        assert_eq!(reader.read_buf.as_ref(), &[0x01, 0x02]);
+        assert_eq!(reader.read_ahead, READ_AHEAD_MIN);
     }
 }

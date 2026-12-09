@@ -113,7 +113,7 @@ async fn handle_conn(
             ..Default::default()
         };
         Some((
-            AnyBaseInboundTransport::Stream(Box::new(QuicStream::new(send, recv)), sess),
+            AnyBaseInboundTransport::Stream(Box::new(QuicStream::new(send, recv)), Box::new(sess)),
             conn,
         ))
     });

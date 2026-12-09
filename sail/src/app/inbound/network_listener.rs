@@ -131,77 +131,85 @@ async fn handle_inbound_datagram_inner(
     }
 }
 
+async fn serve_incoming(
+    mut incoming: AnyIncomingTransport,
+    handler: AnyInboundHandler,
+    dispatcher: Arc<Dispatcher>,
+    nat_manager: Arc<NatManager>,
+) {
+    while let Some(transport) = incoming.next().await {
+        match transport {
+            BaseInboundTransport::Stream(stream, mut sess) => {
+                sess.inbound_tag = handler.tag().clone();
+                let span = sess.span();
+                crate::runtime::scope::spawn(
+                    "inbound stream",
+                    super::magic::serve_stream(
+                        *sess,
+                        stream,
+                        handler.tag().clone(),
+                        dispatcher.clone(),
+                        nat_manager.clone(),
+                    )
+                    .instrument(span),
+                );
+            }
+            BaseInboundTransport::Datagram(socket, sess) => {
+                crate::runtime::scope::spawn(
+                    "inbound datagram",
+                    handle_inbound_datagram(
+                        handler.tag().clone(),
+                        socket,
+                        sess.map(|s| *s),
+                        nat_manager.clone(),
+                        TaskClass::Contained,
+                    ),
+                );
+            }
+            _ => (),
+        }
+    }
+}
+
 // Handle an inbound transport.
 /// `lives`: how long a datagram transport lives (`handle_inbound_datagram`).
-async fn handle_inbound_transport(
+fn handle_inbound_transport(
     transport: AnyInboundTransport,
     handler: AnyInboundHandler,
     dispatcher: Arc<Dispatcher>,
     nat_manager: Arc<NatManager>,
     lives: TaskClass,
-) {
+) -> futures::future::BoxFuture<'static, ()> {
     match transport {
         // A reliable transport.
         InboundTransport::Stream(stream, sess) => {
             let span = sess.span();
-            super::magic::serve_stream(
-                sess,
-                stream,
-                handler.tag().clone(),
-                dispatcher,
-                nat_manager,
+            Box::pin(
+                super::magic::serve_stream(
+                    sess,
+                    stream,
+                    handler.tag().clone(),
+                    dispatcher,
+                    nat_manager,
+                )
+                .instrument(span),
             )
-            .instrument(span)
-            .await;
         }
         // An unreliable transport.
         InboundTransport::Datagram(socket, sess) => {
             let span = sess.as_ref().map(|x| x.span());
-            if let Some(span) = span {
-                handle_inbound_datagram(handler.tag().clone(), socket, sess, nat_manager, lives)
-                    .instrument(span)
-                    .await;
-            } else {
-                handle_inbound_datagram(handler.tag().clone(), socket, sess, nat_manager, lives)
-                    .await;
+            let fut =
+                handle_inbound_datagram(handler.tag().clone(), socket, sess, nat_manager, lives);
+            match span {
+                Some(span) => Box::pin(fut.instrument(span)),
+                None => Box::pin(fut),
             }
         }
         // A multiplexed transport.
-        InboundTransport::Incoming(mut incoming) => {
-            while let Some(transport) = incoming.next().await {
-                match transport {
-                    BaseInboundTransport::Stream(stream, mut sess) => {
-                        sess.inbound_tag = handler.tag().clone();
-                        let span = sess.span();
-                        crate::runtime::scope::spawn(
-                            "inbound stream",
-                            super::magic::serve_stream(
-                                sess,
-                                stream,
-                                handler.tag().clone(),
-                                dispatcher.clone(),
-                                nat_manager.clone(),
-                            )
-                            .instrument(span),
-                        );
-                    }
-                    BaseInboundTransport::Datagram(socket, sess) => {
-                        crate::runtime::scope::spawn(
-                            "inbound datagram",
-                            handle_inbound_datagram(
-                                handler.tag().clone(),
-                                socket,
-                                sess,
-                                nat_manager.clone(),
-                                TaskClass::Contained,
-                            ),
-                        );
-                    }
-                    _ => (),
-                }
-            }
+        InboundTransport::Incoming(incoming) => {
+            Box::pin(serve_incoming(incoming, handler, dispatcher, nat_manager))
         }
-        _ => (),
+        InboundTransport::Empty => Box::pin(std::future::ready(())),
     }
 }
 
@@ -217,7 +225,7 @@ pub(crate) async fn serve_submitted(
         BaseInboundTransport::Stream(stream, sess) => {
             let span = sess.span();
             let tag = sess.inbound_tag.clone();
-            super::magic::serve_stream(sess, stream, tag, dispatcher, nat_manager)
+            super::magic::serve_stream(*sess, stream, tag, dispatcher, nat_manager)
                 .instrument(span)
                 .await;
         }
@@ -226,21 +234,25 @@ pub(crate) async fn serve_submitted(
                 .as_ref()
                 .map(|sess| sess.inbound_tag.clone())
                 .unwrap_or_default();
-            handle_inbound_datagram(tag, socket, sess, nat_manager, TaskClass::Contained).await;
+            handle_inbound_datagram(
+                tag,
+                socket,
+                sess.map(|s| *s),
+                nat_manager,
+                TaskClass::Contained,
+            )
+            .await;
         }
         _ => (),
     }
 }
 
-// Handle an accepted inbound TCP stream, which holds `place` among its
-// inbound's handshakes until it is a session or is closed.
-async fn handle_inbound_tcp_stream(
+async fn handshake_tcp_stream(
     stream: TcpStream,
     handler: AnyInboundHandler,
     dispatcher: Arc<Dispatcher>,
-    nat_manager: Arc<NatManager>,
     mut place: super::HandshakePlace,
-) -> io::Result<()> {
+) -> io::Result<(AnyInboundTransport, tracing::Span)> {
     // A connection without addresses has already gone away.
     let source = stream.peer_addr()?;
     let local_addr = stream.local_addr()?;
@@ -260,7 +272,7 @@ async fn handle_inbound_tcp_stream(
             &source, &local_addr
         );
     }
-    async move {
+    let transport = async {
         // Its send buffer grows out of the transfer budget while it is
         // what holds the client back.
         let (base, max) = {
@@ -287,19 +299,39 @@ async fn handle_inbound_tcp_stream(
             InboundTransport::Stream(_, sess) => sess.handshake = Some(place),
             _ => drop(place),
         }
-        handle_inbound_transport(
-            transport,
-            handler,
-            dispatcher,
-            nat_manager,
-            TaskClass::Contained,
-        )
-        .instrument(tracing::Span::current())
-        .await;
-        Ok(())
+        Ok::<_, io::Error>(transport)
     }
+    .instrument(span.clone())
+    .await?;
+    Ok((transport, span))
+}
+
+// Handle an accepted inbound TCP stream, which holds `place` among its
+// inbound's handshakes until it is a session or is closed.
+async fn handle_inbound_tcp_stream(
+    stream: TcpStream,
+    handler: AnyInboundHandler,
+    dispatcher: Arc<Dispatcher>,
+    nat_manager: Arc<NatManager>,
+    place: super::HandshakePlace,
+) -> io::Result<()> {
+    let (transport, span) = Box::pin(handshake_tcp_stream(
+        stream,
+        handler.clone(),
+        dispatcher.clone(),
+        place,
+    ))
+    .await?;
+    handle_inbound_transport(
+        transport,
+        handler,
+        dispatcher,
+        nat_manager,
+        TaskClass::Contained,
+    )
     .instrument(span)
-    .await
+    .await;
+    Ok(())
 }
 
 // Handle inbounds which listen on TCP.
@@ -617,5 +649,42 @@ mod tests {
         let addr = "127.0.0.1:0".parse().unwrap();
         assert!(dont_fragment_set(&udp_listen_socket(&addr, false).unwrap()));
         assert!(!dont_fragment_set(&udp_listen_socket(&addr, true).unwrap()));
+    }
+}
+
+#[cfg(test)]
+mod frame_size_tests {
+    use super::*;
+
+    fn future_size_of_4<A, B, C, D, Fut>(_: fn(A, B, C, D) -> Fut) -> usize {
+        std::mem::size_of::<Fut>()
+    }
+
+    fn future_size_of_5<A, B, C, D, E, Fut>(_: fn(A, B, C, D, E) -> Fut) -> usize {
+        std::mem::size_of::<Fut>()
+    }
+
+    #[test]
+    fn long_lived_inbound_futures_and_base_transport_stay_compact() {
+        let base_transport_size = std::mem::size_of::<AnyBaseInboundTransport>();
+        assert!(
+            base_transport_size <= 64,
+            "AnyBaseInboundTransport grew to {base_transport_size} bytes (must stay <= 64 B so mpsc channel blocks stay <= 2 KiB)"
+        );
+
+        let incoming_size = future_size_of_4(serve_incoming);
+        assert!(
+            incoming_size <= 512,
+            "serve_incoming future grew to {incoming_size} bytes (must stay <= 512 B)"
+        );
+
+        let tcp_stream_size = future_size_of_5(handle_inbound_tcp_stream);
+        eprintln!(
+            "size_of: AnyBaseInboundTransport={base_transport_size}B, serve_incoming={incoming_size}B, handle_inbound_tcp_stream={tcp_stream_size}B"
+        );
+        assert!(
+            tcp_stream_size <= 2048,
+            "handle_inbound_tcp_stream future grew to {tcp_stream_size} bytes (must stay <= 2048 B)"
+        );
     }
 }

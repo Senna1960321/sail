@@ -24,12 +24,12 @@ impl InboundDatagramHandler for Handler {
         .await?
         {
             Folded::Done(AnyBaseInboundTransport::Datagram(socket, sess)) => {
-                Ok(InboundTransport::Datagram(socket, sess))
+                Ok(InboundTransport::Datagram(socket, sess.map(|s| *s)))
             }
             // A datagram actor that hands back a stream: the chain ends there,
             // with the stream, rather than panicking as it used to.
             Folded::Done(AnyBaseInboundTransport::Stream(stream, sess)) => {
-                Ok(InboundTransport::Stream(stream, sess))
+                Ok(InboundTransport::Stream(stream, *sess))
             }
             Folded::Done(AnyBaseInboundTransport::Empty) => {
                 Err(io::Error::other("the chain produced nothing"))

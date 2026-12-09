@@ -732,7 +732,7 @@ impl Sessions {
         let sess = self.session(session, Network::Tcp)?;
         let number = told(&sess);
         self.submit(
-            BaseInboundTransport::Stream(HostStream::new(stream).0, sess),
+            BaseInboundTransport::Stream(HostStream::new(stream).0, Box::new(sess)),
             number,
         )
         .await
@@ -756,7 +756,7 @@ impl Sessions {
         };
         let number = told(&sess);
         self.submit(
-            BaseInboundTransport::Datagram(Box::new(datagram), Some(sess)),
+            BaseInboundTransport::Datagram(Box::new(datagram), Some(Box::new(sess))),
             number,
         )
         .await

@@ -338,7 +338,7 @@ impl Stream for Incoming {
                 }
                 // What tells one tunnel's session from another's.
                 sess.stream_id = Some(StreamId::U64(u64::from(tunnel.id)));
-                AnyBaseInboundTransport::Stream(Box::new(tunnel.stream), sess)
+                AnyBaseInboundTransport::Stream(Box::new(tunnel.stream), Box::new(sess))
             })
         })
     }

@@ -307,9 +307,9 @@ pub trait InboundDatagramSendHalf: Sync + Send + Unpin {
 
 pub enum BaseInboundTransport<S, D> {
     /// The reliable transport.
-    Stream(S, Session),
+    Stream(S, Box<Session>),
     /// The unreliable transport.
-    Datagram(D, Option<Session>),
+    Datagram(D, Option<Box<Session>>),
     /// None.
     Empty,
 }

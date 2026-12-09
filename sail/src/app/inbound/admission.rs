@@ -767,6 +767,18 @@ impl Admission {
         }
     }
 
+    /// The admission level now, refreshed at most every `read_every` (250 ms)
+    /// via atomic CAS so callers on hot paths never pay per-call syscalls.
+    pub(crate) fn level(&self) -> AdmissionLevel {
+        level_of(self.update())
+    }
+
+    /// The free memory in bytes as last observed by admission, if known.
+    pub(crate) fn free_bytes(&self) -> Option<u64> {
+        let free = self.free_read.load(Ordering::Relaxed);
+        (free != u64::MAX).then_some(free)
+    }
+
     /// What it did, since it started.
     pub(crate) fn info(&self) -> AdmissionInfo {
         let free = self.free_read.load(Ordering::Relaxed);

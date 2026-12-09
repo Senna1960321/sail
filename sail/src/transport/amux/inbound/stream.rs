@@ -36,7 +36,7 @@ impl Stream for Incoming {
             ready!(Pin::new(&mut self.acceptor).poll_next(cx)).map(|stream| {
                 let mut sess = self.sess.clone();
                 sess.stream_id = Some(StreamId::U64(stream.id().into()));
-                AnyBaseInboundTransport::Stream(Box::new(stream), sess)
+                AnyBaseInboundTransport::Stream(Box::new(stream), Box::new(sess))
             }),
         )
     }

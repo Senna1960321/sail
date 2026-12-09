@@ -68,7 +68,7 @@ use btls::bn::BigNum;
 use btls::ex_data::Index;
 use btls::hash::MessageDigest;
 use btls::pkey::{Id, PKey, Private};
-use btls::ssl::{Ssl, SslContext, SslContextBuilder, SslMethod, SslVersion};
+use btls::ssl::{Ssl, SslContext, SslContextBuilder, SslMethod, SslMode, SslVersion};
 use btls::x509::{X509Builder, X509NameBuilder, X509};
 use foreign_types::ForeignTypeRef;
 use hkdf::Hkdf;
@@ -290,6 +290,7 @@ impl Handler {
         let certificate = throwaway_certificate(&key)?;
 
         let mut builder = SslContextBuilder::new(SslMethod::tls())?;
+        builder.set_mode(SslMode::RELEASE_BUFFERS);
         builder.set_min_proto_version(Some(SslVersion::TLS1_3))?;
         builder.set_max_proto_version(Some(SslVersion::TLS1_3))?;
         // Each connection narrows this to the handshake server's group.

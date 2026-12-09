@@ -314,3 +314,47 @@ fn quic_is_refused_under_pressure() {
     assert!(a.refuses_quic(ip(1)));
     assert_eq!(a.info().refused_quic, 1);
 }
+
+#[test]
+fn level_and_free_bytes_cache_reads_within_read_every() {
+    let reads = Arc::new(AtomicU64::new(0));
+    let free = Arc::new(AtomicU64::new(200));
+    let reads_cb = reads.clone();
+    let free_cb = free.clone();
+    let a = Admission::with(
+        100,
+        0,
+        Duration::from_secs(3),
+        false,
+        Box::new(move || {
+            reads_cb.fetch_add(1, Ordering::Relaxed);
+            Some(free_cb.load(Ordering::Relaxed))
+        }),
+        Duration::from_secs(60),
+        EventHub::default(),
+    );
+
+    assert_eq!(a.level(), AdmissionLevel::Normal);
+    assert_eq!(a.free_bytes(), Some(200));
+    assert_eq!(reads.load(Ordering::Relaxed), 1);
+
+    // Subsequent hot-path calls within `read_every` hit the atomic cache with zero sampler calls.
+    free.store(10, Ordering::Relaxed);
+    for _ in 0..100 {
+        assert_eq!(a.level(), AdmissionLevel::Normal);
+    }
+    assert_eq!(reads.load(Ordering::Relaxed), 1);
+
+    // With `read_every == 0`, level transitions reflect immediately.
+    let events = EventHub::default();
+    let live = admission(&free, 0, Duration::from_secs(3), false, &events);
+    free.store(200, Ordering::Relaxed);
+    assert_eq!(live.level(), AdmissionLevel::Normal);
+    assert_eq!(live.free_bytes(), Some(200));
+    free.store(80, Ordering::Relaxed);
+    assert_eq!(live.level(), AdmissionLevel::Pressure);
+    assert_eq!(live.free_bytes(), Some(80));
+    free.store(30, Ordering::Relaxed);
+    assert_eq!(live.level(), AdmissionLevel::Hard);
+    assert_eq!(live.free_bytes(), Some(30));
+}

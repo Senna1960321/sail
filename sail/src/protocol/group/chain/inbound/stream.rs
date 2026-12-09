@@ -21,17 +21,17 @@ impl InboundStreamHandler for Handler {
     ) -> io::Result<AnyInboundTransport> {
         tracing::trace!("handling inbound stream");
         match fold(
-            AnyBaseInboundTransport::Stream(stream, sess),
+            AnyBaseInboundTransport::Stream(stream, Box::new(sess)),
             &self.actors,
             None,
         )
         .await?
         {
             Folded::Done(AnyBaseInboundTransport::Stream(stream, sess)) => {
-                Ok(InboundTransport::Stream(stream, sess))
+                Ok(InboundTransport::Stream(stream, *sess))
             }
             Folded::Done(AnyBaseInboundTransport::Datagram(socket, sess)) => {
-                Ok(InboundTransport::Datagram(socket, sess))
+                Ok(InboundTransport::Datagram(socket, sess.map(|s| *s)))
             }
             Folded::Done(AnyBaseInboundTransport::Empty) => {
                 Err(io::Error::other("the chain produced nothing"))

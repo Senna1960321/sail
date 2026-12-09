@@ -166,7 +166,7 @@ impl VisionParser {
             new_vec.extend_from_slice(&self.v_buffer[offset..]);
             self.v_buffer = new_vec;
         } else {
-            self.v_buffer.clear();
+            self.v_buffer = Vec::new();
         }
 
         Ok(to_client)
@@ -707,6 +707,11 @@ mod tests {
         let (out, parser) = round_trip(&writes).await;
         assert_eq!(out, writes.concat());
         assert!(parser.v_vision_done);
+        assert_eq!(
+            parser.v_buffer.capacity(),
+            0,
+            "VisionParser::v_buffer must release heap capacity once vision ends"
+        );
     }
 
     fn tls13_server_hello(cipher: u16) -> Vec<u8> {
@@ -827,5 +832,33 @@ mod tests {
         let (out, parser) = round_trip(&writes).await;
         assert_eq!(out, writes.concat());
         assert!(parser.v_vision_done);
+        assert_eq!(
+            parser.v_buffer.capacity(),
+            0,
+            "VisionParser::v_buffer must release heap capacity once vision ends"
+        );
+    }
+
+    #[test]
+    fn test_vision_parser_releases_buffer_after_padding_direct() {
+        let mut parser = VisionParser::new(UUID);
+        let payload = vec![0xabu8; 16 * 1024];
+        let mut frame = Vec::with_capacity(2 + 21 + payload.len());
+        // VLESS response header (version=0, addons_len=0) followed by Vision PaddingDirect frame.
+        frame.extend_from_slice(&[0u8, 0u8]);
+        frame.extend_from_slice(&UUID);
+        frame.push(COMMAND_PADDING_DIRECT);
+        frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        frame.extend_from_slice(&0u16.to_be_bytes());
+        frame.extend_from_slice(&payload);
+
+        let out = parser.parse(&frame).unwrap();
+        assert_eq!(out, payload);
+        assert!(parser.v_direct_copy_rx);
+        assert_eq!(
+            parser.v_buffer.capacity(),
+            0,
+            "VisionParser::v_buffer must release heap capacity after switching to direct copy"
+        );
     }
 }

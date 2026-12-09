@@ -189,6 +189,25 @@ impl Slot {
     }
 }
 
+/// Minimum collection capacity before shrinking idle hash maps and deques.
+const SHRINK_MIN_CAP: usize = 32;
+
+fn maybe_shrink_map<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>) {
+    let cap = map.capacity();
+    let len = map.len();
+    if cap >= SHRINK_MIN_CAP && len * 4 <= cap {
+        map.shrink_to(len * 2);
+    }
+}
+
+fn maybe_shrink_deque<T>(deque: &mut VecDeque<T>) {
+    let cap = deque.capacity();
+    let len = deque.len();
+    if cap >= SHRINK_MIN_CAP && len * 4 <= cap {
+        deque.shrink_to(len * 2);
+    }
+}
+
 /// Frames waiting for the writer.
 #[derive(Default)]
 struct Out {
@@ -278,6 +297,8 @@ impl DataScheduler {
         self.streams.clear();
         self.active.clear();
         self.queued_bytes = 0;
+        maybe_shrink_map(&mut self.streams);
+        maybe_shrink_deque(&mut self.active);
     }
 
     /// Discards unsent frames of a stream the peer has reset or refused.
@@ -310,6 +331,8 @@ impl DataScheduler {
                 self.streams.insert(id, q);
             }
         }
+        maybe_shrink_map(&mut self.streams);
+        maybe_shrink_deque(&mut self.active);
     }
 
     /// Discards unsent data of a stream being reset locally, and returns
@@ -331,6 +354,8 @@ impl DataScheduler {
             self.queued_bytes -= frame.bytes.len();
         }
         self.active.retain(|&x| x != id);
+        maybe_shrink_map(&mut self.streams);
+        maybe_shrink_deque(&mut self.active);
         !unopened_on_wire
     }
 
@@ -390,6 +415,8 @@ impl DataScheduler {
                 self.streams.insert(id, q);
             }
         }
+        maybe_shrink_map(&mut self.streams);
+        maybe_shrink_deque(&mut self.active);
         taken
     }
 }
@@ -1393,6 +1420,60 @@ impl Drop for Session {
     }
 }
 
+/// Reads into `buf` from `r`, releasing `buf`'s heap allocation after
+/// `idle_after` of inactivity and waiting on a small stack probe so an idle
+/// carrier holds zero read-buffer heap memory without ever passing a 0-byte
+/// buffer to `AsyncRead`. Returns `Ok(false)` on clean EOF.
+async fn read_into<R: AsyncRead + Unpin>(
+    r: &mut R,
+    buf: &mut BytesMut,
+    want: &mut usize,
+    idle_after: Duration,
+) -> io::Result<bool> {
+    loop {
+        if buf.capacity() == 0 {
+            let mut probe = [0u8; 64];
+            return match r.read(&mut probe).await? {
+                0 => Ok(false),
+                n => {
+                    buf.reserve((*want).max(n));
+                    buf.extend_from_slice(&probe[..n]);
+                    Ok(true)
+                }
+            };
+        }
+        buf.reserve(*want);
+        let room = buf.capacity() - buf.len();
+        let read = match buf.is_empty() {
+            // Nothing half read: once nothing has come for a while either,
+            // give the heap buffer back and park on the stack probe. What is
+            // ready is read without a timer.
+            true => match r.read_buf(buf).now_or_never() {
+                Some(read) => read,
+                None => match timeout(idle_after, r.read_buf(buf)).await {
+                    Ok(read) => read,
+                    Err(_) => {
+                        *buf = BytesMut::new();
+                        *want = READ_SMALL;
+                        continue;
+                    }
+                },
+            },
+            false => r.read_buf(buf).await,
+        };
+        return match read? {
+            0 if buf.is_empty() => Ok(false),
+            0 => Err(io::ErrorKind::UnexpectedEof.into()),
+            n => {
+                if n == room {
+                    *want = (*want * 2).min(READ_BUFFER);
+                }
+                Ok(true)
+            }
+        };
+    }
+}
+
 /// Reads the connection until it ends, and does what its frames ask.
 async fn read_loop<R: AsyncRead + Unpin>(shared: &Arc<Shared>, mut r: R) -> io::Result<()> {
     let mut decoder = shared.codec.decoder(shared.server);
@@ -1403,30 +1484,8 @@ async fn read_loop<R: AsyncRead + Unpin>(shared: &Arc<Shared>, mut r: R) -> io::
             shared.apply(event)?;
         }
         shared.wait_for_room().await;
-        buf.reserve(want);
-        let room = buf.capacity() - buf.len();
-        let read = match buf.is_empty() && want > READ_SMALL {
-            // Nothing half read: once nothing has come for a while either,
-            // the wait goes on with a small buffer, the large one given
-            // back. What is ready is read without a timer.
-            true => match r.read_buf(&mut buf).now_or_never() {
-                Some(read) => read,
-                None => match timeout(READ_IDLE_AFTER, r.read_buf(&mut buf)).await {
-                    Ok(read) => read,
-                    Err(_) => {
-                        buf = BytesMut::with_capacity(READ_SMALL);
-                        want = READ_SMALL;
-                        r.read_buf(&mut buf).await
-                    }
-                },
-            },
-            false => r.read_buf(&mut buf).await,
-        };
-        match read? {
-            0 if buf.is_empty() => return Ok(()),
-            0 => return Err(io::ErrorKind::UnexpectedEof.into()),
-            n if n == room => want = (want * 2).min(READ_BUFFER),
-            _ => {}
+        if !read_into(&mut r, &mut buf, &mut want, READ_IDLE_AFTER).await? {
+            return Ok(());
         }
     }
 }
@@ -1530,6 +1589,7 @@ fn take(out: &mut Out, batch: &mut BytesMut, one: bool) -> usize {
         batch.extend_from_slice(frame);
         out.queue.pop_front();
     }
+    maybe_shrink_deque(&mut out.queue);
     taken
 }
 
@@ -1878,8 +1938,10 @@ impl Drop for Stream {
         let Some(mut slot) = state.streams.remove(&self.id) else {
             return;
         };
+        maybe_shrink_map(&mut state.streams);
         if slot.write_blocked {
             state.write_waiters.retain(|&w| w != self.id);
+            maybe_shrink_deque(&mut state.write_waiters);
         }
         shared.counters.stream_closed();
         shared.unpark(&mut slot);
@@ -2001,5 +2063,67 @@ mod counter_tests {
                 client_driver.abort();
                 server_driver.abort();
             });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn read_into_releases_buffer_when_idle_and_resumes_without_false_eof() {
+        let (mut reader, mut writer) = tokio::io::duplex(65536);
+        let mut buf = BytesMut::with_capacity(READ_BUFFER);
+        let mut want = READ_BUFFER;
+        assert!(buf.capacity() >= READ_BUFFER);
+
+        // After READ_IDLE_AFTER (1s) with no data, read_into must release buf's
+        // heap allocation and stay parked on the stack probe without returning EOF.
+        let timed_out = tokio::select! {
+            res = read_into(&mut reader, &mut buf, &mut want, READ_IDLE_AFTER) => {
+                panic!("read_into must not return early or false EOF while idle: {res:?}");
+            }
+            _ = tokio::time::sleep(Duration::from_millis(1500)) => true,
+        };
+        assert!(timed_out);
+        assert_eq!(
+            buf.capacity(),
+            0,
+            "idle read buffer must drop to 0 capacity after READ_IDLE_AFTER"
+        );
+        assert_eq!(want, READ_SMALL);
+
+        // Once traffic resumes, read_into allocates on demand and delivers all bytes.
+        let payload = vec![0x5au8; 5000];
+        let expected = payload.clone();
+        let write_task = tokio::spawn(async move {
+            writer.write_all(&payload).await.unwrap();
+            writer.shutdown().await.unwrap();
+            writer
+        });
+
+        let mut received = Vec::new();
+        while read_into(&mut reader, &mut buf, &mut want, READ_IDLE_AFTER)
+            .await
+            .unwrap()
+        {
+            received.extend_from_slice(&buf);
+            buf.clear();
+        }
+        assert_eq!(received, expected);
+        let _ = write_task.await.unwrap();
+    }
+
+    #[test]
+    fn maybe_shrink_reclaims_peak_capacity() {
+        let mut map = HashMap::new();
+        let mut deque = VecDeque::new();
+        for i in 0..256u32 {
+            map.insert(i, i);
+            deque.push_back(i);
+        }
+        assert!(map.capacity() >= 256);
+        assert!(deque.capacity() >= 256);
+        map.clear();
+        deque.clear();
+        maybe_shrink_map(&mut map);
+        maybe_shrink_deque(&mut deque);
+        assert!(map.capacity() < SHRINK_MIN_CAP);
+        assert!(deque.capacity() < SHRINK_MIN_CAP);
     }
 }

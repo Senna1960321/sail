@@ -204,6 +204,9 @@ impl CopyBuffer {
                 let n = buf.filled().len();
                 if n == 0 {
                     self.read_done = true;
+                    if let Some(buf) = self.buf.take() {
+                        release_buffer(buf);
+                    }
                 } else {
                     self.pos = 0;
                     self.cap = n;
@@ -242,6 +245,9 @@ impl CopyBuffer {
             // If we've written all the data and we've seen EOF, flush out the
             // data and finish the transfer.
             if self.pos == self.cap && self.read_done {
+                if let Some(buf) = self.buf.take() {
+                    release_buffer(buf);
+                }
                 ready!(writer.as_mut().poll_flush(cx))?;
                 return Poll::Ready(Ok(self.amt));
             }

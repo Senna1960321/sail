@@ -118,7 +118,7 @@ impl Stream for Incoming {
                 let mut sess = self.sess.clone();
                 // What tells one call's UDP session from another's.
                 sess.stream_id = Some(StreamId::U64(u64::from(id)));
-                AnyBaseInboundTransport::Stream(Box::new(stream), sess)
+                AnyBaseInboundTransport::Stream(Box::new(stream), Box::new(sess))
             })
         })
     }

@@ -548,8 +548,11 @@ impl Conn {
         };
         let stream = QuicStream::guarded(send, recv, self.activity.start());
         let stream = crate::transport::quic::Counted::new(stream, counted);
-        self.hand_on(BaseInboundTransport::Stream(Box::new(stream), sess))
-            .await
+        self.hand_on(BaseInboundTransport::Stream(
+            Box::new(stream),
+            Box::new(sess),
+        ))
+        .await
     }
 
     async fn hand_on(&self, transport: AnyBaseInboundTransport) -> io::Result<()> {
@@ -669,7 +672,7 @@ impl Conn {
         if let Err(e) = self
             .hand_on(BaseInboundTransport::Datagram(
                 Box::new(datagram),
-                Some(sess),
+                Some(Box::new(sess)),
             ))
             .await
         {

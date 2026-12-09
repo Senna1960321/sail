@@ -368,7 +368,7 @@ impl Framing {
                     self.data = Some((id, left - n));
                     return Some(None);
                 }
-                self.piece.split().freeze()
+                std::mem::take(&mut self.piece).freeze()
             };
             buf.advance(n);
             if done {
@@ -414,6 +414,11 @@ mod tests {
                 Event::Fin(3)
             ]
         );
+        assert_eq!(
+            framing.piece.capacity(),
+            0,
+            "Framing::piece must release its backing buffer once a fragmented frame completes"
+        );
     }
 
     #[test]
@@ -431,6 +436,11 @@ mod tests {
         }
         // The fifth read holds the frame's last 100 bytes and what follows.
         assert_eq!(lens, vec![PIECE, 100]);
+        assert_eq!(
+            framing.piece.capacity(),
+            0,
+            "Framing::piece must not retain 64 KiB capacity after draining"
+        );
     }
 
     #[test]

@@ -320,7 +320,8 @@ impl ConnState {
             ));
             return match timeout(
                 ACCEPT_QUEUE_TIMEOUT,
-                self.tx.send(BaseInboundTransport::Stream(stream, sess)),
+                self.tx
+                    .send(BaseInboundTransport::Stream(stream, Box::new(sess))),
             )
             .await
             {
@@ -508,7 +509,7 @@ impl ConnState {
         self.tx
             .try_send(BaseInboundTransport::Datagram(
                 Box::new(datagram),
-                Some(sess),
+                Some(Box::new(sess)),
             ))
             .ok()?;
         Some(UdpSessionEntry {
