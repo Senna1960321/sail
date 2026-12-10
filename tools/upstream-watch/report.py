@@ -50,7 +50,7 @@ def one(entry, repo, work):
     git(d, "remote", "add", "fork", f"https://github.com/{fork}.git")
     git(d, "remote", "add", "upstream", f"https://github.com/{upstream}.git")
     lines = [f"### [{fork}](https://github.com/{fork}/tree/{branch}) ← [{upstream}](https://github.com/{upstream}/tree/{uref})", ""]
-    if not git(d, "ls-remote", "--heads", "fork", branch, check=False):
+    if not git(d, "ls-remote", "--heads", "fork", f"refs/heads/{branch}"):
         return lines + [f"No `{branch}` branch yet.", ""], False
     git(d, "fetch", "-q", "--filter=blob:none", "fork", f"+refs/heads/{branch}:refs/f")
     git(d, "fetch", "-q", "--filter=blob:none", "--tags", "upstream", f"+refs/heads/{uref}:refs/u")

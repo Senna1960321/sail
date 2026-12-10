@@ -243,6 +243,9 @@ jobs:
       - name: commit guard regressions
         run: python3 tools/test-sensitive-check.py
 
+      - name: upstream report regression
+        run: python3 tools/upstream-watch/test-report.py
+
       - name: sensitive (tracked files, commits, and PR metadata)
         env:
           EXTRA_PATTERNS: ${{ secrets.SAIL_SENSITIVE_PATTERNS }}
