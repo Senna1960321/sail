@@ -31,7 +31,7 @@ Test one outbound by tag without starting the normal listeners:
 sail -c config.json -t edge
 ```
 
-Sail reports TCP and UDP independently with their elapsed time or error. The default timeout is four seconds; change it with `-d`:
+Sail reports TCP and UDP independently with their elapsed time or error. The command exits successfully if either probe succeeds and exits with status 1 if both fail. The default timeout is four seconds; change it with `-d`:
 
 ```sh
 sail -c config.json -t edge -d 10

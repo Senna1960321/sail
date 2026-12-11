@@ -723,6 +723,7 @@ fn main() {
                 exit(1);
             }
             Ok((tcp_res, udp_res)) => {
+                let connected = tcp_res.is_ok() || udp_res.is_ok();
                 match tcp_res {
                     Ok(duration) => println!("TCP ok in {}ms", duration.as_millis()),
                     Err(e) => println!("TCP failed: {}", e),
@@ -731,7 +732,7 @@ fn main() {
                     Ok(duration) => println!("UDP ok in {}ms", duration.as_millis()),
                     Err(e) => println!("UDP failed: {}", e),
                 }
-                exit(0);
+                exit(if connected { 0 } else { 1 });
             }
         }
     }
