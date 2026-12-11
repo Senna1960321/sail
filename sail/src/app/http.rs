@@ -524,6 +524,13 @@ pub(crate) fn write_atomically(path: &std::path::Path, data: &[u8]) -> Result<()
     Ok(())
 }
 
+/// Identifies the body a download validator describes. The body and its
+/// metadata are separate files and a process can stop between their writes.
+pub(crate) fn body_sha256(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(data))
+}
+
 /// A source-specific cache slot. Writers of a replaced source cannot remove
 /// the replacement's files while reclaiming old entries in the tag directory.
 #[derive(Clone, Debug)]

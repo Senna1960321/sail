@@ -44,6 +44,8 @@ struct State {
     /// Whether there is one at all.
     #[serde(skip)]
     loaded: bool,
+    #[serde(default)]
+    body_sha256: Option<String>,
     etag: Option<String>,
     /// When it was downloaded, or last found unchanged.
     #[serde(default)]
@@ -107,6 +109,7 @@ impl Remote {
                 remote.set = before.set.clone();
                 *remote.state.get_mut().unwrap_or_else(|e| e.into_inner()) = State {
                     loaded: true,
+                    body_sha256: state.body_sha256.clone(),
                     etag: state.etag.clone(),
                     updated: state.updated,
                     failed: state.failed.clone(),
@@ -122,7 +125,8 @@ impl Remote {
                 Ok(set) => {
                     let mut state: State = std::fs::read(meta_path(cache))
                         .ok()
-                        .and_then(|m| serde_json::from_slice(&m).ok())
+                        .and_then(|m| serde_json::from_slice::<State>(&m).ok())
+                        .filter(|m| m.body_sha256.as_deref() == Some(&http::body_sha256(&data)))
                         .unwrap_or_default();
                     state.loaded = true;
                     remote.set.publish(Arc::new(set));
@@ -227,10 +231,12 @@ impl Remote {
                         return Err(e);
                     }
                 };
+                let body_sha256 = self.cache.as_ref().map(|_| http::body_sha256(&data));
                 self.set.publish(Arc::new(set));
                 {
                     let mut state = self.state();
                     state.loaded = true;
+                    state.body_sha256 = body_sha256;
                     state.etag = etag;
                     state.updated = Some(SystemTime::now());
                 }
@@ -282,6 +288,11 @@ mod tests {
     use super::*;
     use crate::app::http::file_name;
 
+    fn cache_body(remote: &Remote, data: &[u8]) {
+        remote.save(data).unwrap();
+        remote.state().body_sha256 = Some(http::body_sha256(data));
+    }
+
     #[test]
     fn a_cached_copy_is_used_until_due() {
         let dir = std::env::temp_dir().join(format!(
@@ -305,9 +316,11 @@ mod tests {
         assert!(!remote.is_loaded());
         assert!(remote.due_in(SystemTime::now()).is_zero());
 
-        remote
-            .save(br#"{ "version": 3, "rules": [{ "domain": "a.example" }] }"#)
-            .unwrap();
+        cache_body(
+            &remote,
+            br#"{ "version": 3, "rules": [{ "domain": "a.example" }] }"#,
+        );
+        remote.state().etag = Some("\"a\"".into());
         remote.state().updated = Some(SystemTime::now());
         remote.save_meta().unwrap();
         let again = Remote::load(&config, "s", Default::default(), &env, None).unwrap();
@@ -326,6 +339,25 @@ mod tests {
             &[],
         );
         assert!(again.set.load().matches(&facts, false));
+
+        // An interrupted replacement or a cache from an older version
+        // can leave a readable document without matching validators.
+        let path = remote.cache.as_ref().unwrap();
+        let other = br#"{ "version": 3, "rules": [{ "domain": "b.example" }] }"#;
+        std::fs::write(path, other).unwrap();
+        for remove_digest in [false, true] {
+            if remove_digest {
+                let mut legacy: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(meta_path(path)).unwrap()).unwrap();
+                legacy.as_object_mut().unwrap().remove("body_sha256");
+                std::fs::write(meta_path(path), serde_json::to_vec(&legacy).unwrap()).unwrap();
+            }
+            let mixed = Remote::load(&config, "s", Default::default(), &env, None).unwrap();
+            assert!(mixed.is_loaded());
+            assert!(!mixed.set.load().matches(&facts, false));
+            assert!(mixed.state().etag.is_none());
+            assert!(mixed.due_in(SystemTime::now()).is_zero());
+        }
 
         // A reload's, after the one that ran: its copy and what is known
         // of it, with nothing read: the cached file is gone.
@@ -373,7 +405,7 @@ mod tests {
         let new_config = config("https://example.com/new.json?token=new-secret");
         let old = Remote::load(&old_config, "s", Default::default(), &env, None).unwrap();
         let data = br#"{ "version": 3, "rules": [{ "domain": "old.example" }] }"#;
-        old.save(data).unwrap();
+        cache_body(&old, data);
         old.state().updated = Some(SystemTime::now());
         old.state().etag = Some("\"old\"".into());
         old.save_meta().unwrap();
@@ -397,10 +429,10 @@ mod tests {
             // An old download may finish after a reload. Its writes must
             // not replace the new source's body or metadata.
             let new_data = br#"{ "version": 3, "rules": [{ "domain": "new.example" }] }"#;
-            new.save(new_data).unwrap();
+            cache_body(&new, new_data);
             new.state().etag = Some("\"new\"".into());
             new.save_meta().unwrap();
-            old.save(data).unwrap();
+            cache_body(&old, data);
             old.save_meta().unwrap();
             assert_eq!(
                 std::fs::read(new.cache.as_ref().unwrap()).unwrap(),
@@ -516,9 +548,10 @@ mod tests {
             assert_eq!(path.file_name().unwrap().len(), 69);
             assert!(!paths.contains(path), "distinct tags shared a cache");
             paths.push(path.clone());
-            remote
-                .save(br#"{ "version": 3, "rules": [{ "domain": "a.example" }] }"#)
-                .unwrap();
+            cache_body(
+                &remote,
+                br#"{ "version": 3, "rules": [{ "domain": "a.example" }] }"#,
+            );
             remote.state().etag = Some("\"v1\"".into());
             remote.save_meta().unwrap();
             let cached = Remote::load(&config, &tag, Default::default(), &env, None).unwrap();

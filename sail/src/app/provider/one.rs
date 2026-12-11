@@ -85,6 +85,8 @@ struct State {
 /// What is kept beside a remote provider's copy.
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Meta {
+    #[serde(default)]
+    body_sha256: Option<String>,
     etag: Option<String>,
     /// When it was downloaded, or last found unchanged; for a local one,
     /// when the file was last read.
@@ -214,7 +216,10 @@ impl Provider {
                             Ok(proxies) => {
                                 let meta = std::fs::read(meta_path(cache))
                                     .ok()
-                                    .and_then(|m| serde_json::from_slice(&m).ok())
+                                    .and_then(|m| serde_json::from_slice::<Meta>(&m).ok())
+                                    .filter(|m| {
+                                        m.body_sha256.as_deref() == Some(&http::body_sha256(&body))
+                                    })
                                     .unwrap_or_default();
                                 let state =
                                     provider.state.get_mut().unwrap_or_else(|e| e.into_inner());
@@ -410,6 +415,7 @@ impl Provider {
                 userinfo,
             } => {
                 let proxies = self.read(&data)?;
+                let body_sha256 = cache.as_ref().map(|_| http::body_sha256(&data));
                 {
                     let mut state = self.state();
                     state.proxies = Arc::new(proxies);
@@ -418,6 +424,7 @@ impl Provider {
                     // what it said before, as in Mihomo.
                     let userinfo = userinfo.or(state.meta.userinfo.take());
                     state.meta = Meta {
+                        body_sha256,
                         etag,
                         updated: Some(SystemTime::now()),
                         userinfo,
@@ -852,6 +859,7 @@ mod tests {
         );
         cache_path(provider).save(body.as_bytes()).unwrap();
         let meta = Meta {
+            body_sha256: Some(http::body_sha256(body.as_bytes())),
             etag: Some(format!("\"{}\"", name)),
             updated: Some(SystemTime::now()),
             userinfo: Some("upload=1; download=2; total=100".into()),
@@ -859,6 +867,29 @@ mod tests {
         cache_path(provider)
             .save_meta(&serde_json::to_vec(&meta).unwrap())
             .unwrap();
+    }
+
+    #[test]
+    fn a_stale_body_does_not_inherit_another_subscriptions_metadata() {
+        let env = cache_env("mismatched-body");
+        let config = config(serde_json::json!({
+            "type": "remote", "tag": "s", "url": "https://example.org/list"
+        }));
+        let provider = load(&config, &env, None);
+        write_cache(&provider, "old");
+        let file = cache_path(&provider);
+        let old = std::fs::read(file).unwrap();
+        write_cache(&provider, "new");
+        // The metadata update succeeded but the body replacement did not.
+        std::fs::write(file, old).unwrap();
+        let restarted = load(&config, &env, None);
+        let state = restarted.state();
+        assert!(state.loaded);
+        assert_eq!(state.proxies[0].0, "old");
+        assert!(state.meta.etag.is_none() && state.meta.userinfo.is_none());
+        drop(state);
+        assert_eq!(restarted.due_in(SystemTime::now()), Some(Duration::ZERO));
+        std::fs::remove_dir_all(env.host.cache_dir.unwrap()).unwrap();
     }
 
     #[test]
@@ -912,6 +943,7 @@ mod tests {
         )
         .unwrap();
         let meta = Meta {
+            body_sha256: None,
             etag: Some("\"old\"".into()),
             updated: Some(SystemTime::now()),
             userinfo: Some("upload=1; download=2; total=100".into()),
@@ -1052,6 +1084,7 @@ mod tests {
         )
         .unwrap();
         let meta = Meta {
+            body_sha256: Some(http::body_sha256(&std::fs::read(&cache).unwrap())),
             etag: Some("\"x\"".into()),
             updated: Some(SystemTime::now()),
             userinfo: Some("upload=1; download=2; total=3".into()),
