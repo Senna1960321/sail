@@ -638,10 +638,7 @@ fn main() {
             env.clone(),
             args.fetch_includes,
         ) {
-            Ok(mut updater) => {
-                updater.update_at_start();
-                Some(updater)
-            }
+            Ok(updater) => updater.update_at_start(),
             Err(e) => {
                 println!("--managed-update: {}", e);
                 exit(1);

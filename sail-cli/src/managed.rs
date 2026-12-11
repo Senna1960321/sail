@@ -80,24 +80,29 @@ impl Updater {
 
     /// Before the instance starts: updates the profile if it is due. One
     /// that fails is said, and the profile in place is started with.
-    pub(crate) fn update_at_start(&mut self) {
+    /// Returns the updater only while the applied profile remains managed.
+    pub(crate) fn update_at_start(mut self) -> Option<Self> {
         if SystemTime::now() < self.due() {
-            return;
+            return Some(self);
         }
         match self.update(false) {
             Ok(Some(_)) => println!(
                 "managed profile: updated from {}",
                 sail::common::redact::url(&self.managed.url)
             ),
-            Ok(None) => println!(
-                "managed profile: the profile fetched from {} is no longer managed; it is not updated again",
-                sail::common::redact::url(&self.managed.url)
-            ),
+            Ok(None) => {
+                println!(
+                    "managed profile: the profile fetched from {} is no longer managed; it is not updated again",
+                    sail::common::redact::url(&self.managed.url)
+                );
+                return None;
+            }
             Err(e) => {
                 self.failures += 1;
                 println!("{}", self.failed(&e));
             }
         }
+        Some(self)
     }
 
     /// Updates the profile as it falls due, the instance running, until
@@ -241,8 +246,8 @@ impl Updater {
         let managed = sail::config::surge::managed(&text);
         if let Some(managed) = &managed {
             self.managed = managed.clone();
+            self.record_update()?;
         }
-        self.record_update()?;
         Ok(managed)
     }
 
@@ -283,8 +288,37 @@ fn retry_after(failures: u32, interval: Duration) -> Duration {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_types)] // The shared test directory helper uses a 64-bit counter.
+#[path = "../tests/common/mod.rs"]
+mod test_common;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn taking_an_unmanaged_profile_at_start_retires_the_updater() {
+        let dir = test_common::TempDir::new();
+        let config = dir.0.join("profile.conf");
+        let plain = "[Rule]\nFINAL,DIRECT\n";
+        let url = test_common::serve_profile(|_| plain.to_owned());
+        // A terminal update needs no timestamp, even if the cache cannot store one.
+        std::fs::create_dir(dir.0.join(STATE)).unwrap();
+        std::fs::write(
+            &config,
+            format!("#!MANAGED-CONFIG {url} interval=60\n{plain}"),
+        )
+        .unwrap();
+        let updater = Updater::new(
+            config.to_str().unwrap(),
+            dir.0.to_str(),
+            Default::default(),
+            false,
+        )
+        .unwrap();
+        assert!(updater.update_at_start().is_none());
+        assert_eq!(std::fs::read_to_string(config).unwrap(), plain);
+    }
 
     #[test]
     fn a_failed_update_is_tried_again_sooner_and_sooner_less() {

@@ -6,36 +6,13 @@
 // A test, never built for mips.
 #![allow(clippy::disallowed_types)]
 
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 mod common;
-use common::{free_port, spawn, TempDir};
-
-/// A server that answers every request with what `body` makes of its
-/// URL; the URL.
-fn serve(body: impl FnOnce(&str) -> String) -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/profile.conf", listener.local_addr().unwrap());
-    let body = body(&url);
-    std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let mut stream = stream;
-            let mut request = [0u8; 4096];
-            let _ = stream.read(&mut request);
-            let _ = write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-        }
-    });
-    url
-}
+use common::{free_port, serve_profile, spawn, TempDir};
 
 /// A managed profile from `url` with a SOCKS listener on `socks`.
 fn profile(url: &str, strict: bool, socks: u16) -> String {
@@ -99,7 +76,7 @@ fn a_managed_profile_never_updated_is_fetched_and_started_with() {
     let dir = TempDir::new();
     let (before, after) = (free_port(), free_port());
     // The profile served names the URL it is served from, as Surge asks.
-    let url = serve(|url| profile(url, false, after));
+    let url = serve_profile(|url| profile(url, false, after));
     let served = profile(&url, false, after);
     let config = dir.0.join("profile.conf");
     std::fs::write(&config, profile(&url, false, before)).unwrap();
@@ -127,7 +104,7 @@ fn a_managed_profile_never_updated_is_fetched_and_started_with() {
 fn a_profile_fetched_that_does_not_load_leaves_the_one_in_place_even_strict() {
     let dir = TempDir::new();
     let socks = free_port();
-    let url = serve(|_| "[Rule]\nFINAL,NoSuchPolicy\n".to_string());
+    let url = serve_profile(|_| "[Rule]\nFINAL,NoSuchPolicy\n".to_string());
     let config = dir.0.join("profile.conf");
     let in_place = profile(&url, true, socks);
     std::fs::write(&config, &in_place).unwrap();
