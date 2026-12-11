@@ -94,16 +94,13 @@ fn free_port() -> u16 {
     const FROM: u16 = 10_000;
     // Linux gives 32768 and up unless told otherwise, which is read;
     // macOS and Windows 49152 and up.
-    let mut below = 32_768;
+    let below = 32_768;
     #[cfg(target_os = "linux")]
-    if let Some(low) = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+    let below = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
         .ok()
         .and_then(|range| range.split_whitespace().next()?.parse::<u16>().ok())
-    {
-        if low >= FROM + 5_000 {
-            below = below.min(low);
-        }
-    }
+        .filter(|&low| low >= FROM + 5_000)
+        .map_or(below, |low| below.min(low));
     let count = usize::from(below - FROM);
     // Where this process begins: far from where another does, most often.
     let first = (std::process::id() as usize).wrapping_mul(7919);
