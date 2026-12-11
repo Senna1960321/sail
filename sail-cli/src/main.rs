@@ -265,7 +265,6 @@ fn print_assets(assets: &[sail::assets::Asset]) {
 
 /// Lists, or fetches, what `sail assets` asks for, and exits.
 fn assets(args: Assets, config: &str, env: &sail::runtime::RuntimeEnv) -> ! {
-    let config = args.config.as_deref().unwrap_or(config);
     let listed = if args.fetch || args.update {
         with_sources(env.host.asset_sources.clone(), &args.source)
             .and_then(|sources| fetch_assets(config, env, &sources, args.update))
@@ -580,12 +579,19 @@ fn main() {
         exit(0);
     }
 
-    let assets_command = match args.command {
+    let mut assets_command = match args.command {
         Some(Command::Import(i)) => import(i),
         Some(Command::Generate(g)) => generate(g),
         Some(Command::Assets(a)) => Some(a),
         None => None,
     };
+
+    // All preparation, including managed refresh and include prefetch, uses
+    // the same profile as the command that follows it.
+    let config = assets_command
+        .as_mut()
+        .and_then(|assets| assets.config.take())
+        .unwrap_or(args.config);
 
     let asset_sources = match asset_sources(&args.asset_source) {
         Ok(sources) => sources,
@@ -633,7 +639,7 @@ fn main() {
     // place, when it updates one.
     let updater = match args.managed_update {
         true => match managed::Updater::new(
-            &args.config,
+            &config,
             args.cache_dir.as_deref(),
             env.clone(),
             args.fetch_includes,
@@ -651,18 +657,18 @@ fn main() {
     };
 
     if args.fetch_includes {
-        if let Err(e) = fetch_includes(&args.config, args.cache_dir.as_deref()) {
+        if let Err(e) = fetch_includes(&config, args.cache_dir.as_deref()) {
             println!("fetching includes failed: {}", e);
             exit(1);
         }
     }
 
     if let Some(a) = assets_command {
-        assets(a, &args.config, &env);
+        assets(a, &config, &env);
     }
 
     if args.fetch_assets {
-        match fetch_assets(&args.config, &env, &host.asset_sources, false) {
+        match fetch_assets(&config, &env, &host.asset_sources, false) {
             Ok(list) => {
                 if let Some(missing) = list.iter().find(|a| !a.present) {
                     println!("fetching assets failed: {} is still missing", missing.path);
@@ -677,7 +683,7 @@ fn main() {
     }
 
     if args.test {
-        match sail::test_config_with_warnings(&args.config, &env) {
+        match sail::test_config_with_warnings(&config, &env) {
             Err(e) => {
                 println!("{:#}", e);
                 exit(1);
@@ -695,7 +701,7 @@ fn main() {
     }
 
     if let Some(tag) = args.test_outbound {
-        let config = match sail::config::from_file_for(&args.config, &host) {
+        let config = match sail::config::from_file_for(&config, &host) {
             Ok(config) => config,
             Err(e) => {
                 println!("{:#}", e);
@@ -746,7 +752,7 @@ fn main() {
         runtime_threads(args.single_thread, args.threads, profile.threads());
     if let Err(e) = sail::util::run_with_options(
         0,
-        args.config,
+        config,
         args.auto_reload,
         multi_thread,
         auto_threads,
