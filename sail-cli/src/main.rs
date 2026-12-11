@@ -444,7 +444,7 @@ fn import(import: Import) -> ! {
 /// include, where sail reads them: the includes directory in `cache_dir`.
 /// One that fails keeps the copy there is; without one, it is an error.
 fn fetch_includes(config: &str, cache_dir: Option<&str>) -> Result<(), String> {
-    use sail::config::surge::{include_path, includes_dir, remote_includes};
+    use sail::config::surge::{includes_dir, prepare_includes};
 
     if sail::config::Format::of_file(config).ok() != Some(sail::config::Format::Surge) {
         return Err(format!(
@@ -459,38 +459,35 @@ fn fetch_includes(config: &str, cache_dir: Option<&str>) -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|e| format!("cannot start a runtime: {}", e))?;
-    let mut queue: std::collections::VecDeque<String> = remote_includes(&text).into();
+    let source_dir = std::path::Path::new(config)
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."));
     let mut seen = std::collections::HashSet::new();
-    while let Some(url) = queue.pop_front() {
-        if !seen.insert(url.clone()) {
-            continue;
+    prepare_includes(&text, source_dir, &dir, |url, path| {
+        if !seen.insert(url.to_owned()) {
+            return Ok(());
         }
-        let path = include_path(&dir, &url);
-        let fetched = rt.block_on(sail::fetch::fetch(&url, &Default::default()));
-        let body = match fetched {
+        match rt.block_on(sail::fetch::fetch(url, &Default::default())) {
             Ok(body) => {
-                sail::fetch::write_atomically(&path, &body)
-                    .map_err(|e| format!("{}: {}", path.display(), e))?;
+                sail::fetch::write_atomically(path, &body)?;
                 println!(
                     "fetched {}: {} bytes",
-                    sail::common::redact::url(&url),
+                    sail::common::redact::url(url),
                     body.len()
                 );
-                body
             }
             Err(e) if path.is_file() => {
                 println!(
                     "{}: {:#}; the copy kept is read",
-                    sail::common::redact::url(&url),
+                    sail::common::redact::url(url),
                     e
                 );
-                std::fs::read(&path).map_err(|e| format!("{}: {}", path.display(), e))?
             }
-            Err(e) => return Err(format!("{}: {:#}", sail::common::redact::url(&url), e)),
-        };
-        queue.extend(remote_includes(&String::from_utf8_lossy(&body)));
-    }
-    Ok(())
+            Err(e) => return Err(e.context(sail::common::redact::url(url))),
+        }
+        Ok(())
+    })
+    .map_err(|e| format!("{:#}", e))
 }
 
 #[cfg(feature = "alloc-stats")]

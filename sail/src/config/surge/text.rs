@@ -66,6 +66,7 @@ impl Profile {
             stack: Vec::new(),
             list: None,
             fetched,
+            prepare: None,
         };
         let sections = reader.file(text, None, dir)?;
         Ok(Profile { sections })
@@ -80,6 +81,7 @@ impl Profile {
             stack: Vec::new(),
             list: Some(section),
             fetched: None,
+            prepare: None,
         };
         let sections = reader.file(text, None, None)?;
         Ok(Profile { sections })
@@ -131,6 +133,27 @@ fn named_part<'a>(section: &'a str, kind: &str) -> Option<&'a str> {
     (k.eq_ignore_ascii_case(kind) && !name.trim().is_empty()).then(|| name.trim())
 }
 
+/// Walks the profile's active includes as the parser does. Before reading each
+/// remote include's cached copy, let the host make that copy available.
+pub fn prepare_includes(
+    text: &str,
+    dir: &Path,
+    fetched: &Path,
+    mut prepare: impl FnMut(&str, &Path) -> Result<()>,
+) -> Result<()> {
+    let mut reader = Reader {
+        warnings: &mut Vec::new(),
+        stack: Vec::new(),
+        list: None,
+        fetched: Some(fetched),
+        prepare: Some(&mut prepare),
+    };
+    reader.file(text, None, Some(dir))?;
+    Ok(())
+}
+
+type Prepare<'a> = dyn FnMut(&str, &Path) -> Result<()> + 'a;
+
 struct Reader<'a> {
     warnings: &'a mut Vec<String>,
     /// The files being read, for includes that lead back to one.
@@ -139,6 +162,7 @@ struct Reader<'a> {
     list: Option<&'a str>,
     /// Where the host keeps the URLs included, fetched.
     fetched: Option<&'a Path>,
+    prepare: Option<&'a mut Prepare<'a>>,
 }
 
 impl Reader<'_> {
@@ -297,6 +321,11 @@ impl Reader<'_> {
                     target
                 ));
             }
+            if remote {
+                if let Some(prepare) = self.prepare.as_mut() {
+                    prepare(target, &path)?;
+                }
+            }
             let text = std::fs::read_to_string(&path)
                 .map_err(|e| anyhow!("{}: #!include {}: {}", loc, target, e))?;
             self.stack.push(path.clone());
@@ -355,7 +384,7 @@ impl Reader<'_> {
         }
         let path = self.fetched.map(|dir| include_path(dir, url));
         match path {
-            Some(path) if path.is_file() => Ok(path),
+            Some(path) if self.prepare.is_some() || path.is_file() => Ok(path),
             _ => Err(anyhow!(
                 "{}: #!include {}: sail does not download a profile's includes itself; the \
                  host does: `sail --fetch-includes` keeps them in the cache directory",
@@ -689,6 +718,42 @@ mod tests {
         }
         expect.push("d = 4");
         assert_eq!(lines, expect);
+    }
+
+    #[test]
+    fn prepares_active_urls_through_local_and_remote_includes() {
+        let dir = std::env::temp_dir().join(format!("sail-prefetch-tree-{}", std::process::id()));
+        let cache = dir.join("cache");
+        let parts = dir.join("parts");
+        std::fs::create_dir_all(&parts).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(parts.join("base.conf"), "#!include rules.conf").unwrap();
+        std::fs::write(
+            parts.join("rules.conf"),
+            "[Rule]\n#!include https://example.org/first",
+        )
+        .unwrap();
+        let text = "#!REQUIREMENT CORE_VERSION<1 #!include https://example.org/inactive\n#!include parts/base.conf";
+        let mut urls = Vec::new();
+        prepare_includes(text, &dir, &cache, |url, path| {
+            urls.push(url.to_owned());
+            let file = match url {
+                "https://example.org/first" => "[Rule]\n#!include https://example.org/second",
+                "https://example.org/second" => "[Rule]\nFINAL,DIRECT",
+                _ => panic!("unexpected include: {url}"),
+            };
+            std::fs::write(path, file)?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            urls,
+            ["https://example.org/first", "https://example.org/second"]
+        );
+        let mut profile =
+            Profile::read_with(text, Some(&dir), Some(&cache), &mut Vec::new()).unwrap();
+        assert_eq!(profile.take("Rule")[0].text, "FINAL,DIRECT");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
