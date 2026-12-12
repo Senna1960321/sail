@@ -829,6 +829,7 @@ struct BatchState {
     permits: usize,
     waiting: bool,
     writes: usize,
+    capture: Option<bytes::BytesMut>,
     waker: Option<std::task::Waker>,
 }
 
@@ -855,6 +856,7 @@ impl BatchPipe {
             permits: 0,
             waiting: false,
             writes: 0,
+            capture: None,
             waker: None,
         }));
         (
@@ -895,8 +897,14 @@ impl tokio::io::AsyncWrite for BatchPipe {
             return std::task::Poll::Pending;
         }
         let res = std::pin::Pin::new(&mut self.io).poll_write(cx, buf);
-        if matches!(res, std::task::Poll::Ready(Ok(n)) if n > 0) {
+        if let std::task::Poll::Ready(Ok(n)) = res {
+            if n == 0 {
+                return res;
+            }
             let mut s = self.state.lock().unwrap();
+            if let Some(capture) = &mut s.capture {
+                capture.extend_from_slice(&buf[..n]);
+            }
             if !s.open && s.permits > 0 {
                 s.permits -= 1;
             }
@@ -1135,7 +1143,17 @@ fn concurrent_bulk_streams_share_bandwidth_by_bytes_across_frame_sizes() {
             let mut g = gate.lock().unwrap();
             g.open = false;
             g.permits = 0;
+            g.capture = Some(bytes::BytesMut::new());
             g.waiting = false;
+        }
+        // Two writers can fill the session cap before the third gets a
+        // turn. Give each stream a backlog in its own frame size first,
+        // leaving space under the 1 MiB cap for frame headers.
+        for (s, &chunk_len) in client_streams.iter_mut().zip(&chunk_sizes) {
+            let chunk = vec![0xabu8; chunk_len];
+            for _ in 0..(256 << 10) / chunk_len {
+                s.write_all(&chunk).await.unwrap();
+            }
         }
         let mut writers = Vec::new();
         for (mut s, &chunk_len) in client_streams.into_iter().zip(&chunk_sizes) {
@@ -1144,25 +1162,37 @@ fn concurrent_bulk_streams_share_bandwidth_by_bytes_across_frame_sizes() {
                 while s.write_all(&chunk).await.is_ok() {}
             }));
         }
-        // Wait until all three streams are backlogged against the session cap.
-        yield_until(|| client.blocked_writers() >= 2 && gate.lock().unwrap().waiting).await;
+        // Wait for the producers to refill their queues between batches.
+        let backlogged = || client.blocked_writers() == chunk_sizes.len();
+        yield_until(|| backlogged() && gate.lock().unwrap().waiting).await;
 
-        // Step 36 batches (~1.5-2 MiB) one by one so all three streams stay
-        // backlogged throughout the measurement window.
+        // Step 36 batches (~1.5-2 MiB) one by one.
         for _ in 0..36 {
             let before = gate.lock().unwrap().writes;
             grant_permits(&gate, 1);
-            yield_until(|| gate.lock().unwrap().writes > before && gate.lock().unwrap().waiting)
-                .await;
+            yield_until(|| {
+                let g = gate.lock().unwrap();
+                g.writes > before && g.waiting && backlogged()
+            })
+            .await;
         }
-        // Wait for the server readers to consume everything flushed so far.
-        let expected_min_total = 36 * (30 << 10);
+        // Count only payload that crossed the gate. A lower bound alone
+        // lets a lagging reader appear to have received less bandwidth.
+        let mut sent = gate.lock().unwrap().capture.take().unwrap();
+        let mut decoder = Yamux.decoder(true);
+        let mut payload = 0;
+        while let Some(event) = decoder.decode(&mut sent).unwrap() {
+            if let crate::transport::muxcore::Event::Data(_, data) = event {
+                payload += data.len();
+            }
+        }
+        assert!(payload >= 36 * (30 << 10));
         yield_until(|| {
             counts
                 .iter()
                 .map(|c| c.load(Ordering::Relaxed))
                 .sum::<usize>()
-                >= expected_min_total
+                == payload
         })
         .await;
 
