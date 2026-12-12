@@ -884,15 +884,14 @@ impl tokio::io::AsyncWrite for BatchPipe {
         cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<io::Result<usize>> {
-        let allowed = {
-            let s = self.state.lock().unwrap();
-            s.open || s.permits > 0
-        };
-        if !allowed {
+        {
+            // A permit must not arrive between the check and registration.
             let mut s = self.state.lock().unwrap();
-            s.waiting = true;
-            s.waker = Some(cx.waker().clone());
-            return std::task::Poll::Pending;
+            if !s.open && s.permits == 0 {
+                s.waiting = true;
+                s.waker = Some(cx.waker().clone());
+                return std::task::Poll::Pending;
+            }
         }
         let res = std::pin::Pin::new(&mut self.io).poll_write(cx, buf);
         if matches!(res, std::task::Poll::Ready(Ok(n)) if n > 0) {
@@ -1192,7 +1191,22 @@ fn concurrent_bulk_streams_share_bandwidth_by_bytes_across_frame_sizes() {
 /// and a cancelled write future never strands writers queued behind it.
 #[test]
 fn blocked_writers_wake_in_fifo_order_without_losing_cancelled_waits() {
-    runtime().block_on(async {
+    check_blocked_writers(runtime());
+}
+
+// The write loop cannot run until the test first yields on this runtime.
+#[test]
+fn blocked_writers_when_the_write_loop_starts_late() {
+    check_blocked_writers(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+}
+
+fn check_blocked_writers(rt: tokio::runtime::Runtime) {
+    rt.block_on(async {
         let (pipe, b, gate) = BatchPipe::pair(4 << 20, false);
         let (client, _) =
             Session::new(pipe, Flavor::Smux.codec(), false, Tuning::default(), "test");
@@ -1212,6 +1226,11 @@ fn blocked_writers_wake_in_fifo_order_without_losing_cancelled_waits() {
         let mut f2 = client.open().await.unwrap();
         f1.write_all(&vec![1u8; 512 << 10]).await.unwrap();
         f2.write_all(&vec![2u8; 512 << 10]).await.unwrap();
+
+        // Park the first batch at the closed pipe. Otherwise it can take
+        // the small streams' first frames, letting their next writes through
+        // as newly active streams instead of joining the FIFO.
+        yield_until(|| gate.lock().unwrap().waiting).await;
 
         let mut a = client.open().await.unwrap();
         let mut b_stream = client.open().await.unwrap();
