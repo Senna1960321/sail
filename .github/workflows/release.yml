@@ -483,14 +483,26 @@ jobs:
             --override-filename sail-sbom
           cp sail-cli/sail-sbom.json "dist/sail-$VERSION-sbom.cdx.json"
 
+      - name: release manifest tests
+        run: python3 scripts/release/test_manifest.py
+
       - name: manifest
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # The last release's, for the change in size; none before the first.
-          gh release download --repo "$GITHUB_REPOSITORY" --pattern manifest.json \
-            --dir last 2>/dev/null || true
-          scripts/release/manifest.py dist "$VERSION" last/manifest.json | tee grown.txt
+          # Tagless downloads skip prereleases, including every 0.x release.
+          baseline=()
+          if ! tag=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 1 \
+              --json tagName --jq '.[0].tagName // empty'); then
+            echo "::warning::Could not list releases for the size comparison"
+          elif [ -n "$tag" ]; then
+            if gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern manifest.json --dir last; then
+              baseline=(last/manifest.json)
+            else
+              echo "::warning::Could not download the previous manifest for the size comparison"
+            fi
+          fi
+          scripts/release/manifest.py dist "$VERSION" "${baseline[@]}" | tee grown.txt
           rm dist/ids.txt
 
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2

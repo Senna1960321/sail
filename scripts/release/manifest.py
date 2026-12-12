@@ -18,7 +18,15 @@ import sys
 
 # A file this much larger than in the last release is flagged in the
 # release notes. A judgment call, to be set again after the first release.
-GROWTH_FLAG = 0.05
+GROWTH_PERCENT = 5
+
+
+def artifact_key(name, version):
+    """Match the same target and variant across releases, including RCs."""
+    prefix = f"sail-{version}"
+    if name.startswith(prefix + "-") or name == prefix + ".aar":
+        return "sail-<version>" + name[len(prefix):]
+    return name
 
 
 def sha256(path):
@@ -42,7 +50,9 @@ def main():
     last = {}
     if len(sys.argv) > 3 and pathlib.Path(sys.argv[3]).is_file():
         with open(sys.argv[3]) as f:
-            last = {e["name"]: e for e in json.load(f)["files"]}
+            previous = json.load(f)
+            last = {artifact_key(e["name"], previous["version"]): e["bytes"]
+                    for e in previous["files"]}
 
     ids = {}
     ids_file = dist / "ids.txt"
@@ -61,12 +71,12 @@ def main():
         for name, build_id in ids.items():
             if name == path.name or name == stem:
                 entry["id"] = build_id
-        before = last.get(path.name)
-        if before:
-            entry["last_bytes"] = before["bytes"]
-            growth = entry["bytes"] / before["bytes"] - 1
-            if growth > GROWTH_FLAG:
-                flagged.append(f"{path.name}: {before['bytes']} -> {entry['bytes']} bytes (+{growth:.1%})")
+        before = last.get(artifact_key(path.name, version))
+        if before is not None:
+            entry["last_bytes"] = before
+            delta = entry["bytes"] - before
+            if before and 100 * delta > GROWTH_PERCENT * before:
+                flagged.append(f"{path.name}: {before} -> {entry['bytes']} bytes (+{delta / before:.1%})")
         files.append(entry)
 
     manifest = {
@@ -86,7 +96,7 @@ def main():
     (dist / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     (dist / "SHA256SUMS").write_text("".join(f"{e['sha256']}  {e['name']}\n" for e in files))
     for line in flagged:
-        print(f"grown more than {GROWTH_FLAG:.0%}: {line}")
+        print(f"grown more than {GROWTH_PERCENT}%: {line}")
 
 
 if __name__ == "__main__":
