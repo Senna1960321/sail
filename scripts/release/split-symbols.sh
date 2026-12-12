@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # Moves the debug information out of a built file, for a release: the file
-# is stripped in place and its symbols go to <out dir>, named after it.
+# is stripped in place and its symbols go to <out dir>, named after it
+# unless a target-specific name is given. Use the final name here so that
+# the debug link in the stripped file points to the file we ship.
 # On Apple, DSYM names the file's dSYM when it is not <file>.dSYM.
 # Prints the file's ID, the one a crash report gives (ELF build ID, Mach-O
 # UUID; a PE or a static library has none, and prints nothing).
 #
-#   scripts/release/split-symbols.sh <file> <out dir>
+#   scripts/release/split-symbols.sh <file> <out dir> [symbol name without .debug or .dSYM]
 #
 # ELF and PE use llvm-objcopy from the toolchain's llvm-tools component, so
 # every target is split the same way without its own binutils. Mach-O uses
@@ -16,7 +18,7 @@ set -euo pipefail
 file=$1
 out=$2
 mkdir -p "$out"
-name=$(basename "$file")
+name=${3:-$(basename "$file")}
 
 llvm_tool() {
 	local sysroot host
@@ -42,7 +44,8 @@ cffaedfe | cefaedfe | cafebabe) # Mach-O, thin or universal
 	dsym=${DSYM:-$file.dSYM}
 	[ -d "$dsym" ] || { echo "split-symbols: no $dsym" >&2; exit 1; }
 	# cargo puts a link to the one in deps/ beside the file.
-	cp -RL "$dsym" "$out/$name.dSYM"
+	mkdir -p "$out/$name.dSYM"
+	cp -RL "$dsym/." "$out/$name.dSYM/"
 	strip -S "$file"
 	dwarfdump --uuid "$out/$name.dSYM" | awk '{ print $2 }' | paste -sd, -
 	;;

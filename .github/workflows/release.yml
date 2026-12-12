@@ -183,6 +183,10 @@ jobs:
           toolchain: ${{ env.TOOLCHAIN }}
           components: llvm-tools
 
+      - name: CLI symbol names and debug links
+        if: matrix.target == 'x86_64-unknown-linux-musl' && !matrix.variant
+        run: scripts/release/test-package-symbols.sh
+
       - name: install cross toolchain
         env:
           TARGET: ${{ matrix.target }}
@@ -325,6 +329,10 @@ jobs:
 
       - name: GNU tar
         run: command -v gtar || brew install gnu-tar
+
+      - name: macOS CLI symbols in a shared directory
+        if: matrix.target == 'aarch64-apple-darwin' && matrix.part == 'cli'
+        run: scripts/release/test-package-symbols.sh
 
       - name: build
         env:

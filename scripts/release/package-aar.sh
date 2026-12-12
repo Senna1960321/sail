@@ -69,8 +69,7 @@ done
 ids=()
 for abi in $ABIS; do
 	so=$work/aar/jni/$abi/libsail_jni.so
-	id=$("$ROOT/scripts/release/split-symbols.sh" "$so" "$work/symbols")
-	mv "$work/symbols/libsail_jni.so.debug" "$out/symbols/libsail_jni-$abi.so.debug"
+	id=$("$ROOT/scripts/release/split-symbols.sh" "$so" "$out/symbols" "libsail_jni-$abi.so")
 	ids+=("$abi:$id")
 	echo "package-aar: $abi libsail_jni.so $(wc -c <"$so") bytes, symbols $(wc -c <"$out/symbols/libsail_jni-$abi.so.debug") bytes"
 done

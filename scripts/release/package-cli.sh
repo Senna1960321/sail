@@ -47,10 +47,7 @@ case $target in
 *) exe=sail ;;
 esac
 cp "$built" "$stage/$exe"
-id=$("$ROOT/scripts/release/split-symbols.sh" "$stage/$exe" "$out/symbols")
-for f in "$out/symbols"/"$exe"*; do
-	mv "$f" "$out/symbols/sail-$build${f##*/"$exe"}"
-done
+id=$("$ROOT/scripts/release/split-symbols.sh" "$stage/$exe" "$out/symbols" "sail-$build")
 sha256 "$stage/$exe" >"$out/$build.sha256"
 
 cp "$ROOT/LICENSE" "$ROOT/THIRD_PARTY_LICENSES.md" "$stage/"
