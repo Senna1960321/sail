@@ -50,14 +50,17 @@ IOS=aarch64-apple-ios
 SIMULATOR="aarch64-apple-ios-sim x86_64-apple-ios"
 
 work=$(mktemp -d)
+if [ "${3:-}" != --xcframework ]; then
+	target_dir=$(scripts/release/cargo-target-dir.sh)
+fi
 
 # sail for macOS for one darwin target, with its own dSYM.
 cli() {
 	local target=$1
 	cargo build --locked --profile dist -p sail-cli --target "$target"
 	mkdir -p "$work/$target"
-	cp "target/$target/dist/sail" "$work/$target/sail"
-	DSYM="$ROOT/target/$target/dist/sail.dSYM" \
+	cp "$target_dir/$target/dist/sail" "$work/$target/sail"
+	DSYM="$target_dir/$target/dist/sail.dSYM" \
 		"$ROOT/scripts/release/package-cli.sh" "$target" "$version" "$work/$target/sail" "$out"
 }
 
@@ -72,7 +75,7 @@ slice() {
 	RUSTFLAGS="$RUSTFLAGS --print native-static-libs" \
 		cargo build --locked --profile dist-mobile -p sail-ffi --target "$target"
 	mkdir -p "$out/lib/$target"
-	cp "target/$target/dist-mobile/libsail.a" "$out/lib/$target/libsail.a"
+	cp "$target_dir/$target/dist-mobile/libsail.a" "$out/lib/$target/libsail.a"
 	"$ROOT/scripts/release/split-symbols.sh" "$out/lib/$target/libsail.a" "$work/symbols-$target" >/dev/null
 	mv "$work/symbols-$target/libsail.a" "$out/symbols/libsail-$target.a"
 }

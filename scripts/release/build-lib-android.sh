@@ -26,5 +26,6 @@ export SAIL_RUSTFLAGS
 
 # dist-mobile: dist, unwinding on a panic (Cargo.toml).
 scripts/cross.sh "$target" build --locked --profile dist-mobile -p sail-ffi
+target_dir=$(scripts/release/cargo-target-dir.sh)
 mkdir -p "$out/$abi"
-cp "target/$target/dist-mobile/libsail.a" "$out/$abi/libsail.a"
+cp "$target_dir/$target/dist-mobile/libsail.a" "$out/$abi/libsail.a"

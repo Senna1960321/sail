@@ -42,9 +42,10 @@ router)
 *) echo "build-cli: unknown variant: $variant" >&2 && exit 2 ;;
 esac
 scripts/cross.sh "$target" build --locked --profile "$profile" -p sail-cli ${features[@]+"${features[@]}"}
+target_dir=$(scripts/release/cargo-target-dir.sh)
 case $target in
-*windows*) built=target/$target/$profile/sail.exe ;;
-*) built=target/$target/$profile/sail ;;
+*windows*) built=$target_dir/$target/$profile/sail.exe ;;
+*) built=$target_dir/$target/$profile/sail ;;
 esac
 case $target in
 mipsel-*)

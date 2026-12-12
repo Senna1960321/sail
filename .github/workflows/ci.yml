@@ -380,6 +380,9 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/master' }}
 
+      - name: release builds with a custom Cargo target directory
+        run: scripts/release/test-target-dir.sh
+
       # fault-injection panics where a test arms it: no shipped build may
       # have it. Nothing that makes one names it, and no feature of sail's
       # pulls it in.
