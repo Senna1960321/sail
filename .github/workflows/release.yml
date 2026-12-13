@@ -244,6 +244,8 @@ jobs:
   aar:
     needs: [check, android-lib, notices]
     runs-on: ubuntu-latest
+    outputs:
+      ndk_version: ${{ steps.package.outputs.ndk_version }}
     env:
       SOURCE_DATE_EPOCH: ${{ needs.check.outputs.epoch }}
     steps:
@@ -279,6 +281,7 @@ jobs:
           merge-multiple: true
 
       - name: build and check
+        id: package
         env:
           VERSION: ${{ inputs.version }}
         run: |
@@ -331,7 +334,10 @@ jobs:
           VERSION: ${{ inputs.version }}
           TARGET: ${{ matrix.target }}
           PART: ${{ matrix.part }}
-        run: scripts/release/build-apple.sh "$VERSION" out --slice "$TARGET" "$PART"
+        run: |
+          scripts/release/build-apple.sh "$VERSION" out --slice "$TARGET" "$PART"
+          set -o pipefail
+          xcodebuild -version | paste -sd ' ' - >out/xcode-version.txt
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -344,6 +350,8 @@ jobs:
     if: ${{ inputs.apple }}
     needs: [check, apple-slice]
     runs-on: macos-latest
+    outputs:
+      xcode_version: ${{ steps.framework.outputs.xcode_version }}
     env:
       SOURCE_DATE_EPOCH: ${{ needs.check.outputs.epoch }}
     steps:
@@ -355,6 +363,7 @@ jobs:
           path: slices
 
       - name: XCFramework
+        id: framework
         env:
           VERSION: ${{ inputs.version }}
         run: |
@@ -366,6 +375,11 @@ jobs:
             [ -f "$d"ids.txt ] && cat "$d"ids.txt >> out/ids.txt
           done
           scripts/release/build-apple.sh "$VERSION" out --xcframework all
+          # The matrix and the packaging runner may straddle an Xcode update.
+          set -o pipefail
+          xcodebuild -version | paste -sd ' ' - >xcode-version.txt
+          versions=$(LC_ALL=C sort -u xcode-version.txt slices/*/xcode-version.txt | paste -sd, -)
+          echo "xcode_version=$versions" >>"$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -438,6 +452,8 @@ jobs:
     env:
       SOURCE_DATE_EPOCH: ${{ needs.check.outputs.epoch }}
       VERSION: ${{ inputs.version }}
+      ANDROID_NDK_VERSION: ${{ needs.aar.outputs.ndk_version }}
+      XCODE_VERSION: ${{ needs.apple.outputs.xcode_version }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -492,6 +508,15 @@ jobs:
             --dir last 2>/dev/null || true
           scripts/release/manifest.py dist "$VERSION" last/manifest.json | tee grown.txt
           rm dist/ids.txt
+
+      - name: check mobile toolchains in the release manifest
+        run: |
+          jq -e '
+            def recorded: type == "string" and length > 0;
+            (.ndk | recorded) and
+            (if any(.files[]; .name == "SailC.xcframework.zip")
+             then (.xcode | recorded) else .xcode == null end)
+          ' dist/manifest.json
 
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:

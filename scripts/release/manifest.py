@@ -76,7 +76,8 @@ def main():
         "rustc": version_of("rustc", "-V"),
         "cargo": version_of("cargo", "-V"),
         "ndk": os.environ.get("ANDROID_NDK_VERSION"),
-        "xcode": os.environ.get("XCODE_VERSION"),
+        # A dry run can skip Apple's job, leaving its output empty.
+        "xcode": os.environ.get("XCODE_VERSION") or None,
         "gradle": os.environ.get("GRADLE_VERSION"),
         "runner_image": os.environ.get("ImageOS", "") + " " + os.environ.get("ImageVersion", ""),
         "rustflags": os.environ.get("RUSTFLAGS"),

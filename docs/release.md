@@ -54,6 +54,11 @@ workflow adds the hashes, provenance and size lines after them.
    `gh attestation verify <file> -R peakpassvpn/sail`, and that SwiftPM
    resolves the tag.
 
+The release manifest records the NDK revision passed to Gradle and the
+Xcode version and build used for the Apple slices and XCFramework. If the
+runners used different Xcode builds, the field lists each one once. A dry
+run with Apple disabled leaves `xcode` null.
+
 ## A patch release from a tag
 
 When `master` already holds changes that must not ship yet, a patch
