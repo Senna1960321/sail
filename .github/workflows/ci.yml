@@ -239,6 +239,9 @@ jobs:
           fetch-depth: 0
           submodules: true
 
+      - name: performance report regressions
+        run: python3 tools/perf/test_report.py
+
       # Nothing with local paths, run logs or evidence reaches the public repository.
       - name: commit guard regressions
         run: python3 tools/test-sensitive-check.py
@@ -2118,7 +2121,7 @@ jobs:
           merge-multiple: true
 
       - name: merge
-        run: tools/perf/report.py merge parts/*.json > perf.json
+        run: tools/perf/report.py merge-linux parts > perf.json
 
       # Numbers, metric names and the commit only: it is public.
       - name: sensitive

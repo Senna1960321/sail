@@ -9,6 +9,10 @@
     report.py merge PERF.json... > perf.json
         One file of the files of one commit's jobs.
 
+    report.py merge-linux PARTS_DIR > perf.json
+        Merge the Linux measurement and size artifacts from a CI run.
+        Dispatches can also place the independent macOS report in PARTS_DIR.
+
     report.py check PERF.json
         Fails unless the file is numbers only: the schema, a commit, metric
         names of [a-z0-9_.-] and numbers. Run before it is published.
@@ -29,6 +33,7 @@ import os
 import re
 import statistics
 import sys
+from pathlib import Path
 
 # metric suffix -> (largest growth against the last scheduled or tag run, against the
 # last release, or None; source). The design's section 6, set from the
@@ -101,8 +106,19 @@ def collect(args):
     print()
 
 
+def linux_parts(parts):
+    # A dispatch runs perf-macos concurrently. Its shared FFI metric names
+    # must never be mistaken for extra Linux calibration rounds.
+    measurements = sorted(parts.glob("perf-measure-*.json"))
+    if not measurements:
+        sys.exit("no Linux perf-measure artifacts")
+    # Calibration runs deliberately skip the size jobs.
+    return measurements + sorted(parts.glob("perf-size-*.json"))
+
+
 def merge(args):
-    files = [load(p) for p in args.files]
+    paths = linux_parts(args.parts) if args.command == "merge-linux" else args.files
+    files = [load(p) for p in paths]
     shas = {f["sha"] for f in files}
     if len(shas) != 1:
         sys.exit(f"files of different commits: {sorted(shas)}")
@@ -151,6 +167,13 @@ def compare(args):
     against = [("master", load(args.base))]
     if args.release:
         against.append(("release", load(args.release)))
+    # Older dispatches could mix both platforms in one baseline. Footprint
+    # is macOS-only. Keep the Linux-only RSS metrics and all non-FFI data.
+    rss = {"ffi.mobile.idle_rss_kb", "ffi.mobile.held_kb_per_connection"}
+    footprint = {"ffi.mobile.idle_footprint_kb", "ffi.mobile.held_footprint_kb_per_connection"}
+    mixed = set()
+    if rss.intersection(new["metrics"]):
+        mixed = {name for name, base in against if footprint.intersection(base["metrics"])}
     crossed = []
     lines = ["| metric | new | " + " | ".join(f"{n} ({b['sha'][:8]})" for n, b in against) + " | limit |",
              "| --- | --- | " + " | ".join("---" for _ in against) + " | --- |"]
@@ -159,6 +182,8 @@ def compare(args):
         cells = []
         for which, base in against:
             old = base["metrics"].get(metric)
+            if which in mixed and metric.startswith("ffi.mobile.") and metric not in rss:
+                old = None
             if old is None or not old["median"]:
                 cells.append("—")
                 continue
@@ -172,6 +197,8 @@ def compare(args):
             f"{limits[0]:.0%}" if limits else "—")
         lines.append(f"| {metric} | {now['median']:.6g} | " + " | ".join(cells) + f" | {limit_text} |")
     print("\n".join(lines))
+    for which in sorted(mixed):
+        print(f"\nShared FFI comparisons against {which} omitted because it includes macOS samples.")
     if crossed:
         print("\nOver the limit:\n" + "\n".join(f"- {c}" for c in crossed))
         sys.exit(CROSSED)
@@ -186,6 +213,8 @@ def main():
     c.add_argument("logs", nargs="+")
     m = sub.add_parser("merge")
     m.add_argument("files", nargs="+")
+    linux = sub.add_parser("merge-linux")
+    linux.add_argument("parts", type=Path)
     h = sub.add_parser("check")
     h.add_argument("file")
     k = sub.add_parser("compare")
@@ -193,7 +222,8 @@ def main():
     k.add_argument("base")
     k.add_argument("--release")
     args = parser.parse_args()
-    {"collect": collect, "merge": merge, "check": check, "compare": compare}[args.command](args)
+    commands = {"collect": collect, "merge": merge, "merge-linux": merge, "check": check, "compare": compare}
+    commands[args.command](args)
 
 
 if __name__ == "__main__":
