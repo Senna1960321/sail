@@ -19,8 +19,8 @@
 #       the XCFramework from the slices in <dir>/lib/<target>.
 #
 # Writes <out dir>/ship, <out dir>/symbols and <out dir>/ids.txt, as the
-# other release scripts do. Needs SOURCE_DATE_EPOCH, Xcode, GNU tar (gtar)
-# and the Rust targets below.
+# other release scripts do. Needs SOURCE_DATE_EPOCH, Xcode, Python 3,
+# GNU tar (gtar) and the Rust targets below.
 
 set -euo pipefail
 
@@ -50,6 +50,8 @@ IOS=aarch64-apple-ios
 SIMULATOR="aarch64-apple-ios-sim x86_64-apple-ios"
 
 work=$(mktemp -d)
+
+trap 'rm -rf "$work"' EXIT
 
 # sail for macOS for one darwin target, with its own dSYM.
 cli() {
@@ -104,13 +106,29 @@ xcframework() {
 		-library "$work/macos/libsail.a" -headers "$headers" \
 		-output "$work/SailC.xcframework"
 
-	# The zip SwiftPM fetches: fixed order and times. Its SHA-256 is the
-	# checksum Package.swift gives.
-	stamp=$(TZ=UTC date -r "$SOURCE_DATE_EPOCH" +%Y%m%d%H%M.%S)
+	# Xcode can list the same slices in a different order across runs.
+	python3 - "$work/SailC.xcframework/Info.plist" <<'PYTHON'
+import plistlib
+import sys
+
+with open(sys.argv[1], "rb") as f:
+    info = plistlib.load(f)
+info["AvailableLibraries"].sort(key=lambda item: item["LibraryIdentifier"])
+for library in info["AvailableLibraries"]:
+    library["SupportedArchitectures"].sort()
+with open(sys.argv[1], "wb") as f:
+    plistlib.dump(info, f)
+PYTHON
+
+	# SwiftPM checks the exact zip bytes. Write a fresh archive so obsolete
+	# entries cannot survive a rebuild, and interpret the touch stamp in UTC.
 	(
 		cd "$work"
+		export TZ=UTC
+		stamp=$(date -r "$SOURCE_DATE_EPOCH" +%Y%m%d%H%M.%S)
 		find SailC.xcframework -exec touch -h -t "$stamp" {} +
-		find SailC.xcframework | LC_ALL=C sort | TZ=UTC zip -q -X -D -@ "$out/ship/SailC.xcframework.zip"
+		find SailC.xcframework | LC_ALL=C sort | zip -q -X -D -@ SailC.xcframework.zip
+		mv SailC.xcframework.zip "$out/ship/"
 	)
 	echo "SailC.xcframework.zip " >>"$out/ids.txt"
 }
@@ -136,7 +154,7 @@ case ${3:-} in
 	for target in $MACOS; do cli "$target"; done
 	for target in $MACOS $IOS $SIMULATOR; do slice "$target"; done
 	xcframework "$out"
-	rm -rf "$out/lib"
+	rm -rf "${out:?}/lib"
 	;;
 *)
 	echo "build-apple: unknown mode $3" >&2; exit 2
