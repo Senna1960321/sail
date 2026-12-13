@@ -22,6 +22,11 @@ CFG_COMMIT_DATE=$(git log --format="%ci" -n 1)
 SAIL_RUSTFLAGS="--remap-path-prefix=$ROOT=/sail"
 SAIL_RUSTFLAGS+=" --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
 SAIL_RUSTFLAGS+=" --remap-path-prefix=$(rustc --print sysroot)=/rust"
+# The musl cross linkers can omit the ELF note by default. Keep a
+# deterministic ID in both the stripped executable and its debug file.
+case $target in
+*-linux-musl*) SAIL_RUSTFLAGS+=" -C link-arg=-Wl,--build-id=sha1" ;;
+esac
 export CFG_COMMIT_HASH CFG_COMMIT_DATE SAIL_RUSTFLAGS
 
 # A router build: every feature, sized by the dist-router profile, with

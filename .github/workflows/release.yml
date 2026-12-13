@@ -200,6 +200,27 @@ jobs:
           VARIANT: ${{ matrix.variant }}
         run: scripts/release/build-cli.sh "$TARGET" "$VERSION" out "$VARIANT"
 
+      - name: check Linux build IDs
+        if: contains(matrix.target, '-linux-musl')
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ inputs.version }}
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          build=$TARGET${VARIANT:+-$VARIANT}
+          name=sail-$VERSION-$build
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          readobj=$(rustc --print sysroot)/lib/rustlib/$host/bin/llvm-readobj
+          build_id() {
+            "$readobj" --notes "$1" | sed -n 's/^ *Build ID: *//p'
+          }
+          tar -xzOf "out/ship/$name.tar.gz" "$name/sail" > "$RUNNER_TEMP/sail"
+          id=$(build_id "$RUNNER_TEMP/sail")
+          [[ $id =~ ^[0-9a-f]{40}$ ]] || { echo "missing build ID in $name"; exit 1; }
+          [[ $(build_id "out/symbols/sail-$build.debug") == "$id" ]] ||
+            { echo "debug build ID differs for $name"; exit 1; }
+          grep -Fx "$name.tar.gz $id" out/ids.txt
+
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: cli-${{ matrix.target }}${{ matrix.variant && format('-{0}', matrix.variant) || '' }}
