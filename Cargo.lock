@@ -393,7 +393,7 @@ dependencies = [
 [[package]]
 name = "btls"
 version = "0.5.6"
-source = "git+https://github.com/peakpassvpn/btls.git?rev=fd5a6885388bb3a05ef4ec14ae1a920a31f0f8b5#fd5a6885388bb3a05ef4ec14ae1a920a31f0f8b5"
+source = "git+https://github.com/peakpassvpn/btls.git?rev=f29a74c7ea16d0a5c3a15be3bcf6b39f37f32f52#f29a74c7ea16d0a5c3a15be3bcf6b39f37f32f52"
 dependencies = [
  "bitflags 2.13.2",
  "btls-sys",
@@ -405,7 +405,7 @@ dependencies = [
 [[package]]
 name = "btls-sys"
 version = "0.5.6"
-source = "git+https://github.com/peakpassvpn/btls.git?rev=fd5a6885388bb3a05ef4ec14ae1a920a31f0f8b5#fd5a6885388bb3a05ef4ec14ae1a920a31f0f8b5"
+source = "git+https://github.com/peakpassvpn/btls.git?rev=f29a74c7ea16d0a5c3a15be3bcf6b39f37f32f52#f29a74c7ea16d0a5c3a15be3bcf6b39f37f32f52"
 dependencies = [
  "bindgen 0.73.2",
  "cmake",
