@@ -22,10 +22,16 @@ slice aarch64-apple-darwin macosx arm64-apple-macos13.0
 slice x86_64-apple-darwin macosx x86_64-apple-macos13.0
 
 archive=ship/SailC.xcframework.zip
-TZ=UTC "$here/build-apple.sh" 0.1.0 "$work/first" --xcframework "$work"
+(
+	umask 022
+	TZ=UTC "$here/build-apple.sh" 0.1.0 "$work/first" --xcframework "$work"
+)
 mkdir -p "$work/again/ship"
 zip -q -j "$work/again/$archive" "$work/sample.c"
-TZ=Asia/Shanghai "$here/build-apple.sh" 0.1.0 "$work/again" --xcframework "$work"
+(
+	umask 077
+	TZ=Asia/Shanghai "$here/build-apple.sh" 0.1.0 "$work/again" --xcframework "$work"
+)
 cmp "$work/first/$archive" "$work/again/$archive"
 
 python3 - "$work/first/$archive" <<'PY'
@@ -38,5 +44,6 @@ with zipfile.ZipFile(sys.argv[1]) as archive:
     ids = [item["LibraryIdentifier"] for item in info["AvailableLibraries"]]
     assert len(set(ids)) == 3 and ids == sorted(ids), ids
     for entry in archive.infolist():
+        assert (entry.external_attr >> 16) & 0o777 == 0o644, entry
         assert entry.date_time == (2023, 11, 14, 22, 13, 20), entry
 PY

@@ -126,6 +126,8 @@ PYTHON
 		cd "$work"
 		export TZ=UTC
 		stamp=$(date -r "$SOURCE_DATE_EPOCH" +%Y%m%d%H%M.%S)
+		# zip -X still stores the mode. These staged files are all non-executable.
+		find SailC.xcframework -type f -exec chmod 0644 {} +
 		find SailC.xcframework -exec touch -h -t "$stamp" {} +
 		find SailC.xcframework | LC_ALL=C sort | zip -q -X -D -@ SailC.xcframework.zip
 		mv SailC.xcframework.zip "$out/ship/"
