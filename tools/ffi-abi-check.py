@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The C ABI only grows (docs/ffi.md, Compatibility): every function in the
-header of the latest release keeps its signature, and SailPlatform keeps its
-fields in order, new ones only at the end.
+header of the latest release keeps its signature, including the types of its
+handles. SailPlatform keeps its fields in order, new ones only at the end.
 
     tools/ffi-abi-check.py [TAG]
 
@@ -44,6 +44,12 @@ def functions(text):
     return found
 
 
+def handle_types(text):
+    """Scalar handle typedefs in the generated header, separate from structs and callbacks."""
+    aliases = re.findall(r"\btypedef\s+([^;{}()]+?)\s+(Sail\w+)\s*;", without_comments(text))
+    return {name: " ".join(base.split()) for base, name in aliases}
+
+
 def platform_fields(text):
     """SailPlatform's fields, in order."""
     match = re.search(r"typedef struct SailPlatform\s*\{(.*?)\}\s*SailPlatform\s*;", without_comments(text), re.S)
@@ -66,6 +72,10 @@ def main():
         now = f.read()
     exempt = CHANGED_BEFORE_THE_RULE.get(tag, set())
     problems = []
+    handles = handle_types(now)
+    for name, base in sorted(handle_types(released).items()):
+        if handles.get(name) != base:
+            problems.append(f"{name}: was {base} in {tag}, now {handles.get(name, 'missing')}")
     current = functions(now)
     for name, declaration in sorted(functions(released).items()):
         if name in exempt:
@@ -78,7 +88,7 @@ def main():
     if is_[: len(was)] != was:
         problems.append(f"SailPlatform: its fields since {tag} are no longer the first, in order")
     if problems:
-        print("ffi-abi-check: a released function or field changed; a change is a new function "
+        print("ffi-abi-check: a released handle, function or field changed; a change is a new function "
               "(sail_x2), and SailPlatform grows only at its end:")
         for problem in problems:
             print("  " + problem)
