@@ -25,6 +25,7 @@ as a workflow artifact of a public repository.
 
 import argparse
 import json
+import math
 import os
 import re
 import statistics
@@ -66,6 +67,20 @@ def threshold(metric):
     return None
 
 
+def finite(value):
+    # json accepts NaN and Infinity, and a finite-looking exponent can overflow.
+    number = float(value)
+    if not math.isfinite(number):
+        sys.exit("non-finite performance value")
+    return number
+
+
+def median(values):
+    # Even when each input is finite, averaging the two middle values can overflow.
+    result = statistics.median(values)
+    return finite(result) if isinstance(result, float) else result
+
+
 def collect(args):
     rounds = {}
     for path in args.logs:
@@ -73,7 +88,7 @@ def collect(args):
             for line in f:
                 if not line.startswith("PERF "):
                     continue
-                row = json.loads(line[5:])
+                row = json.loads(line[5:], parse_constant=finite, parse_float=finite)
                 # cli.py names its profile; perf_tests is the FFI's, the mobile.
                 prefix = "cli." + row.pop("profile") if "profile" in row else "ffi.mobile"
                 row.pop("round", None)
@@ -91,7 +106,7 @@ def collect(args):
             "schema": 1,
             "sha": args.sha,
             "metrics": {
-                name: {"median": statistics.median(values), "rounds": values}
+                name: {"median": median(values), "rounds": values}
                 for name, values in sorted(rounds.items())
             },
         },
@@ -113,7 +128,7 @@ def merge(args):
                 # The same measurement in several jobs (calibration): their
                 # rounds together.
                 rounds = metrics[name]["rounds"] + value["rounds"]
-                metrics[name] = {"median": statistics.median(rounds), "rounds": rounds}
+                metrics[name] = {"median": median(rounds), "rounds": rounds}
             else:
                 metrics[name] = value
     json.dump({"schema": 1, "sha": shas.pop(), "metrics": dict(sorted(metrics.items()))},
@@ -143,7 +158,7 @@ def check(args):
 
 def load(path):
     with open(path) as f:
-        return json.load(f)
+        return json.load(f, parse_constant=finite, parse_float=finite)
 
 
 def compare(args):
