@@ -17,6 +17,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import tomllib
 
 HERE = pathlib.Path(__file__).resolve().parent
 
@@ -28,17 +29,35 @@ def git(cwd, *args, check=True):
     return r.stdout.strip()
 
 
+def dependencies(manifest):
+    """Visit Cargo dependency tables, never unrelated package metadata."""
+    yield from manifest.get("workspace", {}).get("dependencies", {}).values()
+    for group in (manifest, *manifest.get("target", {}).values()):
+        for table in ("dependencies", "dev-dependencies", "build-dependencies"):
+            yield from group.get(table, {}).values()
+    for patch in manifest.get("patch", {}).values():
+        yield from patch.values()
+    yield from manifest.get("replace", {}).values()
+
+
 def pins(repo, fork):
     """The revisions sail's manifests pin for `fork`, as {rev: [file, ...]}."""
-    url = re.compile(r'git\s*=\s*"https://github\.com/' + re.escape(fork) + r'(?:\.git)?"[^}]*rev\s*=\s*"([0-9a-f]{7,40})"')
+    url = f"https://github.com/{fork}"
     found = {}
     for path in sorted(repo.glob("**/Cargo.toml")):
-        if "target" in path.parts:
+        relative = path.relative_to(repo)
+        if "target" in relative.parts:
             continue
-        for rev in url.findall(path.read_text()):
-            files = found.setdefault(rev, [])
-            if str(path.relative_to(repo)) not in files:
-                files.append(str(path.relative_to(repo)))
+        with path.open("rb") as f:
+            manifest = tomllib.load(f)
+        for spec in dependencies(manifest):
+            if not isinstance(spec, dict) or spec.get("git") not in (url, url + ".git"):
+                continue
+            rev = spec.get("rev", "")
+            if re.fullmatch(r"[0-9a-f]{7,40}", rev):
+                files = found.setdefault(rev, [])
+                if str(relative) not in files:
+                    files.append(str(relative))
     return found
 
 
