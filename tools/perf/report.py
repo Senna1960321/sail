@@ -33,6 +33,7 @@ import os
 import re
 import statistics
 import sys
+from decimal import Decimal
 from pathlib import Path
 
 # metric suffix -> (largest growth against the last scheduled or tag run, against the
@@ -187,9 +188,11 @@ def compare(args):
             if old is None or not old["median"]:
                 cells.append("—")
                 continue
-            growth = now["median"] / old["median"] - 1
+            # At the limit, binary floats can turn 102 / 100 - 1 into
+            # slightly more than 2%. Compare the reported decimal values.
+            growth = Decimal(str(now["median"])) / Decimal(str(old["median"])) - 1
             limit = limits and (limits[0] if which == "master" else limits[1])
-            over = limit is not None and growth > limit
+            over = limit is not None and growth > Decimal(str(limit))
             if over:
                 crossed.append(f"{metric}: +{growth:.1%} against {which} (limit {limit:.0%})")
             cells.append(f"{'**' if over else ''}{growth:+.1%}{'**' if over else ''}")

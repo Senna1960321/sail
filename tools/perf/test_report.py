@@ -68,6 +68,20 @@ class Reports(unittest.TestCase):
         self.assertIn(f"| {START} | 30 | **+200.0%** | — |",
                       self.report("compare", now, linux, "--release", mixed, expected=3))
 
+    def test_retained_metrics_must_exceed_the_limit(self):
+        mixed = self.write("legacy", {FOOTPRINT: [6000], RSS: [1000], SIZE: [10500]})
+        release = self.write("release", {SIZE: [10200]})
+        at_limit = self.write("current", {RSS: [1070], SIZE: [10710]})
+        table = self.report("compare", at_limit, mixed, "--release", release)
+        self.assertIn(f"| {RSS} | 1070 | +7.0% | — |", table)
+        self.assertIn(f"| {SIZE} | 10710 | +2.0% | +5.0% |", table)
+
+        over = self.write("larger", {RSS: [1071], SIZE: [10711]})
+        warnings = self.report("compare", over, mixed, "--release", release, expected=3)
+        self.assertIn(f"{RSS}: +7.1% against master", warnings)
+        self.assertIn(f"{SIZE}: +2.0% against master", warnings)
+        self.assertIn(f"{SIZE}: +5.0% against release", warnings)
+
     def test_standalone_macos_comparison_is_unchanged(self):
         mac = self.write("perf-macos", {START: [190], FOOTPRINT: [6000]})
         self.assertIn(f"| {START} | 190 | +0.0% |", self.report("compare", mac, mac))
