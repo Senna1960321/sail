@@ -11,13 +11,13 @@ one or more per round and build) and results/server/results/*/summary.json
 the same build (a calibration), the spread of the ratios is the noise.
 """
 
-import glob
 import json
 import math
 import os
 import re
 import statistics
 import sys
+from pathlib import Path
 
 # metric -> (the side that is worse, the limit): an alert when the whole
 # 95% interval lies past it. From the calibration of 2026-10-14 (one build
@@ -83,10 +83,13 @@ def netem(run_dir):
     """(cell, metric) -> [new/base per round]."""
     rounds = {}
     for which in ("base", "new"):
-        for path in glob.glob(f"{run_dir}/results/{which}/r*/results/*/summary.json"):
-            n = int(re.search(r"/r(\d+)/", path).group(1))
+        for directory in (Path(run_dir) / "results" / which).glob("r*"):
+            match = re.fullmatch(r"r(\d+)", directory.name)
+            if not match:
+                continue
             # A round may hold several summaries, one a run.py run.
-            rounds.setdefault(n, {}).setdefault(which, {}).update(netem_metrics(path))
+            for path in directory.glob("results/*/summary.json"):
+                rounds.setdefault(int(match[1]), {}).setdefault(which, {}).update(netem_metrics(path))
     ratios = {}
     for n, sides in sorted(rounds.items()):
         if set(sides) != {"base", "new"}:
@@ -101,7 +104,7 @@ def netem(run_dir):
 def server(run_dir):
     """(cell, metric) -> (ratio, low, high), as server-accept paired them."""
     out = {}
-    for path in glob.glob(f"{run_dir}/results/server/results/*/summary.json"):
+    for path in (Path(run_dir) / "results/server/results").glob("*/summary.json"):
         with open(path) as f:
             for name, row in json.load(f).items():
                 if "ratio" not in row:
