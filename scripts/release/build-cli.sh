@@ -16,7 +16,8 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$ROOT"
 
 : "${SOURCE_DATE_EPOCH:?}"
-CFG_COMMIT_HASH=$(git log --pretty=format:'%h' -n 1)
+# Match the Makefile regardless of core.abbrev or the checkout's object count.
+CFG_COMMIT_HASH=$(git rev-parse HEAD | cut -c 1-7)
 CFG_COMMIT_DATE=$(git log --format="%ci" -n 1)
 # No build machine's paths in what ships.
 SAIL_RUSTFLAGS="--remap-path-prefix=$ROOT=/sail"

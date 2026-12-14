@@ -17,6 +17,12 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$ROOT"
 
 : "${SOURCE_DATE_EPOCH:?}"
+# Match the release CLI's fixed commit prefix. Preserve an explicit
+# build hash and the fallback for source trees outside Git.
+if [ -e .git ] && [ -z "${CFG_COMMIT_HASH:-}" ]; then
+	CFG_COMMIT_HASH=$(git rev-parse HEAD | cut -c 1-7)
+	export CFG_COMMIT_HASH
+fi
 # No build machine's paths in what ships.
 SAIL_RUSTFLAGS="--remap-path-prefix=$ROOT=/sail"
 SAIL_RUSTFLAGS+=" --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"

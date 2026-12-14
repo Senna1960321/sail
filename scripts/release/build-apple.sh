@@ -36,7 +36,8 @@ cd "$ROOT"
 export MACOSX_DEPLOYMENT_TARGET=13.0
 export IPHONEOS_DEPLOYMENT_TARGET=15.0
 export CFG_COMMIT_HASH CFG_COMMIT_DATE
-CFG_COMMIT_HASH=$(git log --pretty=format:'%h' -n 1)
+# Match the Makefile regardless of core.abbrev or the checkout's object count.
+CFG_COMMIT_HASH=$(git rev-parse HEAD | cut -c 1-7)
 CFG_COMMIT_DATE=$(git log --format="%ci" -n 1)
 # No build machine's paths in what ships. rustc writes each file's dSYM
 # itself (packed): dsymutil run later cannot find the objects LTO removed.
