@@ -43,6 +43,17 @@ cffaedfe | cefaedfe | cafebabe) # Mach-O, thin or universal
 	# lipo put together, one dsymutil makes of the parts' dSYMs.
 	dsym=${DSYM:-$file.dSYM}
 	[ -d "$dsym" ] || { echo "split-symbols: no $dsym" >&2; exit 1; }
+	# A previous build's dSYM can still be present. Match every slice
+	# before replacing the symbols or stripping the binary.
+	uuid_list() {
+		dwarfdump --uuid "$1" | awk '/^UUID:/ { print $2, $3 }' | LC_ALL=C sort
+	}
+	expected=$(uuid_list "$file")
+	actual=$(uuid_list "$dsym")
+	if [ -z "$expected" ] || [ "$expected" != "$actual" ]; then
+		echo "split-symbols: dSYM UUID mismatch: $dsym for $file" >&2
+		exit 1
+	fi
 	# cargo puts a link to the one in deps/ beside the file.
 	mkdir -p "$out/$name.dSYM"
 	cp -RL "$dsym/." "$out/$name.dSYM/"

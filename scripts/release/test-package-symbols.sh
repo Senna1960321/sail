@@ -28,6 +28,16 @@ Darwin)
 		[ "$(dwarfdump --uuid "$dsym" | awk '{ print $2 }')" = "$uuid" ]
 		grep -Fx "sail-0.1.0-$target.tar.gz $uuid" out/ids.txt
 	done
+
+	# A stale DSYM override must not associate another binary's UUID with this archive.
+	if DSYM="$work/x86_64-apple-darwin/sail.dSYM" "$here/package-cli.sh" \
+		aarch64-apple-darwin 0.1.0 aarch64-apple-darwin/sail mismatch 2>err; then
+		echo "packaged a CLI with another executable's dSYM" >&2
+		exit 1
+	fi
+	grep -F 'dSYM UUID mismatch' err
+	test ! -e mismatch/ids.txt
+	test ! -e mismatch/ship/sail-0.1.0-aarch64-apple-darwin.tar.gz
 	;;
 Linux)
 	target=$(rustc -vV | sed -n 's/^host: //p')
