@@ -425,12 +425,37 @@ impl RuntimeManager {
         );
     }
 
+    /// Whether a detected change carries no effective difference and should
+    /// not tear down active connections or TUN flows. Explicit host resets
+    /// (`HostPush`) and wake transitions (`Wake`) are never skipped here.
+    fn is_noop_detected_change(&self, change: &net::network::NetworkChange) -> bool {
+        if !change.old.differences(&change.new).is_empty() {
+            return false;
+        }
+        match change.reason {
+            net::network::ChangeReason::State => true,
+            net::network::ChangeReason::DefaultInterface => match self.env.auto_interface.get() {
+                Some(auto) => auto.current() == change.new.interface,
+                None => true,
+            },
+            net::network::ChangeReason::HostPush | net::network::ChangeReason::Wake => false,
+        }
+    }
+
     /// What the instance does when the network changes so that connections
     /// made on the one before do not survive, as sing-box resets its
     /// network (route/network.go:493-520): the DNS answers kept and the
     /// connections the DNS servers keep go, the connections go, and the
     /// TUN's flows; then a line in the log, which tests measure by.
     async fn network_moved(&self, change: &net::network::NetworkChange) {
+        if self.is_noop_detected_change(change) {
+            tracing::debug!(
+                "network changed: generation {}, reason={}, no effective change; skipped",
+                change.generation,
+                change.reason,
+            );
+            return;
+        }
         let started = std::time::Instant::now();
         let _update = self.update.lock().await;
         self.dns_client.load().network_changed().await;
@@ -1846,16 +1871,19 @@ async fn follow_default_interface(manager: Arc<RuntimeManager>) {
         settle(&changed, SETTLE_QUIET, SETTLE_MAX).await;
         // The instance's detector, whatever the configuration running says
         // of detection now: what a reload kept may still send by it.
-        let moved = match manager.env.auto_interface.get().cloned() {
+        // Only a change of the default interface itself triggers a
+        // DefaultInterface move; direct-subnet churn on other interfaces
+        // updates AutoInterface's table without resetting connections.
+        let default_changed = match manager.env.auto_interface.get().cloned() {
             Some(auto) => manager
                 .env
                 .scope
-                .spawn_blocking("default interface", move || auto.refresh())
+                .spawn_blocking("default interface", move || auto.refresh().default_changed)
                 .await
                 .unwrap_or(false),
             None => false,
         };
-        let reason = if moved {
+        let reason = if default_changed {
             net::network::ChangeReason::DefaultInterface
         } else {
             net::network::ChangeReason::State
@@ -1864,7 +1892,7 @@ async fn follow_default_interface(manager: Arc<RuntimeManager>) {
         follow_nat64(&manager).await;
         // The interface sail sends through moved though the state, pushed
         // or not detected, says nothing of it.
-        if moved && !told {
+        if default_changed && !told {
             manager.network().announce(reason);
         }
     }
@@ -3213,6 +3241,125 @@ mod tests {
         assert!(shutdown(ID));
         started.join().unwrap().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "outbound-direct")]
+    #[tokio::test]
+    async fn network_moved_skips_noop_detected_changes_and_closes_real_or_host_resets() {
+        use crate::control::events::ClosedBy;
+        use crate::net::network::{ChangeReason, NetworkChange, NetworkState, NetworkType};
+        use std::sync::Arc;
+
+        let config = config::from_string(r#"{"outbounds":[{"type":"direct"}]}"#).unwrap();
+        let on = |iface: &str, addr: &str| NetworkState {
+            interface: Some(iface.into()),
+            kind: Some(NetworkType::Wifi),
+            gateway: Some("192.168.1.1".parse().unwrap()),
+            addresses: vec![addr.parse().unwrap()],
+            ..Default::default()
+        };
+
+        let make_manager = |auto_iface: Option<&'static str>| {
+            let dial = Arc::new(net::DialDefaults::new(&config.route).unwrap());
+            let env = Arc::new(runtime::RuntimeEnv::default());
+            if let Some(iface) = auto_iface {
+                let detect: net::interface::Detect = match iface {
+                    "en0" => || Ok("en0".into()),
+                    "en1" => || Ok("en1".into()),
+                    _ => unreachable!(),
+                };
+                let _ = env
+                    .auto_interface
+                    .set(net::interface::AutoInterface::new(vec![], detect));
+            }
+            let instance =
+                app::instance::Instance::build(&config, config.route.rules.clone(), env, dial)
+                    .unwrap();
+            let (reload_tx, _reload_rx) = mpsc::channel(1);
+            let (shutdown_tx, _shutdown_rx) = mpsc::channel(1);
+            #[cfg(feature = "inbound-tun")]
+            let (network_change_tx, _network_change_rx) = mpsc::channel(1);
+            let manager = RuntimeManager::new(
+                #[cfg(feature = "auto-reload")]
+                0,
+                None,
+                #[cfg(feature = "auto-reload")]
+                false,
+                reload_tx,
+                shutdown_tx,
+                #[cfg(feature = "inbound-tun")]
+                network_change_tx,
+                &instance,
+            );
+            let (client, _peer) = tokio::io::duplex(64);
+            let sess = session::Session::default();
+            sess.state
+                .get::<net::dial::BoundInterface>()
+                .set(net::dial::Egress::DefaultRoute);
+            let (_stream, counter) = manager.stat_manager.stat_stream_id(Box::new(client), sess);
+            (manager, _stream, counter)
+        };
+
+        // 1. Empty DefaultInterface when auto_interface agrees with snapshot: skipped.
+        let (manager, _stream, counter) = make_manager(Some("en0"));
+        let en0 = Arc::new(on("en0", "192.168.1.2/24"));
+        let noop_default = NetworkChange {
+            generation: 2,
+            reason: ChangeReason::DefaultInterface,
+            old: en0.clone(),
+            new: en0.clone(),
+        };
+        manager.network_moved(&noop_default).await;
+        assert!(!counter.closer.is_closed());
+
+        // 2. Empty State change: skipped.
+        let noop_state = NetworkChange {
+            generation: 3,
+            reason: ChangeReason::State,
+            old: en0.clone(),
+            new: en0.clone(),
+        };
+        manager.network_moved(&noop_state).await;
+        assert!(!counter.closer.is_closed());
+
+        // 3. DefaultInterface with old == new, but auto_interface actually moved to en1:
+        // resets connections.
+        let (manager, _stream, counter) = make_manager(Some("en1"));
+        manager.network_moved(&noop_default).await;
+        assert_eq!(counter.closer.closed_by(), Some(ClosedBy::Network));
+
+        // 4. Explicit HostPush with old == new: must still reset connections.
+        let (manager, _stream, counter) = make_manager(Some("en0"));
+        let host_reset = NetworkChange {
+            generation: 4,
+            reason: ChangeReason::HostPush,
+            old: en0.clone(),
+            new: en0.clone(),
+        };
+        manager.network_moved(&host_reset).await;
+        assert_eq!(counter.closer.closed_by(), Some(ClosedBy::Network));
+
+        // 5. Real default interface change: closes affected connections.
+        let (manager, _stream, counter) = make_manager(Some("en1"));
+        let real_iface_move = NetworkChange {
+            generation: 5,
+            reason: ChangeReason::DefaultInterface,
+            old: en0.clone(),
+            new: Arc::new(on("en1", "10.0.0.2/24")),
+        };
+        manager.network_moved(&real_iface_move).await;
+        assert_eq!(counter.closer.closed_by(), Some(ClosedBy::Network));
+
+        // 6. Real DHCP address change on the same interface: closes affected connections.
+        let (manager, _stream, counter) = make_manager(Some("en0"));
+        let dhcp_change = NetworkChange {
+            generation: 6,
+            reason: ChangeReason::State,
+            old: en0,
+            new: Arc::new(on("en0", "192.168.1.3/24")),
+        };
+        manager.network_moved(&dhcp_change).await;
+        assert_eq!(counter.closer.closed_by(), Some(ClosedBy::Network));
     }
 
     #[test]

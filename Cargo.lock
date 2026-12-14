@@ -393,7 +393,7 @@ dependencies = [
 [[package]]
 name = "btls"
 version = "0.5.6"
-source = "git+https://github.com/peakpassvpn/btls.git?rev=fd5a6885388bb3a05ef4ec14ae1a920a31f0f8b5#fd5a6885388bb3a05ef4ec14ae1a920a31f0f8b5"
+source = "git+https://github.com/peakpassvpn/btls.git?rev=f29a74c7ea16d0a5c3a15be3bcf6b39f37f32f52#f29a74c7ea16d0a5c3a15be3bcf6b39f37f32f52"
 dependencies = [
  "bitflags 2.13.2",
  "btls-sys",
@@ -405,7 +405,7 @@ dependencies = [
 [[package]]
 name = "btls-sys"
 version = "0.5.6"
-source = "git+https://github.com/peakpassvpn/btls.git?rev=fd5a6885388bb3a05ef4ec14ae1a920a31f0f8b5#fd5a6885388bb3a05ef4ec14ae1a920a31f0f8b5"
+source = "git+https://github.com/peakpassvpn/btls.git?rev=f29a74c7ea16d0a5c3a15be3bcf6b39f37f32f52#f29a74c7ea16d0a5c3a15be3bcf6b39f37f32f52"
 dependencies = [
  "bindgen 0.73.2",
  "cmake",
@@ -2625,7 +2625,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "sail"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -2720,7 +2720,7 @@ dependencies = [
 
 [[package]]
 name = "sail-cli"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "argh",
  "libc",
@@ -2733,7 +2733,7 @@ dependencies = [
 
 [[package]]
 name = "sail-ffi"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "anyhow",
  "bindgen 0.72.1",

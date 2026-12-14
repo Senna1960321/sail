@@ -52,7 +52,9 @@ fn a_host_push_before_or_after_construction_excludes_unknown_os_capture_routes()
                 Some("en0")
             );
         }
-        assert!(!auto.refresh_from(|| panic!("host authority must avoid the OS query")));
+        assert!(!auto
+            .refresh_from(|| panic!("host authority must avoid the OS query"))
+            .any());
         network.push(host("en1"));
         assert_eq!(auto.current().as_deref(), Some("en1"));
         network.push(NetworkState::default());
@@ -133,7 +135,7 @@ fn a_late_os_lookup_cannot_publish_after_host_authority_begins() {
     entered.recv().unwrap();
     network.push(host("en1"));
     release.send(()).unwrap();
-    assert!(!task.join().unwrap());
+    assert!(!task.join().unwrap().any());
     assert_eq!(
         auto.state.load().default.as_deref(),
         Some("en0"),
@@ -171,10 +173,13 @@ fn a_late_lookup_rechecks_new_owned_names_without_a_host_push() {
 fn no_push_keeps_os_default_and_direct_subnet_selection() {
     let network = Network::default();
     let auto = AutoInterface::with_network(vec![], initial, network.clone());
-    assert!(auto.refresh_from(|| (
-        Ok("en1".into()),
-        vec![("192.0.2.0".parse().unwrap(), 24, "en2".into())]
-    )));
+    assert!(
+        auto.refresh_from(|| (
+            Ok("en1".into()),
+            vec![("192.0.2.0".parse().unwrap(), 24, "en2".into())]
+        ))
+        .default_changed
+    );
     assert_eq!(auto.current().as_deref(), Some("en1"));
     assert_eq!(
         auto.for_target("192.0.2.9".parse().unwrap()).as_deref(),
@@ -258,10 +263,13 @@ fn dynamic_owned_leases_filter_existing_os_cache_without_refresh() {
 fn a_push_naming_no_interface_leaves_egress_to_detection() {
     let network = Network::default();
     let auto = AutoInterface::with_network(vec![], initial, network.clone());
-    assert!(auto.refresh_from(|| (
-        Ok("en1".into()),
-        vec![("192.0.2.0".parse().unwrap(), 24, "en2".into())]
-    )));
+    assert!(
+        auto.refresh_from(|| (
+            Ok("en1".into()),
+            vec![("192.0.2.0".parse().unwrap(), 24, "en2".into())]
+        ))
+        .default_changed
+    );
     network.push(NetworkState {
         kind: Some(NetworkType::Wifi),
         ..Default::default()
@@ -272,7 +280,8 @@ fn a_push_naming_no_interface_leaves_egress_to_detection() {
         Some("en2")
     );
     assert!(
-        auto.refresh_from(|| (Ok("en3".into()), vec![])),
+        auto.refresh_from(|| (Ok("en3".into()), vec![]))
+            .default_changed,
         "detection goes on"
     );
     assert_eq!(auto.current().as_deref(), Some("en3"));

@@ -26,6 +26,23 @@ enum RefreshWarning {
     Missing(io::Error),
 }
 
+/// What [`AutoInterface::refresh`] found had changed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Refresh {
+    /// The default route's interface changed (including appearing or
+    /// disappearing).
+    pub default_changed: bool,
+    /// The set of directly connected interface subnets changed.
+    pub subnets_changed: bool,
+}
+
+impl Refresh {
+    /// Whether either the default interface or any direct subnet changed.
+    pub fn any(self) -> bool {
+        self.default_changed || self.subnets_changed
+    }
+}
+
 /// Finds the default interface's name.
 pub type Detect = fn() -> io::Result<String>;
 
@@ -85,12 +102,13 @@ impl AutoInterface {
         this
     }
 
-    /// Looks again, and says whether anything changed.
-    pub fn refresh(&self) -> bool {
+    /// Looks again, and reports whether the default interface or direct
+    /// subnets changed.
+    pub fn refresh(&self) -> Refresh {
         self.refresh_from(|| ((self.detect)(), subnets().unwrap_or_default()))
     }
 
-    fn refresh_from(&self, lookup: impl FnOnce() -> (io::Result<String>, Subnets)) -> bool {
+    fn refresh_from(&self, lookup: impl FnOnce() -> (io::Result<String>, Subnets)) -> Refresh {
         // Detection is left while the host's pushed state names the way
         // out; one that names none is no reason to stop looking.
         if self
@@ -98,15 +116,15 @@ impl AutoInterface {
             .as_ref()
             .is_some_and(|network| network.egress_view().host.is_some())
         {
-            return false;
+            return Refresh::default();
         }
         let (default, subnets) = lookup();
         let result = match &self.network {
             Some(network) => network.publish_automatic(|own| self.install(default, subnets, own)),
             None => Some(self.install(default, subnets, &[])),
         };
-        let Some((changed, warning)) = result else {
-            return false;
+        let Some((refresh, warning)) = result else {
+            return Refresh::default();
         };
         // Logging can call a host hook. Keep it outside network authority.
         match warning {
@@ -118,13 +136,13 @@ impl AutoInterface {
             }
             None => (),
         }
-        if changed {
+        if refresh.default_changed {
             tracing::info!(
                 "outbound traffic goes through {}",
                 self.current().as_deref().unwrap_or("no interface")
             );
         }
-        changed
+        refresh
     }
 
     fn excluded(&self, own: &[String], name: &str) -> bool {
@@ -136,7 +154,7 @@ impl AutoInterface {
         default: io::Result<String>,
         subnets: Subnets,
         own: &[String],
-    ) -> (bool, Option<RefreshWarning>) {
+    ) -> (Refresh, Option<RefreshWarning>) {
         let (default, warning) = match default {
             Ok(name) if self.skip.contains(&name) => (None, Some(RefreshWarning::Own(name))),
             Ok(name) if own.contains(&name) => {
@@ -145,18 +163,29 @@ impl AutoInterface {
             Ok(name) => (Some(name), None),
             Err(error) => (None, Some(RefreshWarning::Missing(error))),
         };
-        let subnets = subnets
+        let mut subnets: Subnets = subnets
             .into_iter()
             // Keep the OS observation behind a dynamic lease mask, so final
             // release takes effect without waiting for another OS refresh.
             .filter(|(_, _, name)| !self.skip.contains(name))
+            .map(|(address, len, name)| {
+                let (network, len) = normalize_prefix(address, len);
+                (network, len, name)
+            })
             .collect();
+        subnets.sort();
+        subnets.dedup();
         let state = State { default, subnets };
-        if **self.state.load() == state {
-            return (false, warning);
+        let prev = self.state.load();
+        let refresh = Refresh {
+            default_changed: prev.default != state.default,
+            subnets_changed: prev.subnets != state.subnets,
+        };
+        if !refresh.any() {
+            return (refresh, warning);
         }
         self.state.store(Arc::new(state));
-        (true, warning)
+        (refresh, warning)
     }
 
     /// The interface to send to `target` through.
@@ -215,6 +244,21 @@ impl AutoInterface {
             None => state.default.as_ref(),
         };
         default.filter(|name| !self.excluded(own, name)).cloned()
+    }
+}
+
+fn normalize_prefix(address: IpAddr, len: u8) -> (IpAddr, u8) {
+    match address {
+        IpAddr::V4(v4) => {
+            let len = len.min(32);
+            let mask = u32::MAX.checked_shl(32 - u32::from(len)).unwrap_or(0);
+            (IpAddr::V4((u32::from(v4) & mask).into()), len)
+        }
+        IpAddr::V6(v6) => {
+            let len = len.min(128);
+            let mask = u128::MAX.checked_shl(128 - u32::from(len)).unwrap_or(0);
+            (IpAddr::V6((u128::from(v6) & mask).into()), len)
+        }
     }
 }
 
@@ -774,6 +818,109 @@ mod tests {
             start + 15,
         );
         assert_eq!(parse(&address, &netmask), None);
+    }
+
+    #[test]
+    fn secondary_subnet_churn_and_reordering_do_not_change_default() {
+        let auto = AutoInterface::new(vec!["tun0".into()], fixed);
+        let initial = auto.refresh_from(|| {
+            (
+                Ok("en0".into()),
+                vec![
+                    ("192.168.1.10".parse().unwrap(), 24, "en0".into()),
+                    ("2001:db8:1::11".parse().unwrap(), 64, "en0".into()),
+                    ("fe80::1".parse().unwrap(), 64, "awdl0".into()),
+                ],
+            )
+        });
+        assert!(initial.default_changed || initial.subnets_changed);
+
+        // Reordered OS enumeration and privacy IPv6 rotation in the same /64:
+        // neither default nor normalized subnets changed.
+        let same = auto.refresh_from(|| {
+            (
+                Ok("en0".into()),
+                vec![
+                    ("fe80::2".parse().unwrap(), 64, "awdl0".into()),
+                    ("2001:db8:1::99".parse().unwrap(), 64, "en0".into()),
+                    ("192.168.1.10".parse().unwrap(), 24, "en0".into()),
+                    ("2001:db8:1::aa".parse().unwrap(), 64, "en0".into()),
+                ],
+            )
+        });
+        assert_eq!(
+            same,
+            Refresh {
+                default_changed: false,
+                subnets_changed: false,
+            }
+        );
+
+        // A secondary interface adds a new subnet while the default interface stays en0.
+        let added = auto.refresh_from(|| {
+            (
+                Ok("en0".into()),
+                vec![
+                    ("192.168.1.10".parse().unwrap(), 24, "en0".into()),
+                    ("2001:db8:1::99".parse().unwrap(), 64, "en0".into()),
+                    ("fe80::2".parse().unwrap(), 64, "awdl0".into()),
+                    ("10.20.30.1".parse().unwrap(), 24, "llw0".into()),
+                ],
+            )
+        });
+        assert_eq!(
+            added,
+            Refresh {
+                default_changed: false,
+                subnets_changed: true,
+            }
+        );
+        assert_eq!(
+            auto.for_target("10.20.30.9".parse().unwrap()).as_deref(),
+            Some("llw0")
+        );
+
+        // Switching the default interface sets default_changed.
+        let moved = auto.refresh_from(|| {
+            (
+                Ok("en1".into()),
+                vec![
+                    ("192.168.1.10".parse().unwrap(), 24, "en0".into()),
+                    ("2001:db8:1::99".parse().unwrap(), 64, "en0".into()),
+                    ("fe80::2".parse().unwrap(), 64, "awdl0".into()),
+                    ("10.20.30.1".parse().unwrap(), 24, "llw0".into()),
+                ],
+            )
+        });
+        assert_eq!(
+            moved,
+            Refresh {
+                default_changed: true,
+                subnets_changed: false,
+            }
+        );
+        assert_eq!(auto.current().as_deref(), Some("en1"));
+
+        // Losing the default interface also sets default_changed.
+        let lost = auto.refresh_from(|| {
+            (
+                Err(io::Error::new(io::ErrorKind::NotFound, "no route")),
+                vec![
+                    ("192.168.1.10".parse().unwrap(), 24, "en0".into()),
+                    ("2001:db8:1::99".parse().unwrap(), 64, "en0".into()),
+                    ("fe80::2".parse().unwrap(), 64, "awdl0".into()),
+                    ("10.20.30.1".parse().unwrap(), 24, "llw0".into()),
+                ],
+            )
+        });
+        assert_eq!(
+            lost,
+            Refresh {
+                default_changed: true,
+                subnets_changed: false,
+            }
+        );
+        assert_eq!(auto.current(), None);
     }
 
     #[cfg(unix)]

@@ -5568,11 +5568,13 @@ mod tests {
 
     #[test]
     fn native_json_allows_absolute_ui_and_cache_paths_but_rejects_relative_traversal() {
-        assert!(Config::from_json(
-            r#"{ "clash_api": { "external_ui": "/var/lib/sail/ui" },
-                 "experimental": { "cache_file": { "enabled": true, "path": "/var/lib/sail/cache.db" } } }"#
-        )
-        .is_ok());
+        #[cfg(windows)]
+        let absolute_json = r#"{ "clash_api": { "external_ui": "C:\\var\\lib\\sail\\ui" },
+             "experimental": { "cache_file": { "enabled": true, "path": "C:\\var\\lib\\sail\\cache.db" } } }"#;
+        #[cfg(not(windows))]
+        let absolute_json = r#"{ "clash_api": { "external_ui": "/var/lib/sail/ui" },
+             "experimental": { "cache_file": { "enabled": true, "path": "/var/lib/sail/cache.db" } } }"#;
+        assert!(Config::from_json(absolute_json).is_ok());
         assert!(Config::from_json(
             r#"{ "clash_api": { "external_ui": "dashboard/ui" },
                  "experimental": { "cache_file": { "enabled": true, "path": "state/cache.db" } } }"#
