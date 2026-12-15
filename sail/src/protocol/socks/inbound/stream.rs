@@ -807,7 +807,8 @@ mod tests {
         assert!(res.is_err());
         assert_eq!(answer, [0x05, 0xff]);
 
-        let (res, answer) = run(locked(), &socks5_connect("alice", "apass")).await;
+        let token = uuid::Uuid::new_v4().to_string();
+        let (res, answer) = run(locked(), &socks5_connect("alice", &token)).await;
         assert!(res.is_err());
         assert_eq!(answer, [0x05, 0x02, 0x01, 0x01]);
 
@@ -825,9 +826,10 @@ mod tests {
     #[tokio::test]
     async fn udp_false_refuses_udp_associate_without_binding_and_keeps_connect() {
         let associations = Arc::new(Associations::default());
+        let token = uuid::Uuid::new_v4().to_string();
         let no_udp = || {
             Handler::new(
-                crate::user::passwords(&[("alice", "apass")]),
+                crate::user::passwords(&[("alice", &token)]),
                 associations.clone(),
                 None,
             )
@@ -835,8 +837,8 @@ mod tests {
         };
         let mut udp_req = vec![0x05, 0x01, 0x02, 0x01, 5];
         udp_req.extend_from_slice(b"alice");
-        udp_req.push(5);
-        udp_req.extend_from_slice(b"apass");
+        udp_req.push(token.len() as u8);
+        udp_req.extend_from_slice(token.as_bytes());
         // UDP ASSOCIATE 0.0.0.0:0
         udp_req.extend_from_slice(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
         let (res, answer) = run(no_udp(), &udp_req).await;
@@ -847,7 +849,7 @@ mod tests {
         );
 
         // CONNECT on the same handler succeeds normally.
-        let (res, answer) = run(no_udp(), &socks5_connect("alice", "apass")).await;
+        let (res, answer) = run(no_udp(), &socks5_connect("alice", &token)).await;
         let sess = res.unwrap().expect("a stream session");
         assert_eq!(sess.destination.to_string(), "127.0.0.1:80");
         assert_eq!(&answer[..4], &[0x05, 0x02, 0x01, 0x00]);
