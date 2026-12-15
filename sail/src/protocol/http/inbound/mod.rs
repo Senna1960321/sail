@@ -15,6 +15,21 @@ mod stream;
 
 pub use stream::Handler as StreamHandler;
 
+/// How an HTTP inbound answers a request that fails proxy authentication.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+pub enum UnauthenticatedResponse {
+    /// `407 Proxy Authentication Required` with `Proxy-Authenticate`.
+    #[default]
+    #[serde(rename = "407")]
+    ProxyAuthRequired,
+    /// `404 Not Found` with no `Proxy-Authenticate` header.
+    #[serde(rename = "404")]
+    NotFound,
+    /// Close the stream without sending an HTTP response.
+    #[serde(rename = "close")]
+    Close,
+}
+
 /// The ALPN offered: HTTP/2's, then HTTP/1.1's, of those served.
 const H2_HTTP1_ALPN: &[&str] = &["h2", "http/1.1"];
 const H2_ALPN: &[&str] = &["h2"];
@@ -51,9 +66,20 @@ pub(crate) fn register(registry: &mut InboundRegistry) {
 #[serde(deny_unknown_fields)]
 struct HttpInboundOptions {
     /// Clients must authenticate as one of these with `Proxy-Authorization:
-    /// Basic`; anyone may connect when there are none.
+    /// Basic`; anyone may connect when there are none, unless `require_auth`
+    /// is set.
     #[serde(default)]
     users: Vec<HttpUser>,
+    /// Whether clients not covered by `skip_auth_prefixes` must authenticate
+    /// even when `users` is empty: a sail extension; `false` when unset.
+    #[serde(default)]
+    require_auth: bool,
+    /// How a request that fails proxy authentication is answered: `"407"`
+    /// (with `Proxy-Authenticate`, the default), `"404"` (`404 Not Found`
+    /// with no `Proxy-Authenticate` header), or `"close"` (close without an
+    /// HTTP response): a sail extension.
+    #[serde(default)]
+    unauthenticated_response: UnauthenticatedResponse,
     /// The realm a `407` names, which clients show when asking for
     /// credentials: a sail extension; `sail` when unset.
     #[serde(default)]
@@ -146,6 +172,7 @@ pub(crate) fn users_by_name(
     tag: &str,
     users: Vec<HttpUser>,
     registry: &crate::user::UserRegistry,
+    admission: Option<&crate::app::inbound::admission::Admission>,
 ) -> Result<crate::user::Passwords> {
     let mut map = HashMap::with_capacity(users.len());
     for user in users {
@@ -163,7 +190,16 @@ pub(crate) fn users_by_name(
                 user.username
             ));
         }
-        let bound = registry.bind_named(Some(&user.username));
+        let bound = match admission {
+            Some(admission) => admission.bind_credential(
+                registry,
+                "http",
+                tag,
+                Some(&user.username),
+                &user.password,
+            )?,
+            None => registry.bind_named(Some(&user.username)),
+        };
         map.insert(user.username, (user.password, bound));
     }
     Ok(map)
@@ -171,7 +207,12 @@ pub(crate) fn users_by_name(
 
 fn build(ctx: &InboundContext<'_>) -> Result<AnyInboundHandler> {
     let options: HttpInboundOptions = ctx.options()?;
-    let users = users_by_name(ctx.tag, options.users, &ctx.env.users)?;
+    let users = users_by_name(
+        ctx.tag,
+        options.users,
+        &ctx.env.users,
+        ctx.env.admission.as_deref(),
+    )?;
     let realm = realm(ctx.tag, options.realm.as_deref())?;
     let skip_auth = crate::user::SkipAuth::new(ctx.tag, &options.skip_auth_prefixes)?;
     let versions = match options.version {
@@ -226,6 +267,8 @@ fn build(ctx: &InboundContext<'_>) -> Result<AnyInboundHandler> {
     };
     let stream = Arc::new(
         StreamHandler::new(users, realm)
+            .requiring_auth(options.require_auth)
+            .with_unauthenticated_response(options.unauthenticated_response)
             .skipping_auth(skip_auth)
             .with_versions(http1, h2),
     );

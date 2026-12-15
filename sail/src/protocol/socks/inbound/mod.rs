@@ -23,9 +23,17 @@ pub(crate) fn register(registry: &mut InboundRegistry) {
 #[serde(deny_unknown_fields)]
 struct SocksInboundOptions {
     /// Clients must authenticate as one of these; anyone may connect when
-    /// there are none.
+    /// there are none, unless `require_auth` is set.
     #[serde(default)]
     users: Vec<SocksUser>,
+    /// Whether clients not covered by `skip_auth_prefixes` must authenticate
+    /// even when `users` is empty: a sail extension; `false` when unset.
+    #[serde(default)]
+    require_auth: bool,
+    /// Whether SOCKS5 `UDP ASSOCIATE` is served: a sail extension; `true`
+    /// when unset.
+    #[serde(default)]
+    udp: Option<bool>,
     /// The clients that go in without credentials, by the IP prefixes
     /// they connect from: Mihomo's `skip-auth-prefixes`, a sail extension.
     #[serde(default)]
@@ -48,6 +56,7 @@ pub(crate) fn users_by_name(
     tag: &str,
     users: Vec<SocksUser>,
     registry: &crate::user::UserRegistry,
+    admission: Option<&crate::app::inbound::admission::Admission>,
 ) -> Result<crate::user::Passwords> {
     let mut map = HashMap::with_capacity(users.len());
     for user in users {
@@ -72,7 +81,16 @@ pub(crate) fn users_by_name(
                 user.username
             ));
         }
-        let bound = registry.bind_named(Some(&user.username));
+        let bound = match admission {
+            Some(admission) => admission.bind_credential(
+                registry,
+                "socks",
+                tag,
+                Some(&user.username),
+                &user.password,
+            )?,
+            None => registry.bind_named(Some(&user.username)),
+        };
         map.insert(user.username, (user.password, bound));
     }
     Ok(map)
@@ -80,7 +98,12 @@ pub(crate) fn users_by_name(
 
 fn build(ctx: &InboundContext<'_>) -> Result<AnyInboundHandler> {
     let options: SocksInboundOptions = ctx.options()?;
-    let users = users_by_name(ctx.tag, options.users, &ctx.env.users)?;
+    let users = users_by_name(
+        ctx.tag,
+        options.users,
+        &ctx.env.users,
+        ctx.env.admission.as_deref(),
+    )?;
     let associations = ctx
         .state
         .socks_associations
@@ -88,7 +111,10 @@ fn build(ctx: &InboundContext<'_>) -> Result<AnyInboundHandler> {
         .clone();
     let skip_auth = crate::user::SkipAuth::new(ctx.tag, &options.skip_auth_prefixes)?;
     let stream = Arc::new(
-        StreamHandler::new(users, associations, ctx.env.listen_mark).skipping_auth(skip_auth),
+        StreamHandler::new(users, associations, ctx.env.listen_mark)
+            .requiring_auth(options.require_auth)
+            .with_udp(options.udp.unwrap_or(true))
+            .skipping_auth(skip_auth),
     );
     // No datagram handler: UDP ASSOCIATE binds a relay socket per
     // association, as RFC 1928 and sing-box do, and nothing is served on

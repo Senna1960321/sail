@@ -3200,6 +3200,9 @@ sail 接受而 sing-box 没有的字段和类型。
 | `inbounds[anytls|http|hysteria2|trojan|tuic|vless|vmess].tls.client_certificate_sha256` | sing-box 1.15's, read ahead: clients' certificates taken by the SHA-256 of the whole leaf (its DER), standard base64 or hex, with a verifying `client_authentication`; looked at before `client_certificate_public_key_sha256`, either list passing |
 | `inbounds[http|mixed].realm` | The realm a 407 names, which clients show when asking for credentials; `sail` when unset (sing-box sends `sing-box`) |
 | `inbounds[http|socks|mixed].skip_auth_prefixes` | The clients that go in without credentials, by the IP prefixes they connect from (Mihomo's skip-auth-prefixes) |
+| `inbounds[http|socks].require_auth` | Clients not covered by `skip_auth_prefixes` must authenticate even when `users` is empty; `false` when unset |
+| `inbounds[http].unauthenticated_response` | How a request that fails proxy authentication is answered: `"407"` (with `Proxy-Authenticate`, the default), `"404"` (`404 Not Found` with no `Proxy-Authenticate` header), or `"close"` (close without an HTTP response) |
+| `inbounds[socks].udp` | Whether SOCKS5 `UDP ASSOCIATE` is served (`true` when unset); `false` refuses `UDP ASSOCIATE` with `0x07` (`Command not supported`) without binding a relay UDP socket |
 | `inbounds[tun].multi_queue` | sing-box 1.15's, read ahead: Linux opens the device with `IFF_MULTI_QUEUE`, a queue and a netstack shard to each CPU, eight at most; one queue, the default, measured faster in every case tried; elsewhere, and on a device the host opens, ignored with a warning |
 | `inbounds[shadowtls].handshake.skip_default_domain_resolver` | As an outbound's, for the handshake server's name |
 | `inbounds[http|trojan|vless|vmess].tls.reality.handshake.skip_default_domain_resolver` | As an outbound's, for the REALITY handshake server's name |

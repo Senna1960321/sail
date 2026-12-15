@@ -166,8 +166,12 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 pub struct Handler {
-    /// Passwords by username. Empty lets anyone in.
+    /// Passwords by username. Empty lets anyone in unless `require_auth`.
     users: Arc<crate::user::Passwords>,
+    /// Whether credentials are required even when `users` is empty.
+    require_auth: bool,
+    /// Whether SOCKS5 `UDP ASSOCIATE` is served.
+    udp: bool,
     /// Who goes in without credentials all the same.
     skip_auth: crate::user::SkipAuth,
     /// The UDP associations clients ask for, each with a relay socket of
@@ -185,10 +189,24 @@ impl Handler {
     ) -> Self {
         Handler {
             users: Arc::new(users),
+            require_auth: false,
+            udp: true,
             skip_auth: Default::default(),
             associations,
             mark,
         }
+    }
+
+    /// Requires credentials even when `users` is empty.
+    pub fn requiring_auth(mut self, require_auth: bool) -> Self {
+        self.require_auth = require_auth;
+        self
+    }
+
+    /// Serves SOCKS5 `UDP ASSOCIATE` when `udp` is true.
+    pub fn with_udp(mut self, udp: bool) -> Self {
+        self.udp = udp;
+        self
     }
 
     /// Lets the clients `skip_auth` covers in without credentials.
@@ -218,20 +236,18 @@ impl Handler {
         version: u8,
     ) -> io::Result<AnyInboundTransport> {
         let span = sess.span();
+        let skip_auth = self.skip_auth.covers(sess.source.ip());
+        let auth_required = !skip_auth && (self.require_auth || !self.users.is_empty());
         let none = crate::user::Passwords::new();
-        let users = if self.skip_auth.covers(sess.source.ip()) {
-            &none
-        } else {
-            &*self.users
-        };
+        let users = if skip_auth { &none } else { &*self.users };
         match version {
             0x04 => {
-                self.handle_socks4(sess, stream, users)
+                self.handle_socks4(sess, stream, auth_required)
                     .instrument(span)
                     .await
             }
             0x05 => {
-                self.handle_socks5(sess, stream, users)
+                self.handle_socks5(sess, stream, users, auth_required)
                     .instrument(span)
                     .await
             }
@@ -243,7 +259,7 @@ impl Handler {
         &self,
         mut sess: Session,
         mut stream: Handshake,
-        users: &crate::user::Passwords,
+        auth_required: bool,
     ) -> std::io::Result<AnyInboundTransport> {
         let mut buf = BytesMut::new();
         // CD, DSTPORT, DSTIP
@@ -282,11 +298,11 @@ impl Handler {
         // only once the whole request is read: a socket closed with a request
         // left unread is reset, and on Windows the reset discards the reply
         // before the client reads it.
-        if !users.is_empty() {
+        if auth_required {
             // Reply: VN=0, CD=91(Rejected)
             crate::net::refuse(&mut stream, &[0, 91, 0, 0, 0, 0, 0, 0]).await?;
             return Err(io::Error::other(
-                "socks4 refused: users are configured, and socks4 cannot authenticate",
+                "socks4 refused: authentication is required, and socks4 cannot authenticate",
             ));
         }
 
@@ -310,6 +326,7 @@ impl Handler {
         mut sess: Session,
         mut stream: Handshake,
         users: &crate::user::Passwords,
+        auth_required: bool,
     ) -> std::io::Result<AnyInboundTransport> {
         let mut buf = BytesMut::new();
 
@@ -327,7 +344,7 @@ impl Handler {
         // methods
         stream.read_exact(&mut buf[..]).await?;
         let mut method_accepted = false;
-        let supported_method: u8 = if users.is_empty() { 0x00 } else { 0x02 };
+        let supported_method: u8 = if !auth_required { 0x00 } else { 0x02 };
 
         for method in buf[..].iter() {
             if method == &supported_method {
@@ -374,7 +391,7 @@ impl Handler {
             let accepted = match users.get(&username) {
                 Some((expected, user))
                     if constant_time_eq(expected.as_bytes(), password.as_bytes())
-                        && !crate::user::shut_out(user) =>
+                        && !crate::user::shut_out_on(user, &sess.inbound_tag) =>
                 {
                     Some(user)
                 }
@@ -409,7 +426,7 @@ impl Handler {
         let cmd = buf[1];
         // connect, udp associate; BIND, or anything else, is answered as
         // not supported (RFC 1928, as sing-box answers it).
-        if cmd != 0x01 && cmd != 0x03 {
+        if cmd != 0x01 && (cmd != 0x03 || !self.udp) {
             crate::net::refuse(&mut stream, &socks5_reply(REP_COMMAND_NOT_SUPPORTED)).await?;
             return Err(io::Error::other(format!("unsupported socks5 cmd {}", cmd)));
         }
@@ -473,7 +490,8 @@ impl Handler {
                 let user = udp_sess.user.clone();
                 // The association lasts as long as the connection (RFC
                 // 1928): the relay watches it, and ends with it.
-                let relay = datagram::Relay::new(socket, slot, read_on(stream), filter, user);
+                let relay = datagram::Relay::new(socket, slot, read_on(stream), filter, user)
+                    .for_inbound(&udp_sess.inbound_tag);
                 Ok(InboundTransport::Datagram(Box::new(relay), Some(udp_sess)))
             }
             _ => Err(io::Error::other("invalid cmd")),
@@ -777,5 +795,61 @@ mod tests {
         )
         .await;
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn require_auth_rejects_empty_users_for_socks4_and_socks5() {
+        let locked = || {
+            Handler::new(crate::user::passwords(&[]), Default::default(), None).requiring_auth(true)
+        };
+        let no_auth = socks5_no_auth(&[0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0, 80]);
+        let (res, answer) = run(locked(), &no_auth).await;
+        assert!(res.is_err());
+        assert_eq!(answer, [0x05, 0xff]);
+
+        let (res, answer) = run(locked(), &socks5_connect("alice", "apass")).await;
+        assert!(res.is_err());
+        assert_eq!(answer, [0x05, 0x02, 0x01, 0x01]);
+
+        let socks4 = [0x04, 0x01, 0, 80, 127, 0, 0, 1, b'x', 0];
+        let (res, answer) = run(locked(), &socks4).await;
+        assert!(res.is_err());
+        assert_eq!(answer[1], 91);
+
+        let skipping = locked()
+            .skipping_auth(crate::user::SkipAuth::new("in", &["10.0.0.0/8".to_string()]).unwrap());
+        let (res, _) = run_from(skipping, "10.1.2.3:5000".parse().unwrap(), &no_auth).await;
+        assert!(res.is_ok());
+    }
+
+    #[tokio::test]
+    async fn udp_false_refuses_udp_associate_without_binding_and_keeps_connect() {
+        let associations = Arc::new(Associations::default());
+        let no_udp = || {
+            Handler::new(
+                crate::user::passwords(&[("alice", "apass")]),
+                associations.clone(),
+                None,
+            )
+            .with_udp(false)
+        };
+        let mut udp_req = vec![0x05, 0x01, 0x02, 0x01, 5];
+        udp_req.extend_from_slice(b"alice");
+        udp_req.push(5);
+        udp_req.extend_from_slice(b"apass");
+        // UDP ASSOCIATE 0.0.0.0:0
+        udp_req.extend_from_slice(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
+        let (res, answer) = run(no_udp(), &udp_req).await;
+        assert!(res.is_err());
+        assert_eq!(
+            answer,
+            [0x05, 0x02, 0x01, 0x00, 0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0]
+        );
+
+        // CONNECT on the same handler succeeds normally.
+        let (res, answer) = run(no_udp(), &socks5_connect("alice", "apass")).await;
+        let sess = res.unwrap().expect("a stream session");
+        assert_eq!(sess.destination.to_string(), "127.0.0.1:80");
+        assert_eq!(&answer[..4], &[0x05, 0x02, 0x01, 0x00]);
     }
 }

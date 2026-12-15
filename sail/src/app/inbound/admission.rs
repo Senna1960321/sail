@@ -410,7 +410,9 @@ impl Admission {
     #[cfg(any(
         feature = "inbound-shadowsocks",
         feature = "inbound-vless",
-        feature = "inbound-anytls"
+        feature = "inbound-anytls",
+        feature = "inbound-http",
+        feature = "inbound-socks"
     ))]
     pub(crate) fn bind_credential(
         &self,

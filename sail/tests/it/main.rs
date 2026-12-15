@@ -52,6 +52,7 @@ mod test_grpc_pool;
 mod test_harness;
 mod test_host_kinds;
 mod test_http_proxy;
+mod test_http_socks_inbound_auth;
 mod test_hysteria2;
 mod test_in_chain_1;
 mod test_inbound_resources;

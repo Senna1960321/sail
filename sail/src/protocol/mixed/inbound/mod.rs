@@ -66,6 +66,7 @@ fn build(ctx: &InboundContext<'_>) -> Result<AnyInboundHandler> {
             })
             .collect(),
         &ctx.env.users,
+        None,
     )?;
     let socks_users = socks::inbound::users_by_name(
         ctx.tag,
@@ -78,6 +79,7 @@ fn build(ctx: &InboundContext<'_>) -> Result<AnyInboundHandler> {
             })
             .collect(),
         &ctx.env.users,
+        None,
     )?;
     let stream = Arc::new(StreamHandler {
         // HTTP/2 with prior knowledge too, as sing-box's mixed serves it.

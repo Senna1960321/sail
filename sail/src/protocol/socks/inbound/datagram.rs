@@ -5,6 +5,7 @@
 use std::convert::TryFrom;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use anyhow::anyhow;
@@ -42,12 +43,28 @@ struct Shared {
     _slot: Slot,
 }
 
+struct Revocation {
+    closed: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl Default for Revocation {
+    fn default() -> Self {
+        Self {
+            closed: AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+}
+
 /// One association's relay.
 pub struct Relay {
     shared: Arc<Shared>,
     control: AnyStream,
     filter: ClientFilter,
     user: Option<crate::user::UserRef>,
+    revocation: Arc<Revocation>,
+    carrier: Option<crate::user::Carrier>,
 }
 
 impl Relay {
@@ -69,7 +86,22 @@ impl Relay {
             control,
             filter,
             user,
+            revocation: Arc::default(),
+            carrier: None,
         }
+    }
+
+    /// Registers the association under `inbound_tag` so removing or shutting
+    /// out its user closes the relay socket immediately.
+    pub fn for_inbound(mut self, inbound_tag: &str) -> Self {
+        if let Some(user) = &self.user {
+            let revocation = self.revocation.clone();
+            self.carrier = Some(user.carry(inbound_tag, move || {
+                revocation.closed.store(true, Ordering::Release);
+                revocation.notify.notify_one();
+            }));
+        }
+        self
     }
 }
 
@@ -86,6 +118,8 @@ impl InboundDatagram for Relay {
                 control: self.control,
                 filter: self.filter,
                 user: self.user,
+                revocation: self.revocation,
+                _carrier: self.carrier,
                 owner: UdpAssociationOwner::new(),
                 packet: Vec::new(),
                 backoff: AcceptBackoff::new("socks: udp association: receive"),
@@ -107,6 +141,8 @@ struct RecvHalf {
     control: AnyStream,
     filter: ClientFilter,
     user: Option<crate::user::UserRef>,
+    revocation: Arc<Revocation>,
+    _carrier: Option<crate::user::Carrier>,
     /// Keeps the association alive; the NAT manager ends its sessions when
     /// this half, and with it the owner, goes.
     owner: UdpAssociationOwner,
@@ -126,6 +162,8 @@ impl InboundDatagramRecvHalf for RecvHalf {
             control,
             filter,
             user,
+            revocation,
+            _carrier: _,
             owner,
             packet,
             backoff,
@@ -133,13 +171,24 @@ impl InboundDatagramRecvHalf for RecvHalf {
         packet.resize(buf.len() + 512, 0);
         let mut ignored = [0u8; 512];
         loop {
+            let revoked = revocation.notify.notified();
+            tokio::pin!(revoked);
+            revoked.as_mut().enable();
+            if revocation.closed.load(Ordering::Acquire) {
+                return Err(ProxyError::DatagramFatal(anyhow!(
+                    "udp association ended: user revoked"
+                )));
+            }
             tokio::select! {
-                // The socket first: a client that sends its last datagrams
-                // and closes the control connection at once has them
-                // queued here before the close arrives, and they are
-                // relayed, not dropped by which branch a fair select
-                // happens to pick.
+                // Revocation takes precedence; otherwise the socket runs
+                // before the control connection so datagrams sent right
+                // before a normal close are relayed rather than dropped.
                 biased;
+                () = &mut revoked => {
+                    return Err(ProxyError::DatagramFatal(anyhow!(
+                        "udp association ended: user revoked"
+                    )));
+                }
                 received = shared.socket.recv_from(packet) => {
                     let (n, src) = match received {
                         Ok(r) => {

@@ -841,20 +841,26 @@ before dispatcher binding, binding updates that existing unlisted snapshot;
 a successful unlisted submission therefore carries its binding too. Listing
 the number discards the superseded unlisted copy.
 
-A username is not an authentication version. For **named SS2022, VLESS
-and AnyTLS credentials**, `Options::credential_context(capacity, bind)`
-provides the missing registration point: the callback runs while the
-actual credential table entry is constructed, before it authenticates a
-session. `CredentialInfo` borrows the protocol, inbound tag, name and
-configured credential; use that exact row/version to select the immutable
-host snapshot. Never log the borrowed secret or resolve current identity
-by name at session capture. That entry's `UserRef` keeps the snapshot,
-independently of the shared name-based quota state. A replacement entry
-gets its own snapshot; sessions authenticated by the old entry still
-expose the old `SessionInfo::credential_context`, even if the replacement
-commits before `record_context` runs. The host can store an `Arc` to its
-own immutable business type there and copy it into `record_context`.
-Sail does not define that business type or history policy.
+A username is not an authentication version. For **named SS2022, VLESS,
+AnyTLS, HTTP and SOCKS credentials**, `Options::credential_context(capacity,
+bind)` provides the missing registration point: the callback runs while the
+actual credential table entry is constructed (including initial start,
+configuration reloads, `update_inbound_resources`, and
+`Instance::{add,replace,remove}_inbound_user`), before it authenticates a
+session. `CredentialInfo` borrows the protocol (`"shadowsocks"`, `"vless"`,
+`"anytls"`, `"http"` or `"socks"`), inbound tag, name (`username` for HTTP
+and SOCKS) and configured credential; use that exact row/version to select
+the immutable host snapshot. Never log the borrowed secret or resolve
+current identity by name at session capture. That entry's `UserRef` keeps
+the snapshot, independently of the shared name-based quota state. A
+replacement entry gets its own snapshot; sessions authenticated by the old
+entry still expose the old `SessionInfo::credential_context`, even if the
+replacement commits before `record_context` runs. On `http` and `socks`
+inbounds, set `"require_auth": true` when starting with `"users": []` or
+emptying `users` at runtime so unauthenticated connections are rejected
+rather than admitted anonymously. The host can store an `Arc` to its own
+immutable business type there and copy it into `record_context`. Sail does
+not define that business type or history policy.
 
 Credential callbacks may run for candidates that are never committed;
 they must have no external side effects. Exhaustion or a panic fails

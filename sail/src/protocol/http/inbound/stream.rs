@@ -14,6 +14,7 @@ use async_trait::async_trait;
 use base64::prelude::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadBuf};
 
+use super::UnauthenticatedResponse;
 use crate::{
     adapter::*,
     session::{Session, SocksAddr},
@@ -32,6 +33,9 @@ const MAX_HEAD_SIZE: usize = 16 * 1024;
 pub(crate) const DEFAULT_REALM: &str = "sail";
 
 const BAD_REQUEST: &[u8] = b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n";
+
+const NOT_FOUND: &[u8] =
+    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
 /// The answer to an HTTP/1 request where only HTTP/2 is served.
 const VERSION_NOT_SUPPORTED: &[u8] =
@@ -190,10 +194,20 @@ impl TryFrom<&[u8]> for RequestHead {
     }
 }
 
+/// Authentication rules for one HTTP request or connection.
+pub(super) struct Auth<'a> {
+    pub users: &'a Passwords,
+    pub required: bool,
+    pub inbound_tag: &'a str,
+    pub realm: &'a str,
+    pub unauthenticated_response: UnauthenticatedResponse,
+}
+
 /// The user `Proxy-Authorization` authenticates as, if it names one of
 /// `users` with their password: `Some(None)` for a user without a name.
 pub(super) fn authenticate(
     users: &Passwords,
+    inbound_tag: &str,
     authorization: Option<&str>,
 ) -> Option<Option<crate::user::UserRef>> {
     let (scheme, credentials) = authorization?.trim().split_once(' ')?;
@@ -208,7 +222,7 @@ pub(super) fn authenticate(
         return None;
     };
     if crate::common::secret::constant_time_eq(expected.as_bytes(), password.as_bytes())
-        && !crate::user::shut_out(user)
+        && !crate::user::shut_out_on(user, inbound_tag)
     {
         Some(user.clone())
     } else {
@@ -251,31 +265,53 @@ impl HttpStream {
         }
     }
 
-    /// Reads the request, authenticates it against `users` and finds where
+    /// Reads the request, authenticates it against `auth` and finds where
     /// it goes, leaving what the client sent past the proxying in `cache`.
     /// Returns the destination and the user authenticated, if any.
     async fn accept(
         &mut self,
-        users: &Passwords,
-        realm: &str,
+        auth: &Auth<'_>,
         prefix: Vec<u8>,
     ) -> io::Result<(SocksAddr, Option<crate::user::UserRef>)> {
         let (head, rest) = self.read_head(prefix).await?;
         let mut head = match RequestHead::try_from(&head[..]) {
             Ok(head) => head,
             Err(e) => {
-                let _ = crate::net::refuse(&mut self.origin, BAD_REQUEST).await;
+                if auth.required && auth.unauthenticated_response == UnauthenticatedResponse::Close
+                {
+                    let _ = self.origin.shutdown().await;
+                } else {
+                    let _ = crate::net::refuse(&mut self.origin, BAD_REQUEST).await;
+                }
                 return Err(e);
             }
         };
 
-        let user = if users.is_empty() {
+        let user = if !auth.required {
             None
         } else {
-            match authenticate(users, head.header("Proxy-Authorization")) {
+            match authenticate(
+                auth.users,
+                auth.inbound_tag,
+                head.header("Proxy-Authorization"),
+            ) {
                 Some(user) => user,
                 None => {
-                    let _ = crate::net::refuse(&mut self.origin, &proxy_auth_required(realm)).await;
+                    match auth.unauthenticated_response {
+                        UnauthenticatedResponse::ProxyAuthRequired => {
+                            let _ = crate::net::refuse(
+                                &mut self.origin,
+                                &proxy_auth_required(auth.realm),
+                            )
+                            .await;
+                        }
+                        UnauthenticatedResponse::NotFound => {
+                            let _ = crate::net::refuse(&mut self.origin, NOT_FOUND).await;
+                        }
+                        UnauthenticatedResponse::Close => {
+                            let _ = self.origin.shutdown().await;
+                        }
+                    }
                     return Err(io::Error::other("http proxy authentication failed"));
                 }
             }
@@ -369,8 +405,12 @@ impl AsyncWrite for HttpStream {
 }
 
 pub struct Handler {
-    /// Passwords by username. Empty lets anyone in.
+    /// Passwords by username. Empty lets anyone in unless `require_auth`.
     users: Arc<Passwords>,
+    /// Whether credentials are required even when `users` is empty.
+    require_auth: bool,
+    /// How requests that fail proxy authentication are answered.
+    unauthenticated_response: UnauthenticatedResponse,
     /// Who goes in without credentials all the same.
     skip_auth: crate::user::SkipAuth,
     /// What a `407` names as the realm.
@@ -386,11 +426,28 @@ impl Handler {
     pub fn new(users: Passwords, realm: &str) -> Self {
         Handler {
             users: Arc::new(users),
+            require_auth: false,
+            unauthenticated_response: UnauthenticatedResponse::default(),
             skip_auth: Default::default(),
             realm: realm.into(),
             http1: true,
             h2: None,
         }
+    }
+
+    /// Requires credentials even when `users` is empty.
+    pub fn requiring_auth(mut self, require_auth: bool) -> Self {
+        self.require_auth = require_auth;
+        self
+    }
+
+    /// Chooses how requests without valid credentials are answered.
+    pub fn with_unauthenticated_response(
+        mut self,
+        unauthenticated_response: UnauthenticatedResponse,
+    ) -> Self {
+        self.unauthenticated_response = unauthenticated_response;
+        self
     }
 
     /// Serves HTTP/1.1 if `http1`, and HTTP/2 as `h2` says if given.
@@ -433,6 +490,7 @@ impl Handler {
         mut prefix: Vec<u8>,
     ) -> io::Result<AnyInboundTransport> {
         let skip_auth = self.skip_auth.covers(sess.source.ip());
+        let auth_required = !skip_auth && (self.require_auth || !self.users.is_empty());
         if let Some(h2) = &self.h2 {
             if super::h2::read_preface(&mut stream, &mut prefix).await? {
                 let users = match skip_auth {
@@ -443,7 +501,18 @@ impl Handler {
                     cache: prefix,
                     origin: stream,
                 });
-                return h2.serve(sess, stream, users, self.realm.clone()).await;
+                return h2
+                    .serve(
+                        sess,
+                        stream,
+                        super::h2::ConnectionAuth {
+                            users,
+                            required: auth_required,
+                            realm: self.realm.clone(),
+                            unauthenticated_response: self.unauthenticated_response,
+                        },
+                    )
+                    .await;
             }
         }
         let mut http_stream = HttpStream {
@@ -451,12 +520,34 @@ impl Handler {
             origin: stream,
         };
         if !self.http1 {
-            let _ = crate::net::refuse(&mut http_stream.origin, VERSION_NOT_SUPPORTED).await;
+            if auth_required {
+                match self.unauthenticated_response {
+                    UnauthenticatedResponse::ProxyAuthRequired => {
+                        let _ = crate::net::refuse(&mut http_stream.origin, VERSION_NOT_SUPPORTED)
+                            .await;
+                    }
+                    UnauthenticatedResponse::NotFound => {
+                        let _ = crate::net::refuse(&mut http_stream.origin, NOT_FOUND).await;
+                    }
+                    UnauthenticatedResponse::Close => {
+                        let _ = http_stream.origin.shutdown().await;
+                    }
+                }
+            } else {
+                let _ = crate::net::refuse(&mut http_stream.origin, VERSION_NOT_SUPPORTED).await;
+            }
             return Err(io::Error::other("http: HTTP/1 is not served (version)"));
         }
         let none = Passwords::new();
         let users = if skip_auth { &none } else { &*self.users };
-        let (destination, user) = http_stream.accept(users, &self.realm, prefix).await?;
+        let auth = Auth {
+            users,
+            required: auth_required,
+            inbound_tag: &sess.inbound_tag,
+            realm: &self.realm,
+            unauthenticated_response: self.unauthenticated_response,
+        };
+        let (destination, user) = http_stream.accept(&auth, prefix).await?;
         sess.destination = destination;
         if user.is_some() {
             sess.user = user;
@@ -498,17 +589,17 @@ mod tests {
     fn basic_credentials_name_their_user() {
         let users = users();
         assert_eq!(
-            who(authenticate(&users, Some(&basic("bob:bpass")))).as_deref(),
+            who(authenticate(&users, "in", Some(&basic("bob:bpass")))).as_deref(),
             Some("bob")
         );
         // A password may hold a colon; the username ends at the first.
         assert_eq!(
-            who(authenticate(&users, Some(&basic("alice:a:pass")))).as_deref(),
+            who(authenticate(&users, "in", Some(&basic("alice:a:pass")))).as_deref(),
             Some("alice")
         );
         let lower = format!("basic {}", BASE64_STANDARD.encode("bob:bpass"));
         assert_eq!(
-            who(authenticate(&users, Some(&lower))).as_deref(),
+            who(authenticate(&users, "in", Some(&lower))).as_deref(),
             Some("bob")
         );
     }
@@ -516,16 +607,40 @@ mod tests {
     #[test]
     fn wrong_or_missing_credentials_are_refused() {
         let users = users();
-        assert_eq!(authenticate(&users, None), None);
-        assert_eq!(authenticate(&users, Some(&basic("bob:wrong"))), None);
-        assert_eq!(authenticate(&users, Some(&basic("carol:bpass"))), None);
-        assert_eq!(authenticate(&users, Some(&basic("bob"))), None);
-        assert_eq!(authenticate(&users, Some("Basic !!!")), None);
-        assert_eq!(authenticate(&users, Some("Bearer abc")), None);
+        assert_eq!(authenticate(&users, "in", None), None);
+        assert_eq!(authenticate(&users, "in", Some(&basic("bob:wrong"))), None);
+        assert_eq!(
+            authenticate(&users, "in", Some(&basic("carol:bpass"))),
+            None
+        );
+        assert_eq!(authenticate(&users, "in", Some(&basic("bob"))), None);
+        assert_eq!(authenticate(&users, "in", Some("Basic !!!")), None);
+        assert_eq!(authenticate(&users, "in", Some("Bearer abc")), None);
     }
 
     async fn accept(
         users: Passwords,
+        request: &[u8],
+    ) -> (
+        io::Result<(SocksAddr, Option<crate::user::UserRef>)>,
+        Vec<u8>,
+        Vec<u8>,
+    ) {
+        accept_with(
+            users,
+            false,
+            DEFAULT_REALM,
+            UnauthenticatedResponse::default(),
+            request,
+        )
+        .await
+    }
+
+    async fn accept_with(
+        users: Passwords,
+        require_auth: bool,
+        realm: &str,
+        unauthenticated_response: UnauthenticatedResponse,
         request: &[u8],
     ) -> (
         io::Result<(SocksAddr, Option<crate::user::UserRef>)>,
@@ -541,7 +656,14 @@ mod tests {
             cache: Vec::new(),
             origin: Box::new(server),
         };
-        let result = stream.accept(&users, DEFAULT_REALM, Vec::new()).await;
+        let auth = Auth {
+            users: &users,
+            required: require_auth || !users.is_empty(),
+            inbound_tag: "in",
+            realm,
+            unauthenticated_response,
+        };
+        let result = stream.accept(&auth, Vec::new()).await;
         let cache = std::mem::take(&mut stream.cache);
         drop(stream);
         drop(client_w);
@@ -627,21 +749,15 @@ mod tests {
     /// The realm a `407` names is the inbound's `realm`.
     #[tokio::test]
     async fn the_407_names_the_realm_set() {
-        let (client, server) = tokio::io::duplex(64 * 1024);
-        let (mut client_r, mut client_w) = tokio::io::split(client);
-        client_w
-            .write_all(b"CONNECT example.com:443 HTTP/1.1\r\n\r\n")
-            .await
-            .unwrap();
-        client_w.shutdown().await.unwrap();
-        let mut stream = HttpStream {
-            cache: Vec::new(),
-            origin: Box::new(server),
-        };
-        assert!(stream.accept(&users(), "Office", Vec::new()).await.is_err());
-        drop(stream);
-        let mut answer = Vec::new();
-        client_r.read_to_end(&mut answer).await.unwrap();
+        let (result, answer, _) = accept_with(
+            users(),
+            false,
+            "Office",
+            UnauthenticatedResponse::ProxyAuthRequired,
+            b"CONNECT example.com:443 HTTP/1.1\r\n\r\n",
+        )
+        .await;
+        assert!(result.is_err());
         let answer = String::from_utf8(answer).unwrap();
         assert!(
             answer.contains("Proxy-Authenticate: Basic realm=\"Office\"\r\n"),
@@ -673,5 +789,105 @@ mod tests {
         let (result, answer, _) = accept(Passwords::new(), b"GET / HTTP/1.1\r\n\r\n").await;
         assert!(result.is_err());
         assert!(answer.starts_with(b"HTTP/1.1 400"));
+    }
+
+    #[tokio::test]
+    async fn require_auth_rejects_empty_users_without_200() {
+        for request in [
+            &b"CONNECT example.com:443 HTTP/1.1\r\n\r\n"[..],
+            &b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"[..],
+            &b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n"[..],
+            format!(
+                "CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: {}\r\n\r\n",
+                basic("bob:bpass")
+            )
+            .as_bytes(),
+        ] {
+            let (result, answer, _) = accept_with(
+                Passwords::new(),
+                true,
+                DEFAULT_REALM,
+                UnauthenticatedResponse::NotFound,
+                request,
+            )
+            .await;
+            assert!(result.is_err());
+            assert_eq!(answer, NOT_FOUND);
+            assert!(!String::from_utf8_lossy(&answer).contains("200"));
+        }
+
+        // `skip_auth_prefixes` still admits covered addresses when `require_auth` is true.
+        let handler = Handler::new(Passwords::new(), DEFAULT_REALM)
+            .requiring_auth(true)
+            .with_unauthenticated_response(UnauthenticatedResponse::Close)
+            .skipping_auth(crate::user::SkipAuth::new("in", &["10.0.0.0/8".to_string()]).unwrap());
+        let (mut client, server) = tokio::io::duplex(4096);
+        client
+            .write_all(b"CONNECT example.com:443 HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        let sess = Session {
+            source: "10.1.2.3:5000".parse().unwrap(),
+            ..Default::default()
+        };
+        let res = handler.handle(sess, Box::new(server)).await;
+        assert!(matches!(res, Ok(InboundTransport::Stream(_, _))));
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_response_modes_http1_exact_bytes() {
+        let probes: &[&[u8]] = &[
+            b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            b"GET http://example.com/probe HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
+        ];
+        for (table, require_auth) in [(users(), false), (Passwords::new(), true)] {
+            for probe in probes {
+                let (res_407, ans_407, _) = accept_with(
+                    table.clone(),
+                    require_auth,
+                    "Office",
+                    UnauthenticatedResponse::ProxyAuthRequired,
+                    probe,
+                )
+                .await;
+                assert!(res_407.is_err());
+                assert_eq!(
+                    ans_407,
+                    b"HTTP/1.1 407 Proxy Authentication Required\r\n\
+                      Proxy-Authenticate: Basic realm=\"Office\"\r\n\
+                      Content-Length: 0\r\n\
+                      Connection: close\r\n\r\n"
+                );
+
+                let (res_404, ans_404, _) = accept_with(
+                    table.clone(),
+                    require_auth,
+                    "Office",
+                    UnauthenticatedResponse::NotFound,
+                    probe,
+                )
+                .await;
+                assert!(res_404.is_err());
+                assert_eq!(
+                    ans_404,
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let text_404 = String::from_utf8(ans_404).unwrap();
+                assert!(!text_404.to_ascii_lowercase().contains("proxy-authenticate"));
+                assert!(!text_404.contains("407"));
+
+                let (res_close, ans_close, _) = accept_with(
+                    table.clone(),
+                    require_auth,
+                    "Office",
+                    UnauthenticatedResponse::Close,
+                    probe,
+                )
+                .await;
+                assert!(res_close.is_err());
+                assert!(ans_close.is_empty());
+            }
+        }
     }
 }

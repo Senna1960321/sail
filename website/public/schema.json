@@ -7446,7 +7446,7 @@
      "items": {
       "$ref": "#/$defs/inbounds%5Bhttp%5D.users%5B%5D"
      },
-     "description": "Clients must authenticate as one of these with `Proxy-Authorization: Basic`; anyone may connect when there are none."
+     "description": "Clients must authenticate as one of these with `Proxy-Authorization: Basic`; anyone may connect when there are none, unless `require_auth` is set."
     },
     "domain_resolver": {
      "not": {},
@@ -7467,6 +7467,19 @@
     "skip_auth_prefixes": {
      "type": "array",
      "description": "The clients that go in without credentials, by the IP prefixes they connect from: Mihomo's `skip-auth-prefixes`, a sail extension."
+    },
+    "require_auth": {
+     "type": "boolean",
+     "description": "Whether clients not covered by `skip_auth_prefixes` must authenticate even when `users` is empty: a sail extension; `false` when unset."
+    },
+    "unauthenticated_response": {
+     "type": "string",
+     "enum": [
+      "407",
+      "404",
+      "close"
+     ],
+     "description": "How a request that fails proxy authentication is answered: `\"407\"` (with `Proxy-Authenticate`, the default), `\"404\"` (`404 Not Found` with no `Proxy-Authenticate` header), or `\"close\"` (close without an HTTP response): a sail extension."
     },
     "version": {
      "anyOf": [
@@ -10519,7 +10532,7 @@
      "items": {
       "$ref": "#/$defs/inbounds%5Bsocks%5D.users%5B%5D"
      },
-     "description": "Clients must authenticate as one of these; anyone may connect when there are none."
+     "description": "Clients must authenticate as one of these; anyone may connect when there are none, unless `require_auth` is set."
     },
     "domain_resolver": {
      "not": {},
@@ -10528,6 +10541,14 @@
     "skip_auth_prefixes": {
      "type": "array",
      "description": "The clients that go in without credentials, by the IP prefixes they connect from: Mihomo's `skip-auth-prefixes`, a sail extension."
+    },
+    "require_auth": {
+     "type": "boolean",
+     "description": "Whether clients not covered by `skip_auth_prefixes` must authenticate even when `users` is empty: a sail extension; `false` when unset."
+    },
+    "udp": {
+     "type": "boolean",
+     "description": "Whether SOCKS5 `UDP ASSOCIATE` is served: a sail extension; `true` when unset."
     },
     "type": {
      "const": "socks"

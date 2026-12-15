@@ -492,7 +492,9 @@ impl UserRef {
     #[cfg(any(
         feature = "inbound-shadowsocks",
         feature = "inbound-vless",
-        feature = "inbound-anytls"
+        feature = "inbound-anytls",
+        feature = "inbound-http",
+        feature = "inbound-socks"
     ))]
     pub(crate) fn with_credential_context(
         mut self,
@@ -511,18 +513,25 @@ impl UserRef {
     /// Keeps `close`, which closes a connection that carries others of
     /// this user through the inbound `tag`, until the guard is dropped:
     /// called when the user is shut out, or taken out of the inbound.
-    /// Closed at once if the user is shut out already.
+    /// Closed at once if the user is shut out or removed already.
     pub fn carry(&self, tag: &str, close: impl Fn() + Send + Sync + 'static) -> Carrier {
         let id = NEXT_CARRIER.fetch_add(1, Ordering::Relaxed);
         {
             let _live = self.live.lock().unwrap_or_else(|e| e.into_inner());
-            if !self.active() {
-                close();
-            }
             self.carriers
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(id, (tag.into(), Box::new(close)));
+            if !self.active() || self.removed_from(tag) {
+                if let Some((_, close)) = self
+                    .carriers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&id)
+                {
+                    close();
+                }
+            }
         }
         Carrier {
             user: self.clone(),
@@ -589,6 +598,12 @@ pub fn name(user: &Option<UserRef>) -> Option<&str> {
 /// credential as that of no user.
 pub fn shut_out(user: &Option<UserRef>) -> bool {
     user.as_ref().is_some_and(|user| !user.active())
+}
+
+/// Whether `user` is shut out by `user_limits` or was taken out of `inbound`.
+pub fn shut_out_on(user: &Option<UserRef>, inbound: &str) -> bool {
+    user.as_ref()
+        .is_some_and(|user| !user.active() || user.removed_from(inbound))
 }
 
 /// Passwords by username, each with the user it authenticates, for the

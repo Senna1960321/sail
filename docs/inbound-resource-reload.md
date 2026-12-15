@@ -57,8 +57,9 @@ QUIC-transport session kept open) is refused when it is dispatched. Its
 connections through other inbounds are kept. Adding it back lets it in
 again.
 An empty tunnel-protocol user table authenticates nobody new (configured
-fallback behavior is retained). **HTTP, SOCKS and mixed retain their existing
-configuration semantics: an empty user table enables anonymous access.**
+fallback behavior is retained). **HTTP, SOCKS and mixed retain their default
+configuration semantics: an empty user table enables anonymous access unless
+`require_auth: true` is set on an `http` or `socks` inbound.**
 Duplicate Trojan passwords are rejected rather than silently
 overwriting one user's identity.
 

@@ -209,12 +209,14 @@ Rust: [`HttpInboundOptions`](https://github.com/peakpassvpn/sail/blob/master/sai
 | `udp_fragment` | bool | unset | Supported | Whether the datagrams it sends from its UDP sockets may be fragmented on the way: where not, they carry don't-fragment, and one larger than the path takes is refused rather than sent in pieces. Unset, as sing-box: they may for direct and hysteria2, and may not for the others. |
 | `udp_timeout` | number\|duration | unset | Supported | How long a UDP session through this inbound lives without traffic; 5m when unset, as in sing-box. A number is of seconds. |
 | `detour` | string | — | Error: Handing an inbound's connections to another inbound | — |
-| `users` | array → [[]](#inbounds-http-users) | `[]` | Supported | Clients must authenticate as one of these with `Proxy-Authorization: Basic`; anyone may connect when there are none. |
+| `users` | array → [[]](#inbounds-http-users) | `[]` | Supported | Clients must authenticate as one of these with `Proxy-Authorization: Basic`; anyone may connect when there are none, unless `require_auth` is set. |
 | `domain_resolver` | string\|object → [object](/sail/reference/shared/#domain-resolver-inbounds) | — | Error: Resolving requested names with a resolver of its own: another server would answer | — |
 | `set_system_proxy` | bool | — | Warned: The platform proxy is the host's to set | — |
 | `tls` | object → [object](/sail/reference/shared/#tls-inbounds) | unset | Supported | — |
 | `realm` | string | unset | sail extension | The realm a `407` names, which clients show when asking for credentials: a sail extension; `sail` when unset. |
 | `skip_auth_prefixes` | array of string | `[]` | sail extension | The clients that go in without credentials, by the IP prefixes they connect from: Mihomo's `skip-auth-prefixes`, a sail extension. |
+| `require_auth` | bool | `false` | sail extension | Whether clients not covered by `skip_auth_prefixes` must authenticate even when `users` is empty: a sail extension; `false` when unset. |
+| `unauthenticated_response` | string, one of `407`, `404`, `close` | `407` | sail extension | How a request that fails proxy authentication is answered: `"407"` (with `Proxy-Authenticate`, the default), `"404"` (`404 Not Found` with no `Proxy-Authenticate` header), or `"close"` (close without an HTTP response): a sail extension. |
 | `version` | number or array of number | unset | sail extension | The HTTP versions served, sing-box 1.15's: 1 and 2 when unset. HTTP/2 is told by its preface, over TLS or not. 3 is warned of and not served: sail speaks no HTTP/3. |
 | `idle_timeout` | duration | unset | sail extension | HTTP/2's, sing-box 1.15's: how long a ping may go unanswered, and how long a connection with no tunnel is kept. |
 | `keep_alive_period` | duration | unset | sail extension | HTTP/2's: a ping after this long with nothing received. |
@@ -687,9 +689,11 @@ Rust: [`SocksInboundOptions`](https://github.com/peakpassvpn/sail/blob/master/sa
 | `udp_fragment` | bool | unset | Supported | Whether the datagrams it sends from its UDP sockets may be fragmented on the way: where not, they carry don't-fragment, and one larger than the path takes is refused rather than sent in pieces. Unset, as sing-box: they may for direct and hysteria2, and may not for the others. |
 | `udp_timeout` | number\|duration | unset | Supported | How long a UDP session through this inbound lives without traffic; 5m when unset, as in sing-box. A number is of seconds. |
 | `detour` | string | — | Error: Handing an inbound's connections to another inbound | — |
-| `users` | array → [[]](#inbounds-socks-users) | `[]` | Supported | Clients must authenticate as one of these; anyone may connect when there are none. |
+| `users` | array → [[]](#inbounds-socks-users) | `[]` | Supported | Clients must authenticate as one of these; anyone may connect when there are none, unless `require_auth` is set. |
 | `domain_resolver` | string\|object → [object](/sail/reference/shared/#domain-resolver-inbounds) | — | Error: Resolving requested names with a resolver of its own: another server would answer | — |
 | `skip_auth_prefixes` | array of string | `[]` | sail extension | The clients that go in without credentials, by the IP prefixes they connect from: Mihomo's `skip-auth-prefixes`, a sail extension. |
+| `require_auth` | bool | `false` | sail extension | Whether clients not covered by `skip_auth_prefixes` must authenticate even when `users` is empty: a sail extension; `false` when unset. |
+| `udp` | bool | unset | sail extension | Whether SOCKS5 `UDP ASSOCIATE` is served: a sail extension; `true` when unset. |
 
 <a id="inbounds-socks-users"></a>
 

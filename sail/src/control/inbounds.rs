@@ -48,6 +48,14 @@ fn name_of(user: &serde_json::Value) -> Option<&str> {
         .find_map(|field| user.get(*field).and_then(|v| v.as_str()))
 }
 
+/// The field a protocol's `users` entries carry the user's name in.
+fn name_field(protocol: &str) -> &'static str {
+    match protocol {
+        "http" | "socks" | "mixed" => "username",
+        _ => "name",
+    }
+}
+
 impl RuntimeManager {
     /// The inbounds, by tag.
     pub fn inbounds(&self) -> Result<Vec<InboundInfo>, Error> {
@@ -88,7 +96,7 @@ impl RuntimeManager {
     async fn change_users<T>(
         &self,
         tag: &str,
-        change: impl FnOnce(&mut Vec<serde_json::Value>) -> Result<T, InboundError>,
+        change: impl FnOnce(&str, &mut Vec<serde_json::Value>) -> Result<T, InboundError>,
     ) -> Result<T, InboundError> {
         let _update = self.update.lock().await;
         let mut inbound = {
@@ -104,6 +112,7 @@ impl RuntimeManager {
             }
             inbound
         };
+        let protocol = inbound.protocol.clone();
         let users = inbound
             .options
             .entry("users")
@@ -112,7 +121,7 @@ impl RuntimeManager {
             .ok_or_else(|| {
                 InboundError::Invalid(format!("[{}] inbound: users is not a list", tag))
             })?;
-        let changed = change(users)?;
+        let changed = change(&protocol, users)?;
         self.update_inbound_resources_locked(&inbound)
             .map_err(|e| match e {
                 Error::Config(e) => InboundError::Invalid(format!("{:#}", e)),
@@ -134,7 +143,7 @@ impl RuntimeManager {
                 tag
             )));
         };
-        self.change_users(tag, |users| {
+        self.change_users(tag, |_, users| {
             if users.iter().any(|u| name_of(u) == Some(&name)) {
                 return Err(InboundError::UserExists(tag.to_string(), name));
             }
@@ -154,26 +163,31 @@ impl RuntimeManager {
         name: &str,
         mut user: serde_json::Value,
     ) -> Result<(), InboundError> {
-        match name_of(&user) {
+        let needs_name = match name_of(&user) {
             Some(given) if given != name => {
                 return Err(InboundError::Invalid(format!(
                     "[{}] inbound: the user is named [{}], not [{}]",
                     tag, given, name
                 )))
             }
-            Some(_) => {}
+            Some(_) => false,
             None => {
-                let Some(fields) = user.as_object_mut() else {
+                if !user.is_object() {
                     return Err(InboundError::Invalid(format!(
                         "[{}] inbound: a user is an object",
                         tag
                     )));
-                };
-                // The field the inbound's other users are named by.
-                fields.insert("name".into(), name.into());
+                }
+                true
             }
-        }
-        self.change_users(tag, |users| {
+        };
+        self.change_users(tag, |protocol, users| {
+            if needs_name {
+                if let Some(fields) = user.as_object_mut() {
+                    // The field the inbound's other users are named by.
+                    fields.insert(name_field(protocol).into(), name.into());
+                }
+            }
             let before = users.len();
             users.retain(|u| name_of(u) != Some(name));
             if users.len() == before {
@@ -188,7 +202,7 @@ impl RuntimeManager {
     /// Takes the user `name` out of the inbound `tag`: its credentials
     /// there go, and so do its connections through it.
     pub async fn remove_inbound_user(&self, tag: &str, name: &str) -> Result<(), InboundError> {
-        self.change_users(tag, |users| {
+        self.change_users(tag, |_, users| {
             let before = users.len();
             users.retain(|u| name_of(u) != Some(name));
             if users.len() == before {

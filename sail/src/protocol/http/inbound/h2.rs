@@ -26,7 +26,8 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::mpsc;
 use tracing::debug;
 
-use super::stream::authenticate;
+use super::stream::{authenticate, Auth};
+use super::UnauthenticatedResponse;
 use crate::adapter::*;
 use crate::protocol::http::h2::Settings;
 use crate::session::{Session, SocksAddr, StreamId};
@@ -86,6 +87,14 @@ pub(super) struct Server {
     pub handshake_timeout: Duration,
 }
 
+/// Shared authentication state for one HTTP/2 connection.
+pub(super) struct ConnectionAuth {
+    pub users: Arc<Passwords>,
+    pub required: bool,
+    pub realm: Arc<str>,
+    pub unauthenticated_response: UnauthenticatedResponse,
+}
+
 /// What a tunnel needs from its connection.
 struct Tunnel {
     stream: Guarded<H2Inner>,
@@ -96,14 +105,13 @@ struct Tunnel {
 
 impl Server {
     /// Serves HTTP/2 on `stream`, which has the preface still to be read:
-    /// the tunnels its CONNECTs open, authenticated against `users` (none:
-    /// anyone), come out of what is returned.
+    /// the tunnels its CONNECTs open, authenticated against `auth`, come out
+    /// of what is returned.
     pub(super) async fn serve(
         &self,
         sess: Session,
         stream: AnyStream,
-        users: Arc<Passwords>,
-        realm: Arc<str>,
+        auth: ConnectionAuth,
     ) -> io::Result<AnyInboundTransport> {
         let (stream, received) = Counted::new(stream);
         let mut connection = self
@@ -120,6 +128,7 @@ impl Server {
         let stall_timeout = self.stall_timeout;
         let handshake_timeout = self.handshake_timeout;
         let idle_close = self.settings.idle_close;
+        let inbound_tag: Arc<str> = sess.inbound_tag.clone().into();
         let label: Arc<str> = format!("inbound={}", sess.inbound_tag).into();
         let active = Arc::new(AtomicUsize::new(0));
         // The connection runs on its own task, taking requests and moving
@@ -127,7 +136,7 @@ impl Server {
         // it will.
         let (serving, abort) = abortable(async move {
             let mut taken = true;
-            let mut authenticated = users.is_empty();
+            let mut authenticated = !auth.required;
             let auth_deadline = tokio::time::Instant::now() + handshake_timeout;
             let mut pre_auth_failures = 0usize;
             let mut idle = tokio::time::Instant::now();
@@ -176,19 +185,32 @@ impl Server {
                 };
                 idle = tokio::time::Instant::now();
                 let id = u32::from(respond.stream_id());
-                let (stream, destination, user) = match open(
-                    request, respond, &users, &realm, &active,
-                ) {
+                let req_auth = Auth {
+                    users: &auth.users,
+                    required: auth.required,
+                    inbound_tag: &inbound_tag,
+                    realm: &auth.realm,
+                    unauthenticated_response: auth.unauthenticated_response,
+                };
+                let (stream, destination, user) = match open(request, respond, &req_auth, &active) {
                     OpenOutcome::Opened(stream, destination, user) => {
                         authenticated = true;
                         (stream, destination, user)
+                    }
+                    OpenOutcome::CloseUnauthenticated(mut respond) => {
+                        if !authenticated {
+                            drop(respond);
+                            break;
+                        }
+                        respond.send_reset(h2::Reason::REFUSED_STREAM);
+                        continue;
                     }
                     OpenOutcome::AuthFailed => {
                         if !authenticated {
                             pre_auth_failures += 1;
                             if pre_auth_failures >= MAX_PRE_AUTH_FAILURES {
                                 debug!(
-                                        "http: {} unauthenticated 407 failures before first tunnel, closing connection",
+                                        "http: {} unauthenticated failures before first tunnel, closing connection",
                                         pre_auth_failures
                                     );
                                 connection.graceful_shutdown();
@@ -246,41 +268,56 @@ impl Server {
 
 enum OpenOutcome {
     Opened(H2Inner, SocksAddr, Option<crate::user::UserRef>),
+    CloseUnauthenticated(SendResponse<Bytes>),
     AuthFailed,
     Refused,
 }
 
 /// Answers `request`: a tunnel if it is a CONNECT to an authority, with the
-/// credentials of one of `users` where there are any; refused otherwise.
+/// credentials of one of `auth.users` when `auth.required`; refused otherwise.
 fn open(
     request: http::Request<h2::RecvStream>,
     mut respond: SendResponse<Bytes>,
-    users: &Passwords,
-    realm: &str,
+    auth: &Auth<'_>,
     active: &Arc<AtomicUsize>,
 ) -> OpenOutcome {
-    let user = if users.is_empty() {
+    let user = if !auth.required {
         None
     } else {
         let authorization = request
             .headers()
             .get(http::header::PROXY_AUTHORIZATION)
             .and_then(|v| v.to_str().ok());
-        match authenticate(users, authorization) {
+        match authenticate(auth.users, auth.inbound_tag, authorization) {
             Some(user) => user,
             None => {
                 debug!(
                     "http: stream {}: authentication failed",
                     u32::from(respond.stream_id())
                 );
-                let challenge = format!("Basic realm=\"{}\"", realm);
-                let response = Response::builder()
-                    .status(StatusCode::PROXY_AUTHENTICATION_REQUIRED)
-                    .header(http::header::PROXY_AUTHENTICATE, challenge)
-                    .body(())
-                    .unwrap_or_default();
-                let _ = respond.send_response(response, true);
-                return OpenOutcome::AuthFailed;
+                match auth.unauthenticated_response {
+                    UnauthenticatedResponse::ProxyAuthRequired => {
+                        let challenge = format!("Basic realm=\"{}\"", auth.realm);
+                        let response = Response::builder()
+                            .status(StatusCode::PROXY_AUTHENTICATION_REQUIRED)
+                            .header(http::header::PROXY_AUTHENTICATE, challenge)
+                            .body(())
+                            .unwrap_or_default();
+                        let _ = respond.send_response(response, true);
+                        return OpenOutcome::AuthFailed;
+                    }
+                    UnauthenticatedResponse::NotFound => {
+                        let response = Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .body(())
+                            .unwrap_or_default();
+                        let _ = respond.send_response(response, true);
+                        return OpenOutcome::AuthFailed;
+                    }
+                    UnauthenticatedResponse::Close => {
+                        return OpenOutcome::CloseUnauthenticated(respond);
+                    }
+                }
             }
         }
     };
@@ -625,5 +662,94 @@ mod tests {
             .await
             .expect("connection must close immediately after 8 pre-auth 407 failures");
         assert!(fail_res.is_none());
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_response_modes_and_require_auth_h2() {
+        // 1. `"404"` mode (with configured users and with `require_auth: true` + empty users):
+        // returns `:status = 404` with no `proxy-authenticate` header for both GET and CONNECT.
+        for (table, require_auth) in [
+            (crate::user::passwords(&[("u", "p")]), false),
+            (Passwords::new(), true),
+        ] {
+            let inbound = StreamHandler::new(table, "test")
+                .requiring_auth(require_auth)
+                .with_unauthenticated_response(UnauthenticatedResponse::NotFound)
+                .with_versions(true, Some(server()));
+            let (send, mut incoming, _driver) = connect(&inbound).await;
+            for req in [
+                http::Request::get("https://example.com/").body(()).unwrap(),
+                connect_request("example.com:443", None),
+                connect_request("example.com:443", Some("Basic dTp4")),
+            ] {
+                let mut ready = send.clone().ready().await.unwrap();
+                let (resp, _) = ready.send_request(req, true).unwrap();
+                let resp = resp.await.unwrap();
+                assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+                assert!(
+                    resp.headers()
+                        .get(http::header::PROXY_AUTHENTICATE)
+                        .is_none(),
+                    "404 mode must not emit proxy-authenticate: {:?}",
+                    resp.headers()
+                );
+                let mut body = resp.into_body();
+                assert!(body.data().await.is_none());
+            }
+            assert!(
+                tokio::time::timeout(Duration::from_millis(80), incoming.next())
+                    .await
+                    .is_err(),
+                "unauthenticated requests must not open a session"
+            );
+        }
+
+        // 2. `"close"` mode before authentication: closes the connection with no HTTP response.
+        for req in [
+            http::Request::get("https://example.com/").body(()).unwrap(),
+            connect_request("example.com:443", None),
+        ] {
+            let inbound = StreamHandler::new(Passwords::new(), "test")
+                .requiring_auth(true)
+                .with_unauthenticated_response(UnauthenticatedResponse::Close)
+                .with_versions(true, Some(server()));
+            let (send, mut incoming, _driver) = connect(&inbound).await;
+            let mut ready = send.ready().await.unwrap();
+            let (resp, _) = ready.send_request(req, true).unwrap();
+            assert!(
+                resp.await.is_err(),
+                "close mode must not send HTTP response headers"
+            );
+            let ended = tokio::time::timeout(Duration::from_secs(2), incoming.next())
+                .await
+                .expect("unauthenticated close mode must close h2 connection");
+            assert!(ended.is_none());
+        }
+
+        // 3. `"close"` mode on an already-authenticated multiplexed connection resets only the
+        // unauthenticated stream without headers while keeping the authenticated tunnel alive.
+        let inbound = StreamHandler::new(crate::user::passwords(&[("u", "p")]), "test")
+            .with_unauthenticated_response(UnauthenticatedResponse::Close)
+            .with_versions(true, Some(server()));
+        let (send, mut incoming, _driver) = connect(&inbound).await;
+        let mut ready = send.clone().ready().await.unwrap();
+        let (ok_resp, mut ok_body) = ready
+            .send_request(connect_request("example.com:443", Some(BASIC_U_P)), false)
+            .unwrap();
+        assert_eq!(ok_resp.await.unwrap().status(), StatusCode::OK);
+        let Some(BaseInboundTransport::Stream(mut tunnel, _)) = incoming.next().await else {
+            panic!("expected authenticated tunnel");
+        };
+        let mut bad_ready = send.ready().await.unwrap();
+        let (bad_resp, _) = bad_ready
+            .send_request(connect_request("other.example:443", None), true)
+            .unwrap();
+        assert!(bad_resp.await.is_err());
+        ok_body
+            .send_data(Bytes::from_static(b"alive"), true)
+            .unwrap();
+        let mut got = Vec::new();
+        tunnel.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"alive");
     }
 }

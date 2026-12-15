@@ -48,15 +48,16 @@ pub struct CredentialInfo<'a> {
 }
 
 impl Options {
-    /// Freezes metadata when a named SS2022, VLESS or AnyTLS authentication
-    /// row is built, including reload candidates. `bind` must resolve this
-    /// exact credential/version, never current name alone. Candidates can
-    /// be discarded: do not perform external side effects in this callback.
-    /// Pool exhaustion or panic fails configuration construction; existing
-    /// rows stay unchanged. `capacity` bounds retained row snapshots across
-    /// old/new configurations, sessions and record payloads, not bytes.
-    /// Anonymous credentials and other protocols have no such snapshot.
-    /// Read it through SessionInfo::credential_context in record_context.
+    /// Freezes metadata when a named SS2022, VLESS, AnyTLS, HTTP or SOCKS
+    /// authentication row is built, including reload and live-user
+    /// candidates. `bind` must resolve this exact credential/version, never
+    /// current name alone. Candidates can be discarded: do not perform
+    /// external side effects in this callback. Pool exhaustion or panic
+    /// fails configuration construction; existing rows stay unchanged.
+    /// `capacity` bounds retained row snapshots across old/new
+    /// configurations, sessions and record payloads, not bytes. Anonymous
+    /// credentials and other protocols have no such snapshot. Read it
+    /// through SessionInfo::credential_context in record_context.
     pub fn credential_context<T, F>(
         mut self,
         capacity: usize,
