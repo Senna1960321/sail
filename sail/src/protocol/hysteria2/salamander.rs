@@ -178,9 +178,11 @@ pub(crate) fn fuzz(data: &[u8]) {
     }
     if let Some((&stride, rest)) = data.split_first() {
         let mut buf = rest.to_vec();
-        let mut meta = RecvMeta::default();
-        meta.len = buf.len();
-        meta.stride = usize::from(stride);
+        let mut meta = RecvMeta {
+            len: buf.len(),
+            stride: usize::from(stride),
+            ..Default::default()
+        };
         deobfuscate_segments(&obfs, &mut buf, &mut meta);
         assert!(meta.len <= buf.len() && meta.stride >= 1);
     }

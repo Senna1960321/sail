@@ -158,9 +158,11 @@ fn counter() -> Part {
 
 fn then(v: Verdict) -> Part {
     let word = match &v {
+        #[cfg(test)]
         Verdict::Accept => "accept",
         Verdict::Drop => "drop",
         Verdict::Return => "return",
+        #[cfg(test)]
         Verdict::Jump(_) | Verdict::Goto(_) => unreachable!("the ruleset has one level"),
     };
     part([verdict(v)], word)
@@ -373,11 +375,13 @@ struct ChainInfo {
 /// A ruleset as it is built: the batch, and its text.
 pub(super) struct Built {
     pub batch: Batch,
+    #[cfg(test)]
     table: String,
     sets: Vec<String>,
     chains: Vec<(String, Vec<String>)>,
 }
 
+#[cfg(test)]
 impl Built {
     pub fn text(&self) -> String {
         let mut out = format!("table inet {} {{\n", self.table);
@@ -412,6 +416,7 @@ pub(super) fn build(o: &RulesetOptions) -> Built {
         table: Table::new(Family::Inet, o.table.as_str()),
         built: Built {
             batch: Batch::new(),
+            #[cfg(test)]
             table: o.table.clone(),
             sets: Vec::new(),
             chains: Vec::new(),
@@ -722,9 +727,7 @@ impl Builder<'_> {
         let hook_word = match hook {
             Hook::Prerouting => "prerouting",
             Hook::Input => "input",
-            Hook::Forward => "forward",
             Hook::Output => "output",
-            Hook::Postrouting => "postrouting",
         };
         self.built.chains.push((
             format!(

@@ -3,15 +3,22 @@
 use std::time::SystemTime;
 
 use time::format_description::well_known::Rfc3339;
+#[cfg(any(feature = "api", feature = "clash-api", test))]
 use time::format_description::FormatItem;
+#[cfg(any(feature = "api", feature = "clash-api", test))]
 use time::macros::format_description;
-use time::{OffsetDateTime, UtcOffset};
+use time::OffsetDateTime;
+#[cfg(any(feature = "api", feature = "clash-api", test))]
+use time::UtcOffset;
 
+#[cfg(any(feature = "clash-api", test))]
 const SECONDS: &[FormatItem<'static>] =
     format_description!("[year]-[month]-[day]T[hour]:[minute]:[second]Z");
+#[cfg(any(feature = "api", feature = "clash-api", test))]
 const MILLIS: &[FormatItem<'static>] =
     format_description!("[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z");
 
+#[cfg(any(feature = "api", feature = "clash-api", test))]
 fn format(at: OffsetDateTime, format: &[FormatItem<'static>]) -> String {
     at.to_offset(UtcOffset::UTC)
         .format(format)
@@ -19,17 +26,26 @@ fn format(at: OffsetDateTime, format: &[FormatItem<'static>]) -> String {
 }
 
 /// `2025-11-19T03:04:05Z`: whole seconds, any fraction cut off.
-pub fn seconds(at: SystemTime) -> String {
+#[cfg(any(
+    all(
+        feature = "clash-api",
+        any(feature = "outbound-provider", feature = "rule-set")
+    ),
+    test
+))]
+pub(crate) fn seconds(at: SystemTime) -> String {
     format(OffsetDateTime::from(at), SECONDS)
 }
 
 /// `2025-11-19T03:04:05.123Z`: always three fraction digits.
-pub fn millis(at: SystemTime) -> String {
+#[cfg(any(feature = "clash-api", test))]
+pub(crate) fn millis(at: SystemTime) -> String {
     format(OffsetDateTime::from(at), MILLIS)
 }
 
 /// Seconds since the epoch as `seconds` writes them; None out of range.
-pub fn seconds_from_unix(secs: i64) -> Option<String> {
+#[cfg(any(feature = "clash-api", test))]
+pub(crate) fn seconds_from_unix(secs: i64) -> Option<String> {
     OffsetDateTime::from_unix_timestamp(secs)
         .ok()
         .map(|at| format(at, SECONDS))
@@ -37,14 +53,15 @@ pub fn seconds_from_unix(secs: i64) -> Option<String> {
 
 /// Milliseconds since the epoch as `millis` writes them; None out of
 /// range (past the year 9999).
-pub fn millis_from_unix(millis: i64) -> Option<String> {
+#[cfg(any(feature = "api", feature = "clash-api", test))]
+pub(crate) fn millis_from_unix(millis: i64) -> Option<String> {
     OffsetDateTime::from_unix_timestamp_nanos(i128::from(millis) * 1_000_000)
         .ok()
         .map(|at| format(at, MILLIS))
 }
 
 /// An RFC 3339 time, with `Z` or an offset, as the time it names.
-pub fn parse(at: &str) -> Result<SystemTime, time::error::Parse> {
+pub(crate) fn parse(at: &str) -> Result<SystemTime, time::error::Parse> {
     OffsetDateTime::parse(at, &Rfc3339).map(SystemTime::from)
 }
 

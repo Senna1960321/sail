@@ -26,14 +26,18 @@ use crate::app::api::api_server::ApiServer;
 
 // First: its macro is used by the modules below.
 #[macro_use]
+#[cfg(feature = "fault-injection")]
 pub mod fault;
+#[macro_use]
+#[cfg(not(feature = "fault-injection"))]
+pub(crate) mod fault;
 
 pub mod adapter;
 #[cfg(feature = "alloc-stats")]
 pub mod alloc_stats;
 pub mod app;
 pub mod assets;
-pub mod clock;
+pub(crate) mod clock;
 pub mod common;
 pub mod config;
 pub mod control;
@@ -47,13 +51,16 @@ mod include;
 #[cfg(feature = "muxcore")]
 pub mod muxcore;
 pub mod net;
-pub mod platform;
+pub(crate) mod platform;
 pub mod protocol;
 #[cfg(feature = "quiccore")]
 pub mod quiccore;
 pub mod runtime;
 pub mod session;
+#[cfg(feature = "fuzzing")]
 pub mod sniff;
+#[cfg(not(feature = "fuzzing"))]
+pub(crate) mod sniff;
 #[cfg(test)]
 pub(crate) mod test_ports;
 pub mod transport;
@@ -135,10 +142,11 @@ const LISTENER_ENDS_WITHIN: std::time::Duration = std::time::Duration::from_secs
 /// before the reason; and how a refusal that only a restart gets past
 /// ends. A service manager's scripts read these (OpenWrt's init script
 /// decides by them whether to restart): they are not reworded.
-pub const SIGHUP_RELOADED: &str = "SIGHUP: reloaded";
-pub const SIGHUP_NOT_LOADED: &str =
-    "SIGHUP: the configuration is not loaded, the one before runs on";
-pub const RESTART_TO_APPLY: &str = "restart to apply";
+#[cfg_attr(not(all(feature = "ctrlc", unix)), allow(dead_code))]
+const SIGHUP_RELOADED: &str = "SIGHUP: reloaded";
+#[cfg_attr(not(all(feature = "ctrlc", unix)), allow(dead_code))]
+const SIGHUP_NOT_LOADED: &str = "SIGHUP: the configuration is not loaded, the one before runs on";
+pub(crate) const RESTART_TO_APPLY: &str = "restart to apply";
 
 pub struct RuntimeManager {
     /// The runtime the instance runs on.
@@ -148,8 +156,6 @@ pub struct RuntimeManager {
     auto_reload: bool,
     reload_tx: mpsc::Sender<std::sync::mpsc::SyncSender<Result<(), Error>>>,
     shutdown_tx: mpsc::Sender<()>,
-    #[cfg(feature = "inbound-tun")]
-    network_change_tx: mpsc::Sender<NetworkChange>,
     /// The TUN inbound's stack, when there is one.
     #[cfg(feature = "inbound-tun")]
     tun_control: Option<net::netstack::NativeRuntimeControl>,
@@ -229,7 +235,6 @@ impl RuntimeManager {
         #[cfg(feature = "auto-reload")] auto_reload: bool,
         reload_tx: mpsc::Sender<std::sync::mpsc::SyncSender<Result<(), Error>>>,
         shutdown_tx: mpsc::Sender<()>,
-        #[cfg(feature = "inbound-tun")] network_change_tx: mpsc::Sender<NetworkChange>,
         instance: &app::instance::Instance,
     ) -> Arc<Self> {
         Arc::new_cyclic(|this| Self {
@@ -242,8 +247,6 @@ impl RuntimeManager {
             auto_reload,
             reload_tx,
             shutdown_tx,
-            #[cfg(feature = "inbound-tun")]
-            network_change_tx,
             #[cfg(feature = "inbound-tun")]
             tun_control: instance.tun_control.clone(),
             #[cfg(feature = "inbound-tun")]
@@ -1560,16 +1563,29 @@ impl RuntimeManager {
         Ok(())
     }
 
-    #[cfg(feature = "inbound-tun")]
-    pub fn blocking_network_changed(&self, mtu: Option<usize>) -> Result<(), Error> {
-        let (res_tx, res_rx) = sync_channel(0);
-        self.network_change_tx
-            .blocking_send(NetworkChange {
-                mtu,
-                response: res_tx,
-            })
-            .map_err(|_| Error::RuntimeManager)?;
-        res_rx.recv().map_err(Error::SyncChannelRecv)?
+    /// Tells the instance what network the host is on (JSON, as
+    /// [`net::network::NetworkState`] reads it); sail's own detection is left
+    /// from then on.
+    pub fn set_network_state(&self, json: &str) -> Result<(), Error> {
+        let state = net::network::NetworkState::from_json(json).map_err(Error::Config)?;
+        self.network().push(state);
+        Ok(())
+    }
+
+    /// Tells the instance that the system goes to sleep (`asleep`) or woke:
+    /// timed checks and updates wait while it sleeps, and a wake after a long
+    /// sleep closes the idle carriers. From the first, the host's word on
+    /// sleeps replaces sail's detection of them.
+    pub fn host_sleep(&self, asleep: bool) {
+        if asleep {
+            info!("the host says the system sleeps");
+            self.network().sleep();
+            // What is kept is written before the system sleeps, as a phone's
+            // may never wake the process again.
+            self.env.cache_file.store_kept();
+        } else {
+            self.network().wake();
+        }
     }
 
     /// Asks the instance to stop, without waiting: a stop already asked
@@ -1636,15 +1652,8 @@ impl RuntimeManager {
 
 pub type RuntimeId = u16;
 
-/// A network change a host reports, and where its result goes.
-#[cfg(feature = "inbound-tun")]
-pub struct NetworkChange {
-    mtu: Option<usize>,
-    response: std::sync::mpsc::SyncSender<Result<(), Error>>,
-}
-
 lazy_static! {
-    pub static ref RUNTIME_MANAGER: Mutex<HashMap<RuntimeId, Arc<RuntimeManager>>> =
+    static ref RUNTIME_MANAGER: Mutex<HashMap<RuntimeId, Arc<RuntimeManager>>> =
         Mutex::new(HashMap::new());
 }
 
@@ -1726,8 +1735,7 @@ pub fn shutdown(key: RuntimeId) -> bool {
 
 /// Forgets the instance `key` as running or starting: after a run that
 /// unwound, which left them registered.
-#[doc(hidden)]
-pub fn forget(key: RuntimeId) {
+pub(crate) fn forget(key: RuntimeId) {
     runtime_managers().remove(&key);
     starting().remove(&key);
 }
@@ -1736,45 +1744,9 @@ pub fn forget(key: RuntimeId) {
 /// [`net::network::NetworkState`] reads it); sail's own detection is left
 /// from then on.
 pub fn set_network_state(key: RuntimeId, json: &str) -> Result<(), Error> {
-    let manager = runtime_manager(key).ok_or(Error::RuntimeManager)?;
-    let state = net::network::NetworkState::from_json(json).map_err(Error::Config)?;
-    manager.network().push(state);
-    Ok(())
-}
-
-/// Tells runtime `key` that the system goes to sleep (`asleep`) or woke:
-/// timed checks and updates wait while it sleeps, and a wake after a long
-/// sleep closes the idle carriers. From the first, the host's word on
-/// sleeps replaces sail's detection of them.
-pub fn host_sleep(key: RuntimeId, asleep: bool) -> Result<(), Error> {
-    let manager = runtime_manager(key).ok_or(Error::RuntimeManager)?;
-    if asleep {
-        info!("the host says the system sleeps");
-        manager.network().sleep();
-        // What is kept is written before the system sleeps, as a phone's
-        // may never wake the process again.
-        manager.env.cache_file.store_kept();
-    } else {
-        manager.network().wake();
-    }
-    Ok(())
-}
-
-/// Tells the TUN inbound of runtime `key` that the host's network changed,
-/// with the new interface MTU when it changed too. The call returns when the
-/// change has been applied — the connections and TUN flows of the network
-/// before are gone — so packets sent after it returns are not answered by
-/// what the change reset (a stall in that is logged, and does not hold the
-/// call past ten seconds).
-pub fn network_changed(key: RuntimeId, mtu: Option<usize>) -> Result<(), Error> {
-    let manager = runtime_manager(key).ok_or(Error::RuntimeManager)?;
-    #[cfg(feature = "inbound-tun")]
-    return manager.blocking_network_changed(mtu);
-    #[cfg(not(feature = "inbound-tun"))]
-    {
-        let _ = (manager, mtu);
-        Err(Error::Config(anyhow!("there is no tun inbound")))
-    }
+    runtime_manager(key)
+        .ok_or(Error::RuntimeManager)?
+        .set_network_state(json)
 }
 
 /// The interfaces `config` has sail make on `host`: its TUNs'.
@@ -2369,8 +2341,6 @@ pub fn start(rt_id: RuntimeId, opts: StartOptions) -> Result<(), Error> {
 fn run(rt_id: RuntimeId, opts: StartOptions, start: &Arc<Starting>) -> Result<(), Error> {
     let (reload_tx, mut reload_rx) = mpsc::channel(1);
     let (shutdown_tx, mut shutdown_rx) = mpsc::channel(1);
-    #[cfg(feature = "inbound-tun")]
-    let (network_change_tx, mut network_change_rx) = mpsc::channel::<NetworkChange>(1);
 
     let config_path = match opts.config {
         Config::File(ref p) => Some(p.to_owned()),
@@ -2596,8 +2566,6 @@ fn run(rt_id: RuntimeId, opts: StartOptions, start: &Arc<Starting>) -> Result<()
         opts.auto_reload,
         reload_tx,
         shutdown_tx,
-        #[cfg(feature = "inbound-tun")]
-        network_change_tx,
         &instance,
     );
     // Their updater is spawned and the TUN has its feed.
@@ -2684,20 +2652,6 @@ fn run(rt_id: RuntimeId, opts: StartOptions, start: &Arc<Starting>) -> Result<()
             }
             let _ = rm.detect_network(net::network::ChangeReason::State).await;
             std::future::pending().await
-        }));
-    }
-
-    // Monitor network changes the host reports.
-    #[cfg(feature = "inbound-tun")]
-    {
-        let rm = runtime_manager.clone();
-        tasks.push(Box::pin(async move {
-            while let Some(change) = network_change_rx.recv().await {
-                let res = rm.network_changed(change.mtu).await;
-                if change.response.send(res).is_err() {
-                    warn!("sending network change result failed");
-                }
-            }
         }));
     }
 
@@ -3251,8 +3205,6 @@ mod tests {
                     .unwrap();
             let (reload_tx, _reload_rx) = mpsc::channel(1);
             let (shutdown_tx, _shutdown_rx) = mpsc::channel(1);
-            #[cfg(feature = "inbound-tun")]
-            let (network_change_tx, _network_change_rx) = mpsc::channel(1);
             let manager = RuntimeManager::new(
                 #[cfg(feature = "auto-reload")]
                 0,
@@ -3261,8 +3213,6 @@ mod tests {
                 false,
                 reload_tx,
                 shutdown_tx,
-                #[cfg(feature = "inbound-tun")]
-                network_change_tx,
                 &instance,
             );
             let (client, _peer) = tokio::io::duplex(64);

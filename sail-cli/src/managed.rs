@@ -84,7 +84,7 @@ impl Updater {
         if SystemTime::now() < self.due() {
             return;
         }
-        match self.update(false) {
+        match self.update(None) {
             Ok(Some(_)) => println!(
                 "managed profile: updated from {}",
                 sail::common::redact::url(&self.managed.url)
@@ -102,10 +102,10 @@ impl Updater {
 
     /// Updates the profile as it falls due, the instance running, until
     /// the profile fetched is no longer managed.
-    pub(crate) fn run(mut self) {
+    pub(crate) fn run(mut self, instance: sail::embed::Instance) {
         loop {
             std::thread::sleep(self.wait());
-            match self.update(true) {
+            match self.update(Some(&instance)) {
                 Ok(Some(_)) => {
                     self.failures = 0;
                     tracing::info!(
@@ -192,10 +192,13 @@ impl Updater {
     }
 
     /// Fetches the profile, loads it, and puts it in place of the file,
-    /// reloading the instance when it is `running`. The profile in place
+    /// reloading `instance` when it is running. The profile in place
     /// is left as it was when any of these fails. What the profile put in
     /// place says of its updates: none when it is no longer managed.
-    fn update(&mut self, running: bool) -> Result<Option<Managed>, String> {
+    fn update(
+        &mut self,
+        instance: Option<&sail::embed::Instance>,
+    ) -> Result<Option<Managed>, String> {
         let redact_err = |msg: String, resolved: Option<&str>| -> String {
             let mut out = msg;
             if let Some(resolved) = resolved {
@@ -234,7 +237,7 @@ impl Updater {
         sail::common::path::write_private_new(&next, text.as_bytes())
             .map_err(|e| format!("{}: {}", next.display(), e))?;
         let taken = self
-            .take(&next, &text, running)
+            .take(&next, &text, instance)
             .map_err(|e| redact_err(e, Some(&url)));
         let _ = std::fs::remove_file(&next);
         taken?;
@@ -247,7 +250,12 @@ impl Updater {
     }
 
     /// Loads `next`, the profile fetched, and puts it in place.
-    fn take(&self, next: &Path, text: &str, running: bool) -> Result<(), String> {
+    fn take(
+        &self,
+        next: &Path,
+        text: &str,
+        instance: Option<&sail::embed::Instance>,
+    ) -> Result<(), String> {
         let next = next.to_string_lossy();
         if self.fetch_includes {
             crate::fetch_includes(&next, self.cache_dir.to_str())?;
@@ -258,8 +266,8 @@ impl Updater {
             std::fs::read(&self.config).map_err(|e| format!("{}: {}", self.config.display(), e))?;
         sail::fetch::write_atomically(&self.config, text.as_bytes())
             .map_err(|e| format!("{}: {:#}", self.config.display(), e))?;
-        if running {
-            if let Err(e) = sail::reload(0) {
+        if let Some(instance) = instance {
+            if let Err(e) = self.rt.block_on(instance.reload(None)) {
                 sail::fetch::write_atomically(&self.config, &before)
                     .map_err(|e| format!("{}: {:#}", self.config.display(), e))?;
                 return Err(format!(

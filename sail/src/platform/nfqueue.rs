@@ -526,6 +526,7 @@ mod linux {
             })
         }
 
+        #[cfg(feature = "inbound-tun")]
         pub fn num(&self) -> u16 {
             self.num
         }

@@ -967,7 +967,7 @@ pub(crate) fn fuzz_coalesce(data: &[u8]) {
     let v6 = shape & 1 != 0;
     let mut next = [1_000_u32, 50_000, 900_000];
     let mut wires = Vec::new();
-    for op in rest.chunks_exact(3).take(64) {
+    for op in rest.as_chunks::<3>().0.iter().take(64) {
         let flow = usize::from(op[0] % 3);
         let len = 1 + usize::from(u16::from_le_bytes([op[1], op[2]]) % 1_460);
         if op[0] & 0x80 != 0 {
@@ -2766,8 +2766,10 @@ mod tests {
                 );
             }
 
-            tokio::task::spawn_blocking(move || crate::network_changed(runtime_id, Some(1_400)))
-                .await??;
+            crate::runtime_manager(runtime_id)
+                .ok_or_else(|| anyhow::anyhow!("native sail runtime is not running"))?
+                .network_changed(Some(1_400))
+                .await?;
             // The call returns with the change handled: the TUN's flows are
             // reset already, so a query sent now reaches the new stack.
             let remapped = fake_dns_lookup(&dns_socket, dns_server, 0x7003, "netstack.test.")

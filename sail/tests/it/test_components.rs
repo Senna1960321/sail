@@ -66,11 +66,7 @@ fn components_are_added_and_removed(port: u16, extra_port: u16) -> anyhow::Resul
         let (echo_addr, echo) = common::run_tcp_echo_server("127.0.0.1:0").await?;
         tokio::spawn(echo);
         tokio::time::sleep(Duration::from_millis(300)).await;
-        let manager = sail::RUNTIME_MANAGER
-            .lock()
-            .unwrap()
-            .get(&id)
-            .cloned()
+        let manager = sail::runtime_manager(id)
             .ok_or_else(|| anyhow::anyhow!("the instance is not running"))?;
         let sess = sail::session::Session {
             destination: sail::session::SocksAddr::from(echo_addr),

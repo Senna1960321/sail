@@ -723,8 +723,10 @@ pub unsafe extern "C" fn sail_set_network_state(
 ) -> i32 {
     call(err, || {
         let state = unsafe { str_arg(state, "state") }?;
-        let id = local(instance)?.id;
-        sail::set_network_state(id, state).map_err(Failure::from)
+        local(instance)?
+            .core()
+            .set_network_state(state)
+            .map_err(Failure::from)
     })
 }
 
@@ -745,15 +747,8 @@ pub extern "C" fn sail_network_changed(
 ) -> i32 {
     call(err, || {
         let instance = local(instance)?;
-        if instance.on_own_thread() {
-            return Err(Failure::new(
-                crate::SAIL_ERR_WRONG_THREAD,
-                "called on a thread of the instance's own",
-            ));
-        }
-        instance.manager()?;
         let mtu = (mtu != 0).then_some(usize::from(mtu));
-        sail::network_changed(instance.id, mtu).map_err(Failure::from)
+        instance.wait_on(instance.core().network_changed(mtu))
     })
 }
 
@@ -765,9 +760,7 @@ pub extern "C" fn sail_network_changed(
 #[no_mangle]
 pub extern "C" fn sail_sleep(instance: SailInstance, err: *mut *mut c_char) -> i32 {
     call(err, || {
-        let instance = local(instance)?;
-        instance.manager()?;
-        sail::host_sleep(instance.id, true).map_err(Failure::from)
+        local(instance)?.core().sleep().map_err(Failure::from)
     })
 }
 
@@ -780,9 +773,7 @@ pub extern "C" fn sail_sleep(instance: SailInstance, err: *mut *mut c_char) -> i
 #[no_mangle]
 pub extern "C" fn sail_wake(instance: SailInstance, err: *mut *mut c_char) -> i32 {
     call(err, || {
-        let instance = local(instance)?;
-        instance.manager()?;
-        sail::host_sleep(instance.id, false).map_err(Failure::from)
+        local(instance)?.core().wake().map_err(Failure::from)
     })
 }
 

@@ -93,8 +93,11 @@ pub const NFTA_DATA_VERDICT: u16 = 2;
 pub const NFTA_VERDICT_CODE: u16 = 1;
 pub const NFTA_VERDICT_CHAIN: u16 = 2;
 pub const NF_DROP: i32 = 0;
+#[cfg(test)]
 pub const NF_ACCEPT: i32 = 1;
+#[cfg(test)]
 pub const NFT_JUMP: i32 = -3;
+#[cfg(test)]
 pub const NFT_GOTO: i32 = -4;
 pub const NFT_RETURN: i32 = -5;
 

@@ -319,4 +319,126 @@ mod tests {
         assert!(take(err).contains("nothing"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    #[test]
+    fn outbounds_are_tested_offline_and_reported_to_the_callback() {
+        use std::io::{Read, Write};
+
+        extern "C" fn record(tag: *const c_char, tcp_ms: i32, udp_ms: i32, context: *mut c_void) {
+            let tag = unsafe { CStr::from_ptr(tag) }.to_str().unwrap().to_owned();
+            let results = unsafe { &mut *context.cast::<Vec<(String, i32, i32)>>() };
+            results.push((tag, tcp_ms, udp_ms));
+        }
+
+        let mut err = std::ptr::null_mut();
+        assert_eq!(
+            unsafe {
+                sail_test_outbounds(
+                    c"{}".as_ptr(),
+                    std::ptr::null(),
+                    1,
+                    100,
+                    None,
+                    std::ptr::null_mut(),
+                    &mut err,
+                )
+            },
+            crate::SAIL_ERR_INVALID_ARGUMENT
+        );
+        assert!(take(err).contains("callback"));
+
+        assert_eq!(
+            unsafe {
+                sail_test_outbounds(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    1,
+                    100,
+                    Some(record),
+                    std::ptr::null_mut(),
+                    &mut err,
+                )
+            },
+            crate::SAIL_ERR_INVALID_ARGUMENT
+        );
+        assert!(take(err).contains("config"));
+
+        let mut results: Vec<(String, i32, i32)> = Vec::new();
+        assert_eq!(
+            unsafe {
+                sail_test_outbounds(
+                    c"{ \"outbounds\": [{ \"type\": \"nothing\" }] }".as_ptr(),
+                    std::ptr::null(),
+                    1,
+                    100,
+                    Some(record),
+                    (&mut results as *mut Vec<(String, i32, i32)>).cast(),
+                    &mut err,
+                )
+            },
+            SAIL_ERR_CONFIG
+        );
+        assert!(take(err).contains("nothing"));
+        assert!(results.is_empty());
+
+        let tcp_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = tcp_listener.local_addr().unwrap().port();
+        let udp_socket = std::net::UdpSocket::bind(("127.0.0.1", port)).unwrap();
+        let tcp_server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = tcp_listener.accept() {
+                let mut req = [0u8; 256];
+                let _ = stream.read(&mut req);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+            }
+        });
+        let udp_server = std::thread::spawn(move || {
+            let mut req = [0u8; 512];
+            if let Ok((n, peer)) = udp_socket.recv_from(&mut req) {
+                let _ = udp_socket.send_to(&req[..n.max(1)], peer);
+            }
+        });
+
+        let config = CString::new(
+            serde_json::json!({
+                "outbounds": [
+                    {
+                        "type": "redirect",
+                        "tag": "loopback",
+                        "server": "127.0.0.1",
+                        "server_port": port,
+                    },
+                    {
+                        "type": "block",
+                        "tag": "blocked",
+                    },
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            unsafe {
+                sail_test_outbounds(
+                    config.as_ptr(),
+                    std::ptr::null(),
+                    2,
+                    2_000,
+                    Some(record),
+                    (&mut results as *mut Vec<(String, i32, i32)>).cast(),
+                    &mut err,
+                )
+            },
+            crate::SAIL_OK
+        );
+        assert!(err.is_null());
+        tcp_server.join().unwrap();
+        udp_server.join().unwrap();
+
+        results.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(results.len(), 2, "{:?}", results);
+        assert_eq!(results[0], ("blocked".to_string(), -1, -1));
+        assert_eq!(results[1].0, "loopback");
+        assert!(results[1].1 >= 0, "tcp_ms should succeed: {:?}", results[1]);
+        assert!(results[1].2 >= 0, "udp_ms should succeed: {:?}", results[1]);
+    }
 }

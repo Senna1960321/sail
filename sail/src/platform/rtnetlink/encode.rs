@@ -438,6 +438,7 @@ pub(super) fn parse_link(body: &[u8]) -> Option<(u32, String)> {
 }
 
 /// `ip link set <link> up [mtu <mtu>]`.
+#[cfg(test)]
 pub(super) fn set_link_up(index: u32, mtu: Option<u32>) -> Request {
     let mut a = Attrs::with_header(&ifinfomsg(index, IFF_UP, IFF_UP));
     if let Some(mtu) = mtu {
@@ -453,6 +454,7 @@ pub(super) fn set_link_up(index: u32, mtu: Option<u32>) -> Request {
 
 /// `ip addr add <addr> [peer <peer>] dev <link>`: `IFA_LOCAL` is the
 /// address, `IFA_ADDRESS` the peer or, without one, the address again.
+#[cfg(test)]
 pub(super) fn add_address(index: u32, addr: Prefix, peer: Option<IpAddr>) -> io::Result<Request> {
     let family = addr.family();
     let what = format!("adding address {} to link {}", addr, index);

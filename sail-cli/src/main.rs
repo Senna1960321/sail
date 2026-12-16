@@ -616,7 +616,7 @@ fn main() {
         },
         ..Default::default()
     };
-    let (runtime, host) = match settings.resolve() {
+    let (runtime, host) = match settings.clone().resolve() {
         Ok(v) => v,
         Err(e) => {
             println!("{}", e);
@@ -624,7 +624,7 @@ fn main() {
         }
     };
     let env = sail::runtime::RuntimeEnv {
-        options: runtime.clone(),
+        options: runtime,
         host: host.clone(),
         ..Default::default()
     };
@@ -736,27 +736,38 @@ fn main() {
         }
     }
 
+    let options = sail::embed::Options::new()
+        .settings(settings)
+        .log_lines(0)
+        .threads(runtime_threads(
+            args.single_thread,
+            args.threads,
+            args.thread_stack_size,
+            profile.threads(),
+        ))
+        .stack_size(args.thread_stack_size)
+        .signals(true)
+        .auto_reload(args.auto_reload);
+    let instance = match sail::embed::Instance::new(options) {
+        Ok(instance) => instance,
+        Err(e) => {
+            println!("start sail failed: {}", e);
+            exit(1);
+        }
+    };
     if let Some(updater) = updater {
+        let instance = instance.clone();
         std::thread::Builder::new()
             .name("managed-update".to_string())
-            .spawn(move || updater.run())
+            .spawn(move || updater.run(instance))
             .expect("a thread for the managed profile's updates");
     }
-    let (multi_thread, auto_threads, threads) =
-        runtime_threads(args.single_thread, args.threads, profile.threads());
-    if let Err(e) = sail::util::run_with_options(
-        0,
-        args.config,
-        args.auto_reload,
-        multi_thread,
-        auto_threads,
-        threads,
-        args.thread_stack_size,
-        runtime,
-        host,
-    ) {
+    if let Err(e) = instance
+        .blocking_start(sail::embed::Config::File(args.config.into()))
+        .and_then(|()| instance.blocking_wait())
+    {
         sail::flush_log();
-        println!("start sail failed: {:#}", e);
+        println!("start sail failed: {}", e);
         exit(1);
     }
     // The last lines, such as how a stop went, are written before exiting.
@@ -816,20 +827,22 @@ fn file_limit_target(hard: libc::rlim_t) -> libc::rlim_t {
     }
 }
 
-/// The runtime's threads, as `run_with_options` takes them (whether it has
-/// worker threads, whether one to each CPU, else how many): one thread
-/// under `--single-thread`, else `--threads`' workers, else the profile's.
+/// The runtime's threads: one thread under `--single-thread`, else
+/// `--threads`' workers, else the profile's.
 fn runtime_threads(
     single_thread: bool,
     threads: Option<usize>,
+    stack_size: usize,
     profile: sail::runtime::ProfileThreads,
-) -> (bool, bool, usize) {
+) -> sail::embed::Threads {
+    use sail::embed::Threads;
     use sail::runtime::ProfileThreads;
     match (single_thread, threads, profile) {
-        (true, _, _) => (false, false, 0),
-        (_, Some(n), _) | (_, None, ProfileThreads::Workers(n)) => (true, false, n.max(1)),
-        (_, None, ProfileThreads::One) => (false, false, 0),
-        (_, None, ProfileThreads::PerCpu) => (true, true, 0),
+        (true, _, _) | (_, None, ProfileThreads::One) => Threads::One,
+        (_, Some(n), _) | (_, None, ProfileThreads::Workers(n)) => {
+            Threads::Workers(n.max(1), stack_size)
+        }
+        (_, None, ProfileThreads::PerCpu) => Threads::Auto,
     }
 }
 
@@ -839,33 +852,35 @@ mod tests {
 
     #[test]
     fn the_runtimes_threads_are_the_profiles_unless_told() {
+        use sail::embed::Threads;
         use sail::runtime::{Profile, ProfileThreads};
         let cpus = std::thread::available_parallelism().unwrap().get();
+        let stack = 256 * 1024;
         // A desktop: two workers, not one to each CPU.
         assert_eq!(
-            runtime_threads(false, None, Profile::Desktop.threads()),
-            (true, false, cpus.min(2))
+            runtime_threads(false, None, stack, Profile::Desktop.threads()),
+            Threads::Workers(cpus.min(2), stack)
         );
         // A phone: two workers too.
         assert_eq!(
-            runtime_threads(false, None, Profile::Mobile.threads()),
-            (true, false, cpus.min(2))
+            runtime_threads(false, None, stack, Profile::Mobile.threads()),
+            Threads::Workers(cpus.min(2), stack)
         );
         for profile in [Profile::Server, Profile::Router] {
             assert_eq!(profile.threads(), ProfileThreads::PerCpu);
             assert_eq!(
-                runtime_threads(false, None, profile.threads()),
-                (true, true, 0)
+                runtime_threads(false, None, stack, profile.threads()),
+                Threads::Auto
             );
         }
         // What is asked for wins over the profile.
         assert_eq!(
-            runtime_threads(false, Some(6), Profile::Mobile.threads()),
-            (true, false, 6)
+            runtime_threads(false, Some(6), stack, Profile::Mobile.threads()),
+            Threads::Workers(6, stack)
         );
         assert_eq!(
-            runtime_threads(true, Some(6), Profile::Server.threads()),
-            (false, false, 0)
+            runtime_threads(true, Some(6), stack, Profile::Server.threads()),
+            Threads::One
         );
     }
 

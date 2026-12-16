@@ -6,12 +6,40 @@
 //! The offset is the instance's, kept with its tasks' scope: the time read
 //! on a task of no instance is the system's.
 
+#![cfg_attr(
+    not(any(
+        feature = "tls",
+        feature = "inbound-reality",
+        feature = "outbound-reality",
+        feature = "outbound-obfs",
+        feature = "inbound-vmess",
+        feature = "outbound-vmess",
+        feature = "inbound-shadowsocks",
+        feature = "outbound-shadowsocks",
+        test,
+    )),
+    allow(dead_code)
+)]
+
 use std::time::{Duration, SystemTime};
 
 use crate::runtime::scope::TaskScope;
 
 /// The time now, for the instance of the task reading it.
-pub fn now() -> SystemTime {
+#[cfg_attr(
+    not(any(
+        feature = "inbound-reality",
+        feature = "outbound-reality",
+        feature = "outbound-obfs",
+        feature = "inbound-vmess",
+        feature = "outbound-vmess",
+        feature = "inbound-shadowsocks",
+        feature = "outbound-shadowsocks",
+        test,
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn now() -> SystemTime {
     corrected(SystemTime::now(), TaskScope::current_clock_offset())
 }
 

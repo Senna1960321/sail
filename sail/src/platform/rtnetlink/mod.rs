@@ -23,7 +23,10 @@
 //! The netlink framing -- message header, attributes, the socket, reading
 //! the kernel's errors -- is nf_tables' (`platform::nft`), shared.
 
-#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#![cfg_attr(
+    not(all(target_os = "linux", any(feature = "inbound-tun", test))),
+    allow(dead_code)
+)]
 
 mod encode;
 #[cfg(target_os = "linux")]
@@ -194,6 +197,7 @@ impl Route {
         self
     }
 
+    #[cfg(test)]
     pub fn gateway(mut self, gateway: IpAddr) -> Route {
         self.gateway = Some(gateway);
         self
@@ -204,6 +208,7 @@ impl Route {
         self
     }
 
+    #[cfg(test)]
     pub fn metric(mut self, metric: u32) -> Route {
         self.metric = Some(metric);
         self

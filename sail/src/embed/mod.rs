@@ -134,8 +134,12 @@ pub struct Options {
     platform: Option<Arc<dyn Platform>>,
     log_lines: usize,
     threads: Option<Threads>,
+    stack_size: Option<usize>,
     runtime: Runtime,
     clash_modes: bool,
+    signals: bool,
+    #[cfg(feature = "auto-reload")]
+    auto_reload: bool,
     log: Option<Arc<crate::app::logger::InstanceLog>>,
     stop_within: Option<Duration>,
     connection_records: Option<usize>,
@@ -327,6 +331,30 @@ impl Options {
     #[doc(hidden)]
     pub fn log(mut self, log: Arc<crate::app::logger::InstanceLog>) -> Self {
         self.log = Some(log);
+        self
+    }
+
+    /// Worker stack size when threads follow the profile (`Threads::Auto`
+    /// or `ProfileThreads::Workers`); `STACK_SIZE` when unset.
+    #[doc(hidden)]
+    pub fn stack_size(mut self, stack_size: usize) -> Self {
+        self.stack_size = Some(stack_size);
+        self
+    }
+
+    /// Gives the standalone CLI's signals (SIGINT, SIGTERM, SIGHUP) and
+    /// process-wide logger filter ownership to the instance.
+    #[doc(hidden)]
+    pub fn signals(mut self, on: bool) -> Self {
+        self.signals = on;
+        self
+    }
+
+    /// Watches the configuration file when started from one.
+    #[cfg(feature = "auto-reload")]
+    #[doc(hidden)]
+    pub fn auto_reload(mut self, on: bool) -> Self {
+        self.auto_reload = on;
         self
     }
 }
@@ -749,8 +777,7 @@ impl Instance {
     /// Tells it the host's network, as JSON (sail's network state), which
     /// it then goes by instead of its own detection.
     pub fn set_network_state(&self, json: &str) -> Result<(), Error> {
-        self.manager()?;
-        Ok(crate::set_network_state(self.id(), json)?)
+        Ok(self.manager()?.set_network_state(json)?)
     }
 
     /// Tells it the system goes to sleep, as libbox's `Pause`: timed
@@ -758,8 +785,8 @@ impl Instance {
     /// From the first call on, the host's word on sleeps replaces sail's
     /// own detection of them for this run.
     pub fn sleep(&self) -> Result<(), Error> {
-        self.manager()?;
-        Ok(crate::host_sleep(self.id(), true)?)
+        self.manager()?.host_sleep(true);
+        Ok(())
     }
 
     /// Limits the user `name` by `limits` from now on, without a reload,
@@ -837,8 +864,8 @@ impl Instance {
     /// use stay either way; a change of network across the sleep is seen
     /// as any change is. Nothing without a `sleep` before it.
     pub fn wake(&self) -> Result<(), Error> {
-        self.manager()?;
-        Ok(crate::host_sleep(self.id(), false)?)
+        self.manager()?.host_sleep(false);
+        Ok(())
     }
 
     /// Tells its TUN inbound that the host's network changed, with the new

@@ -78,7 +78,6 @@ enum Source {
 }
 
 pub(crate) struct Instance {
-    pub id: sail::RuntimeId,
     core: embed::Instance,
     pub log: Arc<sail::app::logger::InstanceLog>,
     callbacks: Arc<Callbacks>,
@@ -170,10 +169,8 @@ impl Instance {
                 .clash_modes(true)
                 .log(log.clone()),
         )?;
-        let id = core.id();
-        let events = Events::new(id)?;
+        let events = Events::new(core.id())?;
         Ok(Arc::new(Instance {
-            id,
             core,
             log,
             callbacks,

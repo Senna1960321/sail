@@ -274,6 +274,20 @@ impl TaskScope {
 
     /// `current()`'s clock offset, read without cloning the scope: the
     /// time is read per datagram, on every core.
+    #[cfg_attr(
+        not(any(
+            feature = "tls",
+            feature = "inbound-reality",
+            feature = "outbound-reality",
+            feature = "outbound-obfs",
+            feature = "inbound-vmess",
+            feature = "outbound-vmess",
+            feature = "inbound-shadowsocks",
+            feature = "outbound-shadowsocks",
+            test,
+        )),
+        allow(dead_code)
+    )]
     pub(crate) fn current_clock_offset() -> i64 {
         CURRENT
             .try_with(|s| s.clock_offset())

@@ -82,10 +82,14 @@ pub(super) struct Inner {
     options: RuntimeOptions,
     host: Host,
     threads: Threads,
+    stack_size: usize,
     runtime: super::Runtime,
     log: Arc<InstanceLog>,
     platform: Option<Arc<dyn Platform>>,
     clash_modes: bool,
+    signals: bool,
+    #[cfg(feature = "auto-reload")]
+    auto_reload: bool,
     life: Mutex<Life>,
     /// Told of each change of `life`, for those who wait blocking.
     changed: Condvar,
@@ -138,8 +142,12 @@ impl Instance {
             platform,
             log_lines,
             threads,
+            stack_size,
             runtime,
             clash_modes,
+            signals,
+            #[cfg(feature = "auto-reload")]
+            auto_reload,
             log,
             stop_within,
             connection_records,
@@ -175,9 +183,10 @@ impl Instance {
         host.admission_hooks = (!admission.is_empty())
             .then(|| crate::app::inbound::admission::HostHooksRef(Arc::new(admission)));
         // As sail-cli runs each profile.
+        let stack_size = stack_size.unwrap_or(super::STACK_SIZE);
         let threads = threads.unwrap_or(match profile.threads() {
             crate::runtime::ProfileThreads::One => Threads::One,
-            crate::runtime::ProfileThreads::Workers(n) => Threads::Workers(n, super::STACK_SIZE),
+            crate::runtime::ProfileThreads::Workers(n) => Threads::Workers(n, stack_size),
             crate::runtime::ProfileThreads::PerCpu => Threads::Auto,
         });
         let id = take_id()?;
@@ -188,10 +197,14 @@ impl Instance {
             options,
             host,
             threads,
+            stack_size,
             runtime,
             log,
             platform,
             clash_modes,
+            signals,
+            #[cfg(feature = "auto-reload")]
+            auto_reload,
             life: Mutex::new(Life {
                 phase: Phase::Idle,
                 failure: None,
@@ -244,6 +257,36 @@ impl Instance {
             .unwrap_or_else(|e| e.into_inner());
         drop(life);
         self.inner().started()
+    }
+
+    /// Waits on this thread until a live run stops or fails.
+    #[doc(hidden)]
+    pub fn blocking_wait(&self) -> Result<(), Error> {
+        if self.on_own_thread() {
+            return Err(Error::new(
+                ErrorKind::WrongThread,
+                "called on a thread of the instance's own, where it would wait on itself",
+            ));
+        }
+        let life = self
+            .inner()
+            .changed
+            .wait_while(lock(&self.inner().life), |l| l.phase.live())
+            .unwrap_or_else(|e| e.into_inner());
+        let failure = match life.phase {
+            Phase::Failed => Some(
+                life.failure
+                    .clone()
+                    .unwrap_or_else(|| Error::state("the instance failed")),
+            ),
+            _ => None,
+        };
+        drop(life);
+        self.inner().join();
+        match failure {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     /// Reloads it in place with `config`, or, with none, from the file it
@@ -613,19 +656,19 @@ impl Inner {
         host.log = Some(InstanceLogRef(self.log.clone()));
         host.clash_modes = self.clash_modes;
         host.events = Some(self.events.clone());
-        host.embedded = true;
+        host.embedded = !self.signals;
         let options = crate::StartOptions {
-            signals: false,
+            signals: self.signals,
             config: match config {
                 Config::Json(text) => crate::Config::Str(text),
                 Config::File(path) => crate::Config::File(path.to_string_lossy().into_owned()),
             },
             #[cfg(feature = "auto-reload")]
-            auto_reload: false,
+            auto_reload: self.auto_reload,
             runtime_opt: match (&self.runtime, self.threads) {
                 (super::Runtime::Host(handle), _) => crate::RuntimeOption::Handle(handle.clone()),
                 (_, Threads::One) => crate::RuntimeOption::SingleThread,
-                (_, Threads::Auto) => crate::RuntimeOption::MultiThreadAuto(super::STACK_SIZE),
+                (_, Threads::Auto) => crate::RuntimeOption::MultiThreadAuto(self.stack_size),
                 (_, Threads::Workers(n, stack)) => crate::RuntimeOption::MultiThread(n, stack),
             },
             runtime: self.options.clone(),

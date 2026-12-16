@@ -1,6 +1,7 @@
 //! The `NETLINK_ROUTE` socket: one request at a time, each waited for.
 
 use std::io;
+#[cfg(test)]
 use std::net::IpAddr;
 use std::sync::Mutex;
 
@@ -8,7 +9,9 @@ use super::super::nft::netlink::{messages, put_message};
 use super::super::nft::socket::{first_seq, parse_error, Socket};
 use super::super::nft::sys::*;
 use super::encode::{self, Request};
-use super::{DefaultRoute, Error, Family, Prefix, Route, Rule};
+#[cfg(test)]
+use super::Prefix;
+use super::{DefaultRoute, Error, Family, Route, Rule};
 
 /// How many times a dump the kernel interrupted (`NLM_F_DUMP_INTR`: the
 /// routes changed while it was being read) is started over before giving
@@ -101,6 +104,7 @@ impl Netlink {
 
     /// Adds `addr` to link `index`, with `peer` at the other end of a
     /// point-to-point link. Having it already is not an error.
+    #[cfg(test)]
     pub fn add_address(&self, index: u32, addr: Prefix, peer: Option<IpAddr>) -> io::Result<()> {
         match self.ack(encode::add_address(index, addr, peer)?) {
             Err(e) if super::errno(&e) == Some(libc::EEXIST) => Ok(()),
@@ -109,6 +113,7 @@ impl Netlink {
     }
 
     /// Brings link `index` up, and sets its MTU if given.
+    #[cfg(test)]
     pub fn set_link_up(&self, index: u32, mtu: Option<u32>) -> io::Result<()> {
         self.ack(encode::set_link_up(index, mtu))
     }

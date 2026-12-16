@@ -399,7 +399,7 @@ fn decrypt(_packet: &LongPacket, _bytes: &[u8]) -> Option<Vec<u8>> {
 /// A client's Initial packet of `version` to `dcid`, numbered `number`,
 /// carrying `frames`: what a client sends, for the tests and the fuzz
 /// targets.
-#[cfg(feature = "btls")]
+#[cfg(all(feature = "btls", any(test, feature = "fuzzing")))]
 #[doc(hidden)]
 pub fn protect(version: u32, dcid: &[u8], number: u32, frames: &[u8]) -> Option<Vec<u8>> {
     let keys = InitialKeys::client(version, dcid)?;

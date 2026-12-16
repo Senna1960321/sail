@@ -11,8 +11,10 @@ pub const AF_INET: u8 = 2;
 pub const AF_INET6: u8 = 10;
 
 // enum rtm message types
+#[cfg(test)]
 pub const RTM_NEWLINK: u16 = 16;
 pub const RTM_GETLINK: u16 = 18;
+#[cfg(test)]
 pub const RTM_NEWADDR: u16 = 20;
 pub const RTM_NEWROUTE: u16 = 24;
 pub const RTM_DELROUTE: u16 = 25;
@@ -73,16 +75,20 @@ pub const FIB_RULE_INVERT: u32 = 0x2;
 
 // linux/if_link.h
 pub const IFLA_IFNAME: u16 = 3;
+#[cfg(test)]
 pub const IFLA_MTU: u16 = 4;
 pub const IFLA_EXT_MASK: u16 = 29;
 // linux/rtnetlink.h: leave the statistics out of a link's answer.
 pub const RTEXT_FILTER_SKIP_STATS: u32 = 1 << 3;
 
 // linux/if.h
+#[cfg(test)]
 pub const IFF_UP: u32 = 0x1;
 
 // linux/if_addr.h
+#[cfg(test)]
 pub const IFA_ADDRESS: u16 = 1;
+#[cfg(test)]
 pub const IFA_LOCAL: u16 = 2;
 
 /// The sizes of the fixed headers: `struct rtmsg` (and `fib_rule_hdr`,
@@ -90,5 +96,6 @@ pub const IFA_LOCAL: u16 = 2;
 /// `struct rtnexthop`.
 pub const RTMSG_LEN: usize = 12;
 pub const IFINFOMSG_LEN: usize = 16;
+#[cfg(test)]
 pub const IFADDRMSG_LEN: usize = 8;
 pub const RTNEXTHOP_LEN: usize = 8;

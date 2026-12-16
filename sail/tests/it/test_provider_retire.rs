@@ -124,8 +124,6 @@ mod harness {
             // tasks of the members it retires.
             let (reload_tx, _reload_rx) = tokio::sync::mpsc::channel(1);
             let (shutdown_tx, _shutdown_rx) = tokio::sync::mpsc::channel(1);
-            #[cfg(feature = "inbound-tun")]
-            let (network_change_tx, _network_change_rx) = tokio::sync::mpsc::channel(1);
             let manager = sail::RuntimeManager::new(
                 #[cfg(feature = "auto-reload")]
                 0,
@@ -134,8 +132,6 @@ mod harness {
                 false,
                 reload_tx,
                 shutdown_tx,
-                #[cfg(feature = "inbound-tun")]
-                network_change_tx,
                 &instance,
             );
             let members_become = |expected: &'static [&'static str]| {

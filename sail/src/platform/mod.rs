@@ -4,7 +4,7 @@
 // Linux only; its encoder builds everywhere under test so it is tested on
 // any host.
 #[cfg(any(target_os = "linux", test))]
-pub mod nft;
+pub(crate) mod nft;
 
 // auto_redirect's routing, Linux only; its commands are tested on macOS too.
 #[cfg(all(
@@ -61,29 +61,29 @@ pub(crate) mod sc_dns;
 pub(crate) mod utun;
 
 // Linux only, like nft, whose netlink framing it uses.
-#[cfg(any(target_os = "linux", test))]
-pub mod nfqueue;
+#[cfg(any(all(target_os = "linux", feature = "inbound-tun"), test))]
+pub(crate) mod nfqueue;
 
 // Routes, rules, links and addresses over netlink, Linux only; its encoder
 // builds everywhere under test, like nft's, whose framing it uses.
 #[cfg(any(target_os = "linux", test))]
-pub mod rtnetlink;
+pub(crate) mod rtnetlink;
 
 // The nftables ruleset of the TUN's auto_redirect; built everywhere under
 // test, like nft.
 #[cfg(any(target_os = "linux", test))]
-pub mod auto_redirect;
+pub(crate) mod auto_redirect;
 
 #[cfg(target_os = "windows")]
 pub(crate) mod windows;
 
 // What a killed instance left, swept before the next starts.
-pub mod sweep;
+pub(crate) mod sweep;
 
 pub(crate) mod sleep;
 
 // The network the host is on, as the system tells it.
-pub mod network;
+pub(crate) mod network;
 
 #[cfg(any(
     all(target_os = "linux", feature = "inbound-tun"),

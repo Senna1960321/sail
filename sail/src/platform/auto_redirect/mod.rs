@@ -19,7 +19,10 @@
 //! without marks, the OpenWrt fw4 drop-in and the Docker rules, and the
 //! MAC address lists.
 
-#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#![cfg_attr(
+    not(all(target_os = "linux", any(feature = "inbound-tun", test))),
+    allow(dead_code)
+)]
 
 mod addr;
 mod ruleset;
@@ -134,6 +137,7 @@ pub fn cleanup(table: &str) -> nft::Batch {
 
 /// The ruleset `setup` builds, written about as nft(8) lists it, for logs
 /// and tests: the sets, then the chains, each rule on its line.
+#[cfg(test)]
 pub fn render(o: &RulesetOptions) -> Result<String, InvalidOptions> {
     check(o)?;
     Ok(ruleset::build(o).text())

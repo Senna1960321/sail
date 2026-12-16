@@ -1,4 +1,4 @@
-pub mod rfc3339;
+pub(crate) mod rfc3339;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::str::FromStr;
 use std::time::Duration;
@@ -100,38 +100,6 @@ use crate::{
     session::*,
 };
 
-// The flat entry point the CLI and FFI call with their own flags.
-#[allow(clippy::too_many_arguments)]
-pub fn run_with_options(
-    rt_id: crate::RuntimeId,
-    config_path: String,
-    #[cfg(feature = "auto-reload")] auto_reload: bool,
-    multi_thread: bool,
-    auto_threads: bool,
-    threads: usize,
-    stack_size: usize,
-    runtime: crate::runtime::RuntimeOptions,
-    host: crate::runtime::Host,
-) -> Result<(), crate::Error> {
-    let runtime_opt = if !multi_thread {
-        crate::RuntimeOption::SingleThread
-    } else if auto_threads {
-        crate::RuntimeOption::MultiThreadAuto(stack_size)
-    } else {
-        crate::RuntimeOption::MultiThread(threads, stack_size)
-    };
-    let opts = crate::StartOptions {
-        config: crate::Config::File(config_path),
-        #[cfg(feature = "auto-reload")]
-        auto_reload,
-        runtime_opt,
-        runtime,
-        host,
-        signals: true,
-    };
-    crate::start(rt_id, opts)
-}
-
 async fn test_tcp_outbound(
     dns_client: SyncDnsClient,
     handler: AnyOutboundHandler,
@@ -190,6 +158,7 @@ async fn test_udp_outbound(
     Ok(tokio::time::Instant::now().duration_since(start))
 }
 
+#[cfg(all(test, feature = "outbound-redirect"))]
 async fn test_healthcheck_tcp(
     dns_client: SyncDnsClient,
     handler: AnyOutboundHandler,
@@ -197,6 +166,7 @@ async fn test_healthcheck_tcp(
     crate::app::healthcheck::tcp(dns_client, handler).await
 }
 
+#[cfg(all(test, feature = "outbound-redirect"))]
 async fn test_healthcheck_udp(
     dns_client: SyncDnsClient,
     handler: AnyOutboundHandler,
@@ -279,7 +249,8 @@ pub async fn stream_outbounds_tests(
     Ok(futures::stream::iter(tasks).buffer_unordered(concurrency))
 }
 
-pub async fn health_check_outbound(
+#[cfg(all(test, feature = "outbound-redirect"))]
+pub(crate) async fn health_check_outbound(
     tag: &str,
     config: &Config,
     to: Option<Duration>,

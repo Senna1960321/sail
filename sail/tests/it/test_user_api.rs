@@ -54,11 +54,7 @@ fn users_are_managed(port: u16) -> anyhow::Result<()> {
     let result = rt.block_on(async {
         let (echo, server) = common::run_tcp_echo_server("127.0.0.1:0").await?;
         tokio::spawn(server);
-        let manager = sail::RUNTIME_MANAGER
-            .lock()
-            .unwrap()
-            .get(&ids[0])
-            .cloned()
+        let manager = sail::runtime_manager(ids[0])
             .ok_or_else(|| anyhow::anyhow!("the instance is not running"))?;
         let mut events = manager.user_events();
 
