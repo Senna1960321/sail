@@ -14,12 +14,6 @@ import sys
 
 HEADER = "sail-ffi/include/sail.h"
 
-# Changed before the rule held, from that release on: nothing to compare.
-# Empty for every release after v0.15.0.
-CHANGED_BEFORE_THE_RULE = {
-    "v0.15.0": {"sail_check_config"},
-}
-
 
 def run(*args):
     return subprocess.run(args, capture_output=True, text=True, check=True).stdout
@@ -64,12 +58,9 @@ def main():
         return
     with open(HEADER) as f:
         now = f.read()
-    exempt = CHANGED_BEFORE_THE_RULE.get(tag, set())
     problems = []
     current = functions(now)
     for name, declaration in sorted(functions(released).items()):
-        if name in exempt:
-            continue
         if name not in current:
             problems.append(f"{name}: gone since {tag}")
         elif current[name] != declaration:

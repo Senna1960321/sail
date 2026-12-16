@@ -733,7 +733,7 @@ fn reload_client_authentication(port: u16) -> Result<()> {
         let config = sail::config::from_string(&config(client_auth).to_string())
             .map_err(|e| anyhow::anyhow!("{}", e))?;
         let report = rt
-            .block_on(manager.reload_with_reporting(config))
+            .block_on(manager.reload_rechecking(Some(config), Default::default()))
             .map_err(|e| anyhow::anyhow!("reload: {}", e))?;
         ensure!(
             report.inbounds == [("server".to_string(), sail::control::InboundChange::Reloaded)],

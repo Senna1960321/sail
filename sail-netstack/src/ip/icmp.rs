@@ -19,19 +19,6 @@ pub enum IcmpMessage {
     Other { kind: u8, code: u8 },
 }
 
-impl IcmpMessage {
-    #[must_use]
-    pub const fn is_error(self) -> bool {
-        matches!(
-            self,
-            Self::DestinationUnreachable { .. }
-                | Self::PacketTooBig { .. }
-                | Self::TimeExceeded { .. }
-                | Self::ParameterProblem { .. }
-        )
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ParsedIcmpPacket<'a> {
     pub message: IcmpMessage,

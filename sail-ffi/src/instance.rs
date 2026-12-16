@@ -4,7 +4,7 @@
 //! is its C face.
 
 use std::ffi::c_char;
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use sail::embed;
@@ -86,8 +86,6 @@ pub(crate) struct Instance {
     /// The command service it serves, if it does.
     #[cfg(feature = "command-server")]
     server: Mutex<Option<crate::command::server::Server>>,
-    #[allow(dead_code)]
-    me: Weak<Instance>,
 }
 
 /// The settings the FFI reads before the core's.
@@ -174,7 +172,7 @@ impl Instance {
         )?;
         let id = core.id();
         let events = Events::new(id)?;
-        Ok(Arc::new_cyclic(|me| Instance {
+        Ok(Arc::new(Instance {
             id,
             core,
             log,
@@ -182,7 +180,6 @@ impl Instance {
             events,
             #[cfg(feature = "command-server")]
             server: Mutex::new(None),
-            me: me.clone(),
         }))
     }
 

@@ -501,13 +501,6 @@ impl OutboundManager {
         }
     }
 
-    /// Stops the tasks the handlers started, once they are replaced.
-    pub fn abort_tasks(&self) {
-        for abort_handle in self.abort_handles.values().flatten() {
-            abort_handle.abort();
-        }
-    }
-
     /// Stops the tasks of the handlers `next`, which replaces this
     /// manager, does not keep: a reload keeps the endpoints and what they
     /// are built on running.

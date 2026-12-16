@@ -89,10 +89,13 @@ fn users_are_managed(port: u16) -> anyhow::Result<()> {
         // Taken out of the inbound: disconnected and refused; another
         // added.
         manager
-            .add_user("t", serde_json::json!({ "name": "bob", "password": "b" }))
+            .add_inbound_user("t", serde_json::json!({ "name": "bob", "password": "b" }))
             .await?;
-        assert!(manager.remove_user("t", "alice").await?);
-        assert!(!manager.remove_user("t", "alice").await?);
+        manager.remove_inbound_user("t", "alice").await?;
+        assert!(matches!(
+            manager.remove_inbound_user("t", "alice").await,
+            Err(sail::control::InboundError::NoUser(..))
+        ));
         assert!(closed(&mut again).await);
         assert!(connect(port, "a", echo).await.is_none());
         assert!(connect(port, "b", echo).await.is_some());

@@ -95,14 +95,6 @@ impl PeerTimers {
         .filter_map(Timer::deadline)
         .min()
     }
-
-    pub fn clear_all(&mut self) {
-        self.retransmit_handshake.clear();
-        self.send_keepalive.clear();
-        self.new_handshake.clear();
-        self.zero_key_material.clear();
-        self.persistent_keepalive.clear();
-    }
 }
 
 #[cfg(test)]

@@ -797,20 +797,6 @@ where
     }
 }
 
-/// Spawns `fut` as contained work in `scope`, a scope kept for a spawn
-/// from where none is set (a `Drop`, a stored handle); as `spawn` where it
-/// is none.
-pub fn spawn_in<F>(scope: Option<&TaskScope>, name: &'static str, fut: F) -> JoinHandle<F::Output>
-where
-    F: Future + Send + 'static,
-    F::Output: Send + 'static,
-{
-    match scope {
-        Some(scope) => scope.spawn(name, fut),
-        None => spawn(name, fut),
-    }
-}
-
 /// The scope to spawn in: the current one. In sail's own unit tests only
 /// (`cfg(test)` of this crate), where none is set, a process-wide scope of
 /// their own, so that a test driving a protocol directly needs none; the

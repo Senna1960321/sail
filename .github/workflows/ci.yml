@@ -282,6 +282,9 @@ jobs:
           toolchain: 1.98.1
           components: clippy, rustfmt
 
+      - name: embed patch check regressions
+        run: bash tools/embed-patch-check-test.sh
+
       # The fork's BoringSSL, as the header says.
       - name: prebuilt BoringSSL
         env:

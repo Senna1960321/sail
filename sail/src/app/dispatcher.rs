@@ -1111,19 +1111,6 @@ impl Dispatcher {
         }
     }
 
-    pub async fn dispatch_stream_outbound(&self, mut sess: Session) -> io::Result<AnyStream> {
-        match self.route(&mut sess, &mut NoSniffer).await? {
-            Routed::Outbound(outbound) => {
-                self.find_dial_domain(&mut sess).await;
-                self.stream_through(outbound.as_deref(), sess).await
-            }
-            Routed::HijackDns | Routed::Drop => Err(io::Error::new(
-                io::ErrorKind::ConnectionRefused,
-                "not routed to an outbound",
-            )),
-        }
-    }
-
     /// The outbound the rules pick for `sess`, which is not dialled: for
     /// a DNS server that respects the rules; `None` when every rule and
     /// `final` passed it on, and it goes direct. An error when they pick
@@ -1333,23 +1320,6 @@ impl Dispatcher {
             let (d, counter) = self.stat_manager.stat_outbound_datagram_id(d, sess);
             (d, counter.id)
         }))
-    }
-
-    /// Datagrams to where the rules send the UDP session `sess`, which
-    /// `sniffer` reads the first datagrams of for a `sniff` rule, and how
-    /// long the session lasts idle when a rule says.
-    pub async fn dispatch_datagram(
-        &self,
-        sess: Session,
-        sniffer: &mut dyn Sniffer,
-    ) -> io::Result<DispatchedDatagram> {
-        self.dispatch_datagram_tracked(
-            sess,
-            sniffer,
-            super::router::hijack_dns::PendingAnswers::default(),
-        )
-        .await
-        .map(|(dispatched, _pending)| dispatched)
     }
 
     pub(crate) async fn dispatch_datagram_tracked(
@@ -1993,14 +1963,6 @@ impl Dispatcher {
             tag, &sess.source, &sess.destination
         );
         Ok(Routed::Outbound(Some(tag)))
-    }
-
-    pub async fn is_direct_outbound(&self, tag: &str) -> bool {
-        if let Some(h) = self.outbound_manager.load().get(tag) {
-            h.is_direct()
-        } else {
-            false
-        }
     }
 }
 

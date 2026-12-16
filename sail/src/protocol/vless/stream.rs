@@ -408,10 +408,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> VlessStream<S> {
         }
     }
 
-    pub fn get_stream_mut(&mut self) -> &mut S {
-        &mut self.stream
-    }
-
     pub fn is_direct_copy(&self) -> bool {
         self.is_direct_copy
     }

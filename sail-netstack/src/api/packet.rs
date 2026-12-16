@@ -148,11 +148,6 @@ impl Packet {
     pub fn payload(&self) -> &[u8] {
         &self.storage[self.start..self.start + self.len]
     }
-
-    #[must_use]
-    pub fn payload_mut(&mut self) -> &mut [u8] {
-        &mut self.storage[self.start..self.start + self.len]
-    }
 }
 
 /// Ownership-preserving batch. Successfully sent packets are removed from the

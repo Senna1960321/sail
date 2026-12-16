@@ -379,7 +379,10 @@ fn a_quic_inbound_is_replaced_by_a_reload_on_the_port_it_has() -> Result<()> {
             ping(&mut old_stream).await?;
 
             let report = manager
-                .reload_with_reporting(sail::config::from_string(&config(&after))?)
+                .reload_rechecking(
+                    Some(sail::config::from_string(&config(&after))?),
+                    Default::default(),
+                )
                 .await
                 .map_err(|e| anyhow::anyhow!("{protocol}: the reload: {e}"))?;
             ensure!(

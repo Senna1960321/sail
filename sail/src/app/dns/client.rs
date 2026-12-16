@@ -1508,22 +1508,6 @@ impl DnsClient {
         }
     }
 
-    /// The addresses of `host` from the server tagged `server`, of the
-    /// families `strategy` says: what the rules have no say in.
-    pub async fn lookup_from(
-        &self,
-        server: &str,
-        host: &str,
-        strategy: Option<DnsStrategy>,
-    ) -> Result<Vec<IpAddr>> {
-        let resolver = crate::config::model::DomainResolver {
-            server: server.to_string(),
-            strategy,
-            ..Default::default()
-        };
-        self.lookup_resolver(&resolver, host).await
-    }
-
     /// The addresses of `host`, from `resolver`'s server, asked as it says:
     /// what the rules have no say in.
     #[async_recursion]

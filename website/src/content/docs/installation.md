@@ -58,7 +58,7 @@ Feature-gated protocols and formats are registered at compile time. An error say
 | `x86_64-pc-windows-gnu` | CLI (MinGW and NASM) |
 | `aarch64-linux-android`, `armv7-linux-androideabi`, `x86_64-linux-android`, `i686-linux-android` | `sail-ffi` libraries (Android NDK) |
 
-Apple frameworks are built on macOS with `scripts/build_apple_xcframework.sh`.
+Apple CLI archives and `SailC.xcframework` are built on macOS with `SOURCE_DATE_EPOCH=$(date +%s) scripts/release/build-apple.sh <version> <out-dir>`.
 
 ### Memory allocator
 

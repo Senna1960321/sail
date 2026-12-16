@@ -111,21 +111,6 @@ impl DatagramSource {
         self.association = association;
         self
     }
-
-    pub fn new_with_process_name(
-        address: SocketAddr,
-        stream_id: Option<StreamId>,
-        process_name: Option<String>,
-    ) -> Self {
-        DatagramSource {
-            address,
-            stream_id,
-            process_name,
-            user: None,
-            association: None,
-            resource_lease: None,
-        }
-    }
 }
 
 #[derive(Clone, Debug)]

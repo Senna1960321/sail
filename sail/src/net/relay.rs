@@ -102,10 +102,6 @@ impl CopyBuffer {
         Self::with_sizes(2 * 1024, 2 * 1024)
     }
 
-    pub fn new_with_capacity(size: usize) -> Result<Self, std::io::Error> {
-        Self::new_adaptive(size, size)
-    }
-
     pub fn new_adaptive(min_size: usize, max_size: usize) -> Result<Self, std::io::Error> {
         if min_size == 0 || max_size < min_size {
             return Err(io::Error::new(

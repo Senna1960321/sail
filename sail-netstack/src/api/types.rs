@@ -1,4 +1,4 @@
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 
 /// Monotonically increasing identity for a network attachment.
 ///
@@ -182,16 +182,6 @@ pub struct IpEndpoint {
 pub struct FlowKey {
     pub endpoint: IpEndpoint,
     pub generation: NetworkGeneration,
-}
-
-impl IpEndpoint {
-    #[must_use]
-    pub const fn address_family_matches(self) -> bool {
-        matches!(
-            (self.source.ip(), self.destination.ip()),
-            (IpAddr::V4(_), IpAddr::V4(_)) | (IpAddr::V6(_), IpAddr::V6(_))
-        )
-    }
 }
 
 /// Transparent forwarding decision made at the sail integration boundary.

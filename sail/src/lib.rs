@@ -800,26 +800,11 @@ impl RuntimeManager {
         self.reload_rechecking(None, Default::default()).await
     }
 
-    /// Reloads with `config`, as a reload from the file does: the host's,
-    /// for an instance started from a string.
-    pub async fn reload_with(&self, config: config::Config) -> Result<(), Error> {
-        self.reload_with_reporting(config).await.map(|_| ())
-    }
-
-    /// `reload_with`, and what it did to each inbound.
-    pub async fn reload_with_reporting(
-        &self,
-        config: config::Config,
-    ) -> Result<control::ReloadReport, Error> {
-        self.reload_rechecking(Some(config), Default::default())
-            .await
-    }
-
-    /// Reloads with `config`, or, with none, from the configuration file,
-    /// as `reload_with_reporting` and `reload_reporting` do, the
-    /// connections open treated as `options` says: kept, or rechecked
-    /// against the routing the reload leaves, and closed where it rejects
-    /// them (`RecheckOpen`). The report waits for the recheck.
+    /// Reloads with `config`, or, with none, from the configuration file
+    /// (as `reload_reporting` does), the connections open treated as
+    /// `options` says: kept, or rechecked against the routing the reload
+    /// leaves, and closed where it rejects them (`RecheckOpen`). The report
+    /// waits for the recheck.
     pub async fn reload_rechecking(
         &self,
         config: Option<config::Config>,
@@ -2181,20 +2166,9 @@ pub(crate) fn dial_defaults(
 }
 
 /// Checks a configuration file by building everything in it, short of
-/// listening or connecting.
-pub fn test_config(config_path: &str) -> Result<(), Error> {
-    test_config_with(config_path, &runtime::RuntimeEnv::default())
-}
-
-/// `test_config`, with the tuning and host the instance would run with.
-pub fn test_config_with(config_path: &str, env: &runtime::RuntimeEnv) -> Result<(), Error> {
-    let config = config::from_file_for(config_path, &env.host).map_err(Error::Config)?;
-    check_taking(config, env).map_err(Error::Config)
-}
-
-/// `test_config_with`, and the warnings a start would log: what reading
-/// the file found, and what building it logged, as `sing-box check`
-/// prints its warnings.
+/// listening or connecting, and returns the warnings a start would log:
+/// what reading the file found, and what building it logged, as
+/// `sing-box check` prints its warnings.
 pub fn test_config_with_warnings(
     config_path: &str,
     env: &runtime::RuntimeEnv,

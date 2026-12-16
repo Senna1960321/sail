@@ -77,8 +77,6 @@ pub const NAT_RANGE_PROTO_SPECIFIED: u32 = 0x2;
 
 /// `queue` flag: accept rather than drop when no one listens.
 pub const QUEUE_FLAG_BYPASS: u16 = 0x1;
-/// `queue` flag: spread over the queues by CPU rather than by flow hash.
-pub const QUEUE_FLAG_CPU_FANOUT: u16 = 0x2;
 
 /// The kind of `nat` (`enum nft_nat_types`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

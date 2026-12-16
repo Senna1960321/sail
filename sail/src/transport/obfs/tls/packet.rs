@@ -21,9 +21,6 @@ pub struct tls_client_hello_Inner {
     pub comp_methods: [u8; 1],
     pub ext_len: u16,
 }
-#[allow(dead_code, non_upper_case_globals)]
-const tls_client_hello_PADDING: usize =
-    ::std::mem::size_of::<tls_client_hello>() - ::std::mem::size_of::<tls_client_hello_Inner>();
 
 #[derive(Copy, Clone)]
 #[repr(C, align(1))]
@@ -37,9 +34,6 @@ pub struct tls_ext_server_name_Inner {
     pub server_name_type: u8,
     pub server_name_len: u16,
 }
-#[allow(dead_code, non_upper_case_globals)]
-const tls_ext_server_name_PADDING: usize = ::std::mem::size_of::<tls_ext_server_name>()
-    - ::std::mem::size_of::<tls_ext_server_name_Inner>();
 
 #[derive(Copy, Clone)]
 #[repr(C, align(1))]
@@ -50,9 +44,6 @@ pub struct tls_ext_session_ticket_Inner {
     pub session_ticket_type: u16,
     pub session_ticket_ext_len: u16,
 }
-#[allow(dead_code, non_upper_case_globals)]
-const tls_ext_session_ticket_PADDING: usize = ::std::mem::size_of::<tls_ext_session_ticket>()
-    - ::std::mem::size_of::<tls_ext_session_ticket_Inner>();
 
 #[derive(Copy, Clone)]
 #[repr(C, align(1))]
@@ -77,6 +68,3 @@ pub struct tls_ext_others_Inner {
     pub extended_master_secret_type: u16,
     pub extended_master_secret_ext_len: u16,
 }
-#[allow(dead_code, non_upper_case_globals)]
-const tls_ext_others_PADDING: usize =
-    ::std::mem::size_of::<tls_ext_others>() - ::std::mem::size_of::<tls_ext_others_Inner>();

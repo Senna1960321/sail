@@ -1523,22 +1523,6 @@ impl<I: PacketIo> SingleShardRunner<I> {
         self.finish_tcp_output(allocation, output)
     }
 
-    /// Applies a TCP timer request previously returned by [`SingleShardRunner::step`].
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for stale state, TX backpressure, or exhausted packet memory.
-    pub fn fire_tcp_timer(
-        &mut self,
-        token: TcpFlowToken,
-        event: TimerEvent,
-    ) -> Result<TcpIngress, RunnerError> {
-        self.ensure_open()?;
-        let allocation = self.reserve_tcp_control()?;
-        let output = self.tcp.on_timer(token, event)?;
-        self.finish_tcp_output(allocation, output)
-    }
-
     pub fn shutdown(&mut self, deadline_ms: u64) {
         if matches!(self.state, RunnerState::Created | RunnerState::Running) {
             self.state = RunnerState::Draining { deadline_ms };

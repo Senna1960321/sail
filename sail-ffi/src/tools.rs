@@ -134,11 +134,6 @@ pub unsafe extern "C" fn sail_required_assets(
     })
 }
 
-/// Takes one outbound's results: its tag, the TCP and UDP latencies in
-/// milliseconds (-1 for a failure), and the context.
-pub type SailOutboundTestCallback =
-    extern "C" fn(tag: *const c_char, tcp_ms: i32, udp_ms: i32, context: *mut c_void);
-
 /// Tests each outbound of the configuration `config` (its text) through,
 /// without an instance: TCP and UDP, as sail's health check does. Returns
 /// when every one is tested; `callback` is called on the calling thread,

@@ -21,8 +21,6 @@ pub const ATYP_IPV6: u8 = 0x04;
 
 // Data Frame Header: MTYP(1) + PN(8) + LEN(4)
 pub const DATA_HEADER_LEN: usize = 1 + 8 + 4;
-// Control Frame Header (min): MTYP(1)
-pub const MIN_HEADER_LEN: usize = 1;
 // FIN Frame: MTYP(1) + the last data PN(8)
 pub const FIN_LEN: usize = 1 + 8;
 

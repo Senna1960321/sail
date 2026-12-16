@@ -434,7 +434,7 @@ fn proxy_and_direct_dials_a_direct_ipv6_destination_by_its_ipv4_name() -> anyhow
             .map_err(|e| anyhow::anyhow!("{}", e))?;
         sail::runtime_manager(id)
             .ok_or_else(|| anyhow::anyhow!("no instance"))?
-            .reload_with(reloaded)
+            .reload_rechecking(Some(reloaded), Default::default())
             .await
             .map_err(|e| anyhow::anyhow!("reload: {}", e))?;
         udp_round(port).await?;
@@ -443,7 +443,7 @@ fn proxy_and_direct_dials_a_direct_ipv6_destination_by_its_ipv4_name() -> anyhow
             .map_err(|e| anyhow::anyhow!("{}", e))?;
         sail::runtime_manager(id)
             .ok_or_else(|| anyhow::anyhow!("no instance"))?
-            .reload_with(proxy_only)
+            .reload_rechecking(Some(proxy_only), Default::default())
             .await
             .map_err(|e| anyhow::anyhow!("reload: {}", e))?;
         anyhow::ensure!(

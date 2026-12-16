@@ -332,11 +332,6 @@ impl Framing {
         self.skip += len;
     }
 
-    /// Whether a header is to be read next.
-    pub fn at_header(&self) -> bool {
-        self.before.is_empty() && self.data.is_none() && self.skip == 0
-    }
-
     /// What is left of the frame being read, if it is not done: `Some(None)`
     /// while more has to be read first.
     pub fn next(&mut self, buf: &mut BytesMut) -> Option<Option<Event>> {

@@ -150,34 +150,9 @@ impl RuntimeManager {
         self.env.users.get(name).map_or(0, |user| user.disconnect())
     }
 
-    /// Adds `user`, an entry of the inbound's `users` as its protocol has
-    /// them, with a name, to the inbound `tag`, as `update_inbound_resources`
-    /// would.
-    pub async fn add_user(&self, tag: &str, user: serde_json::Value) -> Result<(), Error> {
-        self.add_inbound_user(tag, user).await.map_err(plain)
-    }
-
-    /// Takes the user `name` out of the inbound `tag`: its entries there go,
-    /// and so do its connections through it. False when it had none.
-    pub async fn remove_user(&self, tag: &str, name: &str) -> Result<bool, Error> {
-        match self.remove_inbound_user(tag, name).await {
-            Ok(()) => Ok(true),
-            Err(crate::control::InboundError::NoUser(..)) => Ok(false),
-            Err(e) => Err(plain(e)),
-        }
-    }
-
     /// What happens to users from now on: shut out, or taken out of an
     /// inbound.
     pub fn user_events(&self) -> tokio::sync::broadcast::Receiver<UserEvent> {
         self.env.users.subscribe()
-    }
-}
-
-/// `e` as the rest of this API tells an error.
-fn plain(e: crate::control::InboundError) -> Error {
-    match e {
-        crate::control::InboundError::Failed(e) => e,
-        e => Error::Config(anyhow!("{}", e)),
     }
 }

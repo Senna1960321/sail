@@ -50,7 +50,7 @@ cargo test --workspace
 | `x86_64-pc-windows-gnu` | CLI（MinGW 与 NASM） |
 | `aarch64-linux-android`、`armv7-linux-androideabi`、`x86_64-linux-android`、`i686-linux-android` | `sail-ffi` 库（Android NDK） |
 
-Apple 平台的 framework 在 macOS 上用 `scripts/build_apple_xcframework.sh` 构建。
+Apple 平台的 CLI 归档与 `SailC.xcframework` 在 macOS 上用 `SOURCE_DATE_EPOCH=$(date +%s) scripts/release/build-apple.sh <version> <out-dir>` 构建。
 
 ### 内存分配器
 

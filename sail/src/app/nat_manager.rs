@@ -392,17 +392,6 @@ impl NatManager {
         end_sessions(&self.sessions, |k| *k == key).await > 0
     }
 
-    /// Ends the sessions of `association`, returning how many there were.
-    ///
-    /// Sessions whose source carries an association end by themselves when
-    /// it ends; this ends them sooner.
-    pub async fn end_association(&self, association: &UdpAssociation) -> usize {
-        end_sessions(&self.sessions, |k| {
-            k.source.association.as_ref() == Some(association)
-        })
-        .await
-    }
-
     /// Ends the sessions of `association` once it ends. One task waits per
     /// association, however many sessions it has.
     fn watch_association(&self, association: &UdpAssociation) {

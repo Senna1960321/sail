@@ -15,9 +15,6 @@ use parking_lot::Mutex;
 const SHARDS: usize = 64;
 const SHARD_CAPACITY: usize = 2048;
 
-/// Total capacity across all shards (`64 * 2,048 = 131,072` entries).
-pub const TOTAL_CAPACITY: usize = SHARDS * SHARD_CAPACITY;
-
 type Shard = Mutex<LruCache<[u8; 32], Instant>>;
 
 pub struct ReplayCache {
