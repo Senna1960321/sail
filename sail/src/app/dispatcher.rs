@@ -1322,16 +1322,6 @@ impl Dispatcher {
         }))
     }
 
-    pub(crate) async fn dispatch_datagram_tracked(
-        &self,
-        sess: Session,
-        sniffer: &mut dyn Sniffer,
-        pending: super::router::hijack_dns::PendingAnswers,
-    ) -> io::Result<TrackedDatagram> {
-        self.dispatch_datagram_for_nat(sess, sniffer, pending, None)
-            .await
-    }
-
     pub(crate) async fn dispatch_datagram_for_nat(
         &self,
         mut sess: Session,

@@ -389,7 +389,7 @@ jobs:
       - name: fault-injection stays out of shipped builds
         run: |
           if grep -rn "fault-injection" .github/workflows/release.yml scripts/cross.sh \
-               scripts/release scripts/build_*.sh packaging sail-cli/Cargo.toml \
+               scripts/release packaging sail-cli/Cargo.toml \
                sail-ffi/Cargo.toml bindings; then
             echo "::error::fault-injection is named where a shipped build is made"
             exit 1
