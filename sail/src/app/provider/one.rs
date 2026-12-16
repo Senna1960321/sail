@@ -903,34 +903,6 @@ mod tests {
     }
 
     #[test]
-    fn provider_legacy_cache_without_source_is_deleted() {
-        let env = cache_env("legacy");
-        let path = env.host.cache_dir.as_ref().unwrap().join("provider/s");
-        write_atomically(
-            &path,
-            b"proxies:\n  - {name: old, type: socks5, server: a.example, port: 1080}\n",
-        )
-        .unwrap();
-        let meta = Meta {
-            etag: Some("\"old\"".into()),
-            updated: Some(SystemTime::now()),
-            userinfo: Some("upload=1; download=2; total=100".into()),
-        };
-        write_atomically(&meta_path(&path), &serde_json::to_vec(&meta).unwrap()).unwrap();
-        let config = config(serde_json::json!({
-            "type": "remote", "tag": "s", "url": "https://example.com/new"
-        }));
-        let provider = load(&config, &env, None);
-        assert!(!provider.is_loaded());
-        assert!(!path.exists());
-        assert!(!meta_path(&path).exists());
-        assert!(provider.state().meta.etag.is_none());
-        assert!(provider.state().meta.userinfo.is_none());
-        assert_eq!(provider.due_in(SystemTime::now()), Some(Duration::ZERO));
-        std::fs::remove_dir_all(env.host.cache_dir.unwrap()).unwrap();
-    }
-
-    #[test]
     fn provider_tags_keep_body_metadata_and_temporary_paths_apart() {
         let env = cache_env("tags");
         let mut paths = std::collections::HashSet::new();

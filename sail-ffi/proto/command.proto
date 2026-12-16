@@ -51,12 +51,7 @@ service Started {
   rpc UpdateRuleSet(TagRequest) returns (Empty);
 
   rpc GetClashModeStatus(Empty) returns (ClashModeStatus);
-  rpc SubscribeClashMode(Empty) returns (stream ClashMode);
   rpc SetClashMode(ClashMode) returns (Empty);
-
-  // What the configuration sets that sail ignores or that is deprecated;
-  // read once, then gone.
-  rpc GetDeprecatedWarnings(Empty) returns (Warnings);
 }
 
 // What the tunnel process's host does: stopping and reloading go through
@@ -310,8 +305,4 @@ message ClashModeStatus {
 
 message ClashMode {
   string mode = 1;
-}
-
-message Warnings {
-  repeated string warnings = 1;
 }

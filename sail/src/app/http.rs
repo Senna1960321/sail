@@ -617,27 +617,6 @@ pub(crate) fn cache_entry(
         shared
     };
     drop(writers);
-    // Legacy tag-named entries cannot prove which source produced them.
-    let legacy = dir.join(file_name(tag));
-    let mut old_paths = vec![
-        legacy.clone(),
-        legacy.with_extension("meta.json"),
-        legacy.with_extension("partial"),
-        dir.join(format!("{}.meta.json", file_name(tag))),
-        dir.join(format!("{}.partial", file_name(tag))),
-        dir.join(format!("{}.meta.partial", file_name(tag))),
-    ];
-    for extension in ["srs", "json", "mrs", "yaml", "txt", "list"] {
-        old_paths.push(legacy.with_file_name(format!("{}.{}", file_name(tag), extension)));
-    }
-    for old in old_paths {
-        // A very long old tag may never have been a valid filesystem name.
-        if let Err(error) = std::fs::remove_file(&old) {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                tracing::debug!("legacy download cache not removed: {}", error);
-            }
-        }
-    }
     CacheEntry {
         path,
         owner,
@@ -681,25 +660,6 @@ impl CacheEntry {
             }
         }
         Ok(())
-    }
-}
-
-/// A tag as a file name: what could leave the directory, or trouble a
-/// file system, becomes `_`.
-pub(crate) fn file_name(tag: &str) -> String {
-    let name: String = tag
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    match name.trim_start_matches('.') {
-        "" => "_".to_string(),
-        name => name.to_string(),
     }
 }
 

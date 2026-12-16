@@ -280,7 +280,6 @@ fn meta_path(cache: &std::path::Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::http::file_name;
 
     #[test]
     fn a_cached_copy_is_used_until_due() {
@@ -339,14 +338,6 @@ mod tests {
         let unloaded = Remote::load(&config, "s", Default::default(), &env, Some(&remote)).unwrap();
         assert!(!unloaded.is_loaded());
         let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn a_tag_cannot_leave_the_cache_directory() {
-        assert_eq!(file_name("geosite-cn"), "geosite-cn");
-        assert_eq!(file_name("../../etc/passwd"), "_.._etc_passwd");
-        assert_eq!(file_name(".."), "_");
-        assert_eq!(file_name("a/b\\c:d"), "a_b_c_d");
     }
 
     #[test]
@@ -416,50 +407,6 @@ mod tests {
     }
 
     #[test]
-    fn a_legacy_cache_without_a_source_is_not_trusted() {
-        let dir = std::env::temp_dir().join(format!(
-            "sail-rule-set-legacy-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        std::fs::create_dir_all(dir.join("rule-set")).unwrap();
-        std::fs::write(
-            dir.join("rule-set/s.json"),
-            br#"{ "version": 3, "rules": [{ "domain": "old.example" }] }"#,
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join("rule-set/s.meta.json"),
-            serde_json::to_vec(&State {
-                etag: Some("\"old\"".into()),
-                updated: Some(SystemTime::now()),
-                ..Default::default()
-            })
-            .unwrap(),
-        )
-        .unwrap();
-        let env = RuntimeEnv {
-            host: crate::runtime::Host {
-                cache_dir: Some(dir.clone()),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let config = serde_json::from_value(serde_json::json!({
-            "type": "remote", "tag": "s", "format": "source",
-            "url": "https://example.com/new.json"
-        }))
-        .unwrap();
-        let remote = Remote::load(&config, "s", Default::default(), &env, None).unwrap();
-        assert!(!remote.is_loaded());
-        assert!(!dir.join("rule-set/s.json").exists());
-        assert!(!dir.join("rule-set/s.meta.json").exists());
-        assert!(remote.state().etag.is_none());
-        assert!(remote.due_in(SystemTime::now()).is_zero());
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
     fn cache_identity_uses_the_effective_url_and_keeps_formats_apart() {
         let mut env = RuntimeEnv::default();
         env.host.cache_dir = Some(PathBuf::from("cache"));
@@ -510,9 +457,16 @@ mod tests {
         }))
         .unwrap();
         let mut paths = Vec::new();
-        for tag in ["a".repeat(200), "界".repeat(70), "a/b".into(), "a_b".into()] {
+        for tag in [
+            "a".repeat(200),
+            "界".repeat(70),
+            "a/b".into(),
+            "a_b".into(),
+            "../../etc/passwd".into(),
+        ] {
             let remote = Remote::load(&config, &tag, Default::default(), &env, None).unwrap();
             let path = remote.cache.as_ref().unwrap();
+            assert!(path.starts_with(dir.join("rule-set")));
             assert_eq!(path.file_name().unwrap().len(), 69);
             assert!(!paths.contains(path), "distinct tags shared a cache");
             paths.push(path.clone());

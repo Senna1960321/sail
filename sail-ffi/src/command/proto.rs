@@ -24,7 +24,7 @@ pub struct Version {
     #[prost(bool, tag = "8")]
     pub has_modes: bool,
 }
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ServiceStatus {
     /// idle, starting, running, stopping, stopped, failed
     #[prost(string, tag = "1")]
@@ -388,11 +388,6 @@ pub struct ClashMode {
     #[prost(string, tag = "1")]
     pub mode: ::prost::alloc::string::String,
 }
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct Warnings {
-    #[prost(string, repeated, tag = "1")]
-    pub warnings: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
-}
 /// Generated client implementations.
 pub mod started_client {
     #![allow(
@@ -400,7 +395,8 @@ pub mod started_client {
         dead_code,
         missing_docs,
         clippy::wildcard_imports,
-        clippy::let_unit_value
+        clippy::let_unit_value,
+        clippy::double_must_use
     )]
     use tonic::codegen::http::Uri;
     use tonic::codegen::*;
@@ -837,26 +833,6 @@ pub mod started_client {
             ));
             self.inner.unary(req, path, codec).await
         }
-        pub async fn subscribe_clash_mode(
-            &mut self,
-            request: impl tonic::IntoRequest<super::Empty>,
-        ) -> std::result::Result<
-            tonic::Response<tonic::codec::Streaming<super::ClashMode>>,
-            tonic::Status,
-        > {
-            self.inner.ready().await.map_err(|e| {
-                tonic::Status::unknown(format!("Service was not ready: {}", e.into()))
-            })?;
-            let codec = tonic_prost::ProstCodec::default();
-            let path =
-                http::uri::PathAndQuery::from_static("/sail.command.v1.Started/SubscribeClashMode");
-            let mut req = request.into_request();
-            req.extensions_mut().insert(GrpcMethod::new(
-                "sail.command.v1.Started",
-                "SubscribeClashMode",
-            ));
-            self.inner.server_streaming(req, path, codec).await
-        }
         pub async fn set_clash_mode(
             &mut self,
             request: impl tonic::IntoRequest<super::ClashMode>,
@@ -872,26 +848,6 @@ pub mod started_client {
                 .insert(GrpcMethod::new("sail.command.v1.Started", "SetClashMode"));
             self.inner.unary(req, path, codec).await
         }
-        /// What the configuration sets that sail ignores or that is deprecated;
-        /// read once, then gone.
-        pub async fn get_deprecated_warnings(
-            &mut self,
-            request: impl tonic::IntoRequest<super::Empty>,
-        ) -> std::result::Result<tonic::Response<super::Warnings>, tonic::Status> {
-            self.inner.ready().await.map_err(|e| {
-                tonic::Status::unknown(format!("Service was not ready: {}", e.into()))
-            })?;
-            let codec = tonic_prost::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static(
-                "/sail.command.v1.Started/GetDeprecatedWarnings",
-            );
-            let mut req = request.into_request();
-            req.extensions_mut().insert(GrpcMethod::new(
-                "sail.command.v1.Started",
-                "GetDeprecatedWarnings",
-            ));
-            self.inner.unary(req, path, codec).await
-        }
     }
 }
 /// Generated server implementations.
@@ -901,7 +857,8 @@ pub mod started_server {
         dead_code,
         missing_docs,
         clippy::wildcard_imports,
-        clippy::let_unit_value
+        clippy::let_unit_value,
+        clippy::double_must_use
     )]
     use tonic::codegen::*;
     /// Generated trait containing gRPC methods that should be implemented for use with StartedServer.
@@ -1026,25 +983,10 @@ pub mod started_server {
             &self,
             request: tonic::Request<super::Empty>,
         ) -> std::result::Result<tonic::Response<super::ClashModeStatus>, tonic::Status>;
-        /// Server streaming response type for the SubscribeClashMode method.
-        type SubscribeClashModeStream: tonic::codegen::tokio_stream::Stream<
-                Item = std::result::Result<super::ClashMode, tonic::Status>,
-            > + std::marker::Send
-            + 'static;
-        async fn subscribe_clash_mode(
-            &self,
-            request: tonic::Request<super::Empty>,
-        ) -> std::result::Result<tonic::Response<Self::SubscribeClashModeStream>, tonic::Status>;
         async fn set_clash_mode(
             &self,
             request: tonic::Request<super::ClashMode>,
         ) -> std::result::Result<tonic::Response<super::Empty>, tonic::Status>;
-        /// What the configuration sets that sail ignores or that is deprecated;
-        /// read once, then gone.
-        async fn get_deprecated_warnings(
-            &self,
-            request: tonic::Request<super::Empty>,
-        ) -> std::result::Result<tonic::Response<super::Warnings>, tonic::Status>;
     }
     /// The instance, as the C ABI's control functions see it.
     #[derive(Debug)]
@@ -1924,44 +1866,6 @@ pub mod started_server {
                     };
                     Box::pin(fut)
                 }
-                "/sail.command.v1.Started/SubscribeClashMode" => {
-                    #[allow(non_camel_case_types)]
-                    struct SubscribeClashModeSvc<T: Started>(pub Arc<T>);
-                    impl<T: Started> tonic::server::ServerStreamingService<super::Empty> for SubscribeClashModeSvc<T> {
-                        type Response = super::ClashMode;
-                        type ResponseStream = T::SubscribeClashModeStream;
-                        type Future =
-                            BoxFuture<tonic::Response<Self::ResponseStream>, tonic::Status>;
-                        fn call(&mut self, request: tonic::Request<super::Empty>) -> Self::Future {
-                            let inner = Arc::clone(&self.0);
-                            let fut = async move {
-                                <T as Started>::subscribe_clash_mode(&inner, request).await
-                            };
-                            Box::pin(fut)
-                        }
-                    }
-                    let accept_compression_encodings = self.accept_compression_encodings;
-                    let send_compression_encodings = self.send_compression_encodings;
-                    let max_decoding_message_size = self.max_decoding_message_size;
-                    let max_encoding_message_size = self.max_encoding_message_size;
-                    let inner = self.inner.clone();
-                    let fut = async move {
-                        let method = SubscribeClashModeSvc(inner);
-                        let codec = tonic_prost::ProstCodec::default();
-                        let mut grpc = tonic::server::Grpc::new(codec)
-                            .apply_compression_config(
-                                accept_compression_encodings,
-                                send_compression_encodings,
-                            )
-                            .apply_max_message_size_config(
-                                max_decoding_message_size,
-                                max_encoding_message_size,
-                            );
-                        let res = grpc.server_streaming(method, req).await;
-                        Ok(res)
-                    };
-                    Box::pin(fut)
-                }
                 "/sail.command.v1.Started/SetClashMode" => {
                     #[allow(non_camel_case_types)]
                     struct SetClashModeSvc<T: Started>(pub Arc<T>);
@@ -1986,42 +1890,6 @@ pub mod started_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = SetClashModeSvc(inner);
-                        let codec = tonic_prost::ProstCodec::default();
-                        let mut grpc = tonic::server::Grpc::new(codec)
-                            .apply_compression_config(
-                                accept_compression_encodings,
-                                send_compression_encodings,
-                            )
-                            .apply_max_message_size_config(
-                                max_decoding_message_size,
-                                max_encoding_message_size,
-                            );
-                        let res = grpc.unary(method, req).await;
-                        Ok(res)
-                    };
-                    Box::pin(fut)
-                }
-                "/sail.command.v1.Started/GetDeprecatedWarnings" => {
-                    #[allow(non_camel_case_types)]
-                    struct GetDeprecatedWarningsSvc<T: Started>(pub Arc<T>);
-                    impl<T: Started> tonic::server::UnaryService<super::Empty> for GetDeprecatedWarningsSvc<T> {
-                        type Response = super::Warnings;
-                        type Future = BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
-                        fn call(&mut self, request: tonic::Request<super::Empty>) -> Self::Future {
-                            let inner = Arc::clone(&self.0);
-                            let fut = async move {
-                                <T as Started>::get_deprecated_warnings(&inner, request).await
-                            };
-                            Box::pin(fut)
-                        }
-                    }
-                    let accept_compression_encodings = self.accept_compression_encodings;
-                    let send_compression_encodings = self.send_compression_encodings;
-                    let max_decoding_message_size = self.max_decoding_message_size;
-                    let max_encoding_message_size = self.max_encoding_message_size;
-                    let inner = self.inner.clone();
-                    let fut = async move {
-                        let method = GetDeprecatedWarningsSvc(inner);
                         let codec = tonic_prost::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(
@@ -2078,7 +1946,8 @@ pub mod managed_client {
         dead_code,
         missing_docs,
         clippy::wildcard_imports,
-        clippy::let_unit_value
+        clippy::let_unit_value,
+        clippy::double_must_use
     )]
     use tonic::codegen::http::Uri;
     use tonic::codegen::*;
@@ -2201,7 +2070,8 @@ pub mod managed_server {
         dead_code,
         missing_docs,
         clippy::wildcard_imports,
-        clippy::let_unit_value
+        clippy::let_unit_value,
+        clippy::double_must_use
     )]
     use tonic::codegen::*;
     /// Generated trait containing gRPC methods that should be implemented for use with ManagedServer.

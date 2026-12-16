@@ -521,16 +521,6 @@ impl Started for StartedService {
         })
     }
 
-    type SubscribeClashModeStream = Streamed<proto::ClashMode>;
-
-    async fn subscribe_clash_mode(
-        &self,
-        _: Request<proto::Empty>,
-    ) -> Result<Response<Self::SubscribeClashModeStream>, Status> {
-        let instance = self.instance.clone();
-        Ok(self.stream(move |out| Box::pin(clash_mode(out, instance))))
-    }
-
     async fn set_clash_mode(
         &self,
         request: Request<proto::ClashMode>,
@@ -539,15 +529,6 @@ impl Started for StartedService {
             .set_mode(&request.into_inner().mode)
             .map_err(|e| status_of(e.into()))?;
         ok(proto::Empty {})
-    }
-
-    async fn get_deprecated_warnings(
-        &self,
-        _: Request<proto::Empty>,
-    ) -> Result<Response<proto::Warnings>, Status> {
-        ok(proto::Warnings {
-            warnings: self.manager()?.take_warnings(),
-        })
     }
 }
 
@@ -643,29 +624,6 @@ async fn connection_events(
         message.reset = reset;
         if (reset || !message.events.is_empty()) && out.0.send(Ok(message)).await.is_err() {
             return;
-        }
-    }
-}
-
-/// The mode, then each change, looked at every 250 ms (libbox pushes its
-/// outbounds no more often).
-async fn clash_mode(out: Out<proto::ClashMode>, instance: Weak<Instance>) {
-    let mut ticker = events::ticker(Duration::from_millis(250));
-    let mut last: Option<String> = None;
-    while !out.0.is_closed() {
-        let Some(manager) = events::tick(&mut ticker, &instance).await else {
-            return;
-        };
-        // Not running: the empty mode, as libbox sends.
-        let mode = manager
-            .and_then(|m| m.mode())
-            .map(|m| m.current)
-            .unwrap_or_default();
-        if last.as_ref() != Some(&mode) {
-            last = Some(mode.clone());
-            if out.0.send(Ok(proto::ClashMode { mode })).await.is_err() {
-                return;
-            }
         }
     }
 }

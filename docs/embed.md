@@ -281,9 +281,7 @@ source-specific body and metadata pair within it. The effective URL (after
 Sub-Store rewriting), format and request headers identify the source.
 After a successful body save, other entries for that tag are removed.
 A replaced source cannot overwrite or remove the current source's cache,
-and other tags are unaffected. Legacy tag-named files are deleted because
-they do not identify a source; the first start downloads again or uses an
-explicit `initial_path`.
+and other tags are unaffected.
 
 **The inbounds.** `reload` returns a `ReloadReport`: each inbound of the
 configuration, in its order, then those it no longer has, with what
@@ -382,8 +380,7 @@ sources cannot overwrite or remove the new source's copy. A changed source
 cannot reuse old nodes, ETags, update times or subscription usage. At reload,
 new sources without a cached copy are fetched before reload returns, using
 the new outbound manager (including newly added download detours). A failed
-download leaves the provider empty until an update succeeds. Legacy tag-named
-files are deleted.
+download leaves the provider empty until an update succeeds.
 
 ## A snapshot, then what follows
 
