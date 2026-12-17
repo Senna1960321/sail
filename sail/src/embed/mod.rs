@@ -737,6 +737,21 @@ impl Instance {
             .await??)
     }
 
+    /// Replaces the whole `users` list of the inbound `tag` atomically in a
+    /// single resource update, without rebinding its socket.
+    pub async fn replace_inbound_users(
+        &self,
+        tag: &str,
+        users: Vec<serde_json::Value>,
+    ) -> Result<(), Error> {
+        let tag = tag.to_string();
+        Ok(self
+            .with_manager(move |m| {
+                Box::pin(async move { m.replace_inbound_users(&tag, users).await })
+            })
+            .await??)
+    }
+
     /// Removes the user `name` of the inbound `tag`; its connections close.
     pub async fn remove_inbound_user(&self, tag: &str, name: &str) -> Result<(), Error> {
         let (tag, name) = (tag.to_string(), name.to_string());

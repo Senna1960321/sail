@@ -199,6 +199,23 @@ impl RuntimeManager {
         .await
     }
 
+    /// Replaces the whole `users` list of the inbound `tag` atomically in a
+    /// single resource update, without rebinding its socket. Users absent from
+    /// `new_users` lose their credentials and their connections through this
+    /// inbound close; users kept stay connected. If the new list fails
+    /// validation, the inbound's existing users remain unchanged.
+    pub async fn replace_inbound_users(
+        &self,
+        tag: &str,
+        new_users: Vec<serde_json::Value>,
+    ) -> Result<(), InboundError> {
+        self.change_users(tag, |_, users| {
+            *users = new_users;
+            Ok(())
+        })
+        .await
+    }
+
     /// Takes the user `name` out of the inbound `tag`: its credentials
     /// there go, and so do its connections through it.
     pub async fn remove_inbound_user(&self, tag: &str, name: &str) -> Result<(), InboundError> {

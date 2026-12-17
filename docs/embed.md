@@ -843,7 +843,7 @@ AnyTLS, HTTP and SOCKS credentials**, `Options::credential_context(capacity,
 bind)` provides the missing registration point: the callback runs while the
 actual credential table entry is constructed (including initial start,
 configuration reloads, `update_inbound_resources`, and
-`Instance::{add,replace,remove}_inbound_user`), before it authenticates a
+`Instance::{add,replace,remove}_inbound_user`, `replace_inbound_users`), before it authenticates a
 session. `CredentialInfo` borrows the protocol (`"shadowsocks"`, `"vless"`,
 `"anytls"`, `"http"` or `"socks"`), inbound tag, name (`username` for HTTP
 and SOCKS) and configured credential; use that exact row/version to select
