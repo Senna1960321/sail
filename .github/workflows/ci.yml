@@ -77,7 +77,7 @@ name: ci
 # Pages, upstream-watch writes its issue.
 on:
   push:
-    branches: ["**"]
+    branches: ["master", "ci/**"]
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
@@ -94,7 +94,7 @@ permissions:
 # Schedules queue apart from master's pushes, which share their ref.
 concurrency:
   group: ci-${{ github.event_name == 'schedule' && 'schedule' || github.ref }}
-  cancel-in-progress: ${{ startsWith(github.ref, 'refs/heads/ci/') }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' && github.event_name != 'schedule' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -353,11 +353,16 @@ jobs:
   # the full build's, and running them again per set would repeat most of
   # them for the time of the rest of the gate. A new feature (or a group
   # whose cfg gates matter) adds its set to the list below.
-  features:
+  features-shards:
+    name: features (shard ${{ matrix.shard }})
     needs: receipts
     if: ${{ !cancelled() && needs.receipts.result != 'skipped' && needs.receipts.outputs.features != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2]
     env:
       RUSTFLAGS: -D warnings
     steps:
@@ -381,12 +386,14 @@ jobs:
       - name: cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          key: features-${{ matrix.shard }}
           save-if: ${{ github.ref == 'refs/heads/master' }}
 
       # fault-injection panics where a test arms it: no shipped build may
       # have it. Nothing that makes one names it, and no feature of sail's
       # pulls it in.
       - name: fault-injection stays out of shipped builds
+        if: ${{ matrix.shard == 0 }}
         run: |
           if grep -rn "fault-injection" .github/workflows/release.yml scripts/cross.sh \
                scripts/release packaging sail-cli/Cargo.toml \
@@ -400,11 +407,16 @@ jobs:
           fi
 
       - name: lint feature sets
+        env:
+          SHARD: ${{ matrix.shard }}
         run: |
           set -e
-          echo "::group::no default features"
-          cargo clippy -p sail --no-default-features --all-targets
-          echo "::endgroup::"
+          if [ "$SHARD" = 0 ]; then
+            echo "::group::no default features"
+            cargo clippy -p sail --no-default-features --all-targets
+            echo "::endgroup::"
+          fi
+          idx=0
           for features in \
             muxcore \
             quiccore \
@@ -444,20 +456,44 @@ jobs:
             inbound-trojan,inbound-tls,auto-reload \
             inbound-tun,outbound-direct,fault-injection
           do
-            echo "::group::$features"
-            cargo clippy -p sail --no-default-features --features "$features" --all-targets
-            echo "::endgroup::"
+            if [ $((idx % 3)) -eq "$SHARD" ]; then
+              echo "::group::$features"
+              cargo clippy -p sail --no-default-features --features "$features" --all-targets
+              echo "::endgroup::"
+            fi
+            idx=$((idx + 1))
           done
 
       # The generated configuration reference (website) must match the
       # code's fields and tiers; a field change regenerates it.
       - name: configuration reference is current
+        if: ${{ matrix.shard == 0 }}
         run: cd website && node scripts/build-config.mjs --check
 
+  features:
+    name: features
+    if: ${{ always() && needs.receipts.result != 'skipped' }}
+    needs: [receipts, features-shards]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: every shard
+        env:
+          GREEN: ${{ needs.receipts.outputs.features }}
+          SHARDS: ${{ needs.features-shards.result }}
+        run: |
+          if [ "$GREEN" = true ]; then
+            echo "passed before on this tree"
+          else
+            test "$SHARDS" = success
+          fi
+
       - name: receipt
+        if: ${{ needs.receipts.outputs.features != 'true' }}
         run: echo "$GITHUB_SHA" >"$RUNNER_TEMP/receipt"
 
       - name: upload receipt
+        if: ${{ needs.receipts.outputs.features != 'true' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: green-features-${{ needs.receipts.outputs.fingerprint }}
@@ -678,11 +714,11 @@ jobs:
     needs: receipts
     if: ${{ !cancelled() && needs.receipts.result != 'skipped' && needs.receipts.outputs.l2 != 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2]
+        shard: [0, 1, 2, 3]
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       SAIL_SCOPE_STRICT: "1"
@@ -706,13 +742,61 @@ jobs:
       - name: cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          key: l2-shard-${{ matrix.shard }}
           save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - name: sail's test binaries, this shard's tests
-        run: python3 tools/ci/l2-shard.py ${{ matrix.shard }} 3
+        run: python3 tools/ci/l2-shard.py ${{ matrix.shard }} 4
+
+      - name: BoringSSL linked
+        run: scripts/prebuilt-boringssl.sh --check "$(rustc -vV | sed -n 's/^host:[[:space:]]*//p')"
+
+  integration-extra:
+    name: L2 extra (${{ matrix.suite }})
+    needs: receipts
+    if: ${{ !cancelled() && needs.receipts.result != 'skipped' && needs.receipts.outputs.l2 != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [cli, ffi, diag-native, alloc-stats, panic-unwind]
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      SAIL_SCOPE_STRICT: "1"
+    steps:
+      - name: checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          submodules: true
+
+      - name: install rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.98.1
+
+      # The fork's BoringSSL, as the header says.
+      - name: prebuilt BoringSSL
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/prebuilt-boringssl.sh "$(rustc -vV | sed -n 's/^host:[[:space:]]*//p')"
+
+      - name: cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: l2-extra-${{ matrix.suite }}
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+
+      - name: sail-ffi
+        if: ${{ !cancelled() && matrix.suite == 'ffi' }}
+        run: cargo test --locked -p sail-ffi
+
+      - name: sail-cli
+        if: ${{ !cancelled() && matrix.suite == 'cli' }}
+        run: cargo test --locked -p sail-cli
 
       - name: internal diagnostics through the native memory bridge
-        if: ${{ !cancelled() && matrix.shard == 0 }}
+        if: ${{ !cancelled() && matrix.suite == 'diag-native' }}
         run: |
           set -euo pipefail
           cargo test --locked -p sail --features internal-udp-target-diagnostics --test it \
@@ -722,27 +806,18 @@ jobs:
 
       # Its own feature set compiles sail again: here, not in L1's budget.
       - name: diagnostics off, UoT writes allocate as before
-        if: ${{ !cancelled() && matrix.shard == 0 }}
+        if: ${{ !cancelled() && matrix.suite == 'alloc-stats' }}
         run: |
           set -euo pipefail
           cargo test --locked -p sail --features alloc-stats --test test_diagnostics_off_alloc \
             -- --nocapture 2>&1 | tee "$RUNNER_TEMP/diagnostics-off.log"
           grep -F '1 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/diagnostics-off.log"
 
-      # Run whatever the tests before did, so that one failure hides no other.
-      - name: sail-ffi
-        if: ${{ !cancelled() && matrix.shard == 0 }}
-        run: cargo test --locked -p sail-ffi
-
-      - name: sail-cli
-        if: ${{ !cancelled() && matrix.shard == 1 }}
-        run: cargo test --locked -p sail-cli
-
       # The mobile libraries' profile unwinds: a contained panic leaves the
       # instance and the host process running. Built as dist-mobile is, but
       # without LTO, which the panic strategy does not depend on.
       - name: a panic in a mobile build
-        if: ${{ !cancelled() && matrix.shard == 2 }}
+        if: ${{ !cancelled() && matrix.suite == 'panic-unwind' }}
         env:
           CARGO_PROFILE_DIST_MOBILE_LTO: "false"
         run: cargo test --locked -p sail --profile dist-mobile --features fault-injection --test test_panic_unwind
@@ -754,7 +829,7 @@ jobs:
   integration:
     name: L2 integration
     if: ${{ always() && needs.receipts.result != 'skipped' }}
-    needs: [receipts, integration-shards]
+    needs: [receipts, integration-shards, integration-extra]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -762,11 +837,12 @@ jobs:
         env:
           GREEN: ${{ needs.receipts.outputs.l2 }}
           SHARDS: ${{ needs.integration-shards.result }}
+          EXTRA: ${{ needs.integration-extra.result }}
         run: |
           if [ "$GREEN" = true ]; then
             echo "passed before on this tree"
           else
-            test "$SHARDS" = success
+            test "$SHARDS" = success && test "$EXTRA" = success
           fi
 
       - name: receipt

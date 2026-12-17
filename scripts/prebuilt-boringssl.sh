@@ -33,7 +33,7 @@ if [ "${1:-}" = --check ]; then
 		echo "BoringSSL for $target: compiled from source"
 		exit 0
 	fi
-	output=$(ls -t target/debug/build/btls-sys-*/output "target/$target"/debug/build/btls-sys-*/output 2>/dev/null | head -1 || true)
+	output=$(ls -t target/*/build/btls-sys-*/output "target/$target"/*/build/btls-sys-*/output 2>/dev/null | head -1 || true)
 	[ -n "$output" ] || { echo "::error::no btls-sys build output under target/" && exit 1; }
 	grep 'rustc-link-search' "$output"
 	if ! grep -qF "rustc-link-search=native=$path" "$output"; then
