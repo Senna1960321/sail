@@ -1,0 +1,109 @@
+name: CodeQL
+
+on:
+  push:
+    branches: ["master"]
+  pull_request:
+    branches: ["master"]
+  workflow_dispatch:
+  schedule:
+    - cron: "41 4 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codeql-${{ github.event_name == 'schedule' && 'schedule' || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' && github.event_name != 'schedule' }}
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.langs.outputs.matrix }}
+    steps:
+      - name: checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      - name: select languages
+        id: langs
+        run: |
+          set -euo pipefail
+          all_json='[
+            {"language":"actions","os":"ubuntu-latest"},
+            {"language":"c-cpp","os":"ubuntu-latest"},
+            {"language":"go","os":"ubuntu-latest"},
+            {"language":"javascript-typescript","os":"ubuntu-latest"},
+            {"language":"python","os":"ubuntu-latest"},
+            {"language":"rust","os":"ubuntu-latest"},
+            {"language":"swift","os":"macos-latest"}
+          ]'
+          if [ "$GITHUB_EVENT_NAME" != "pull_request" ]; then
+            echo "matrix=$(jq -c . <<<"$all_json")" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          base=$(git merge-base HEAD origin/master)
+          git diff --name-only "$base" HEAD >changed.txt
+          selected='[]'
+          add_lang() {
+            local lang="$1" os="$2"
+            selected=$(jq -c --arg l "$lang" --arg o "$os" '. + [{"language":$l,"os":$o}]' <<<"$selected")
+          }
+          if grep -qE '^(\.github/workflows/|.*/action\.ya?ml$)' changed.txt; then
+            add_lang actions ubuntu-latest
+          fi
+          if grep -qE '\.(c|cc|cpp|cxx|h|hh|hpp)$' changed.txt; then
+            add_lang c-cpp ubuntu-latest
+          fi
+          if grep -qE '(\.go$|(^|/)go\.(mod|sum)$)' changed.txt; then
+            add_lang go ubuntu-latest
+          fi
+          if grep -qE '\.(js|jsx|mjs|cjs|ts|tsx|astro)$' changed.txt; then
+            add_lang javascript-typescript ubuntu-latest
+          fi
+          if grep -qE '\.py$' changed.txt; then
+            add_lang python ubuntu-latest
+          fi
+          if grep -qE '(\.rs$|(^|/)Cargo\.(toml|lock)$)' changed.txt; then
+            add_lang rust ubuntu-latest
+          fi
+          if grep -qE '(\.swift$|(^|/)Package\.swift$)' changed.txt; then
+            add_lang swift macos-latest
+          fi
+          # Keep at least one lightweight CodeQL scan on docs-only PRs so
+          # code scanning ruleset checks always receive a SARIF result.
+          if [ "$selected" = "[]" ]; then
+            add_lang actions ubuntu-latest
+          fi
+          echo "matrix=$selected" | tee -a "$GITHUB_OUTPUT"
+
+  analyze:
+    name: Analyze (${{ matrix.language }})
+    needs: detect
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.detect.outputs.matrix) }}
+    steps:
+      - name: checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: initialize CodeQL
+        uses: github/codeql-action/init@85fbd84f16fa50e45d9220231f4d97196476e3bf # codeql-bundle-v2.27.7
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+
+      - name: perform CodeQL analysis
+        uses: github/codeql-action/analyze@85fbd84f16fa50e45d9220231f4d97196476e3bf # codeql-bundle-v2.27.7
+        with:
+          category: "/language:${{ matrix.language }}"
