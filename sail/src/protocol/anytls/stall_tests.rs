@@ -70,6 +70,7 @@ async fn serve() -> (u16, mpsc::Receiver<AnyStream>, oneshot::Receiver<()>) {
             Duration::from_secs(10),
             None,
             tuning(),
+            Default::default(),
         );
         let transport = handler
             .handle(ProxySession::default(), Box::new(conn))

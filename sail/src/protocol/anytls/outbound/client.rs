@@ -51,8 +51,12 @@ pub struct ClientOptions {
     pub idle_timeout: Duration,
     pub min_idle: usize,
     pub tuning: Tuning,
+    /// Outbound tag, used in carrier snapshots and degradation events.
+    pub tag: Arc<str>,
     /// Who the sessions serve, in their logs.
     pub label: String,
+    /// Optional event hub for outbound carrier degradation signals.
+    pub events: Option<crate::control::events::EventHub>,
 }
 
 struct Idle<S> {
@@ -78,6 +82,8 @@ pub struct Client {
     options: ClientOptions,
     /// Idle sessions by their sequence number, newest last.
     idle: Mutex<BTreeMap<u64, Idle<Pooled>>>,
+    /// Weak handles to all live sessions (active and idle) for inspection.
+    live: Mutex<Vec<Weak<Session>>>,
     next_seq: AtomicU64,
     stale_idle_threshold_ms: AtomicU64,
     /// The check, until the first session starts it: building an outbound
@@ -102,6 +108,7 @@ impl Client {
             connector,
             options,
             idle: Mutex::new(BTreeMap::new()),
+            live: Mutex::new(Vec::new()),
             next_seq: AtomicU64::new(0),
             stale_idle_threshold_ms: AtomicU64::new(STALE_IDLE_THRESHOLD.as_millis() as u64),
             cleanup: Mutex::new(None),
@@ -296,7 +303,20 @@ impl Client {
         sess.network = Network::Tcp;
         sess.destination = SocksAddr::try_from((&self.server, self.port))?;
         sess.forget_sniffed();
-        let mut conn = self.connector.connect(&sess).await?;
+        let mut conn = match self.connector.connect(&sess).await {
+            Ok(conn) => conn,
+            Err(e) => {
+                if e.kind() == io::ErrorKind::TimedOut {
+                    if let Some(events) = &self.options.events {
+                        events.carrier_degraded(
+                            &self.options.tag,
+                            crate::control::events::DegradeSignal::DialTimeout,
+                        );
+                    }
+                }
+                return Err(e);
+            }
+        };
         let padding = self
             .padding
             .read()
@@ -321,15 +341,64 @@ impl Client {
             );
             authenticated?;
         }
+        let session = Session::client(
+            conn,
+            self.padding.clone(),
+            self.options.tuning,
+            &self.options.label,
+        );
+        if let Some(events) = &self.options.events {
+            session.set_degrade_reporter(self.options.tag.clone(), events.clone());
+        }
+        if let Ok(mut live) = self.live.lock() {
+            live.retain(|w| w.upgrade().is_some_and(|s| !s.is_closed()));
+            live.push(Arc::downgrade(&session));
+        }
         Ok(Pooled {
-            session: Session::client(
-                conn,
-                self.padding.clone(),
-                self.options.tuning,
-                &self.options.label,
-            ),
+            session,
             bound: Arc::new(BoundInterface::of(&sess)),
         })
+    }
+}
+
+impl crate::app::outbound::carriers::OutboundCarrierSource for Client {
+    fn snapshot_carriers(
+        &self,
+        out: &mut Vec<crate::app::outbound::carriers::OutboundCarrierInfo>,
+    ) {
+        let sessions: Vec<Arc<Session>> = {
+            let Ok(mut live) = self.live.lock() else {
+                return;
+            };
+            let mut active = Vec::new();
+            live.retain(|w| match w.upgrade() {
+                Some(s) if !s.is_closed() => {
+                    active.push(s);
+                    true
+                }
+                _ => false,
+            });
+            active
+        };
+        for session in sessions {
+            let Some(snap) = session.core_snapshot() else {
+                continue;
+            };
+            out.push(crate::app::outbound::carriers::OutboundCarrierInfo {
+                outbound: self.options.tag.to_string(),
+                protocol: "anytls",
+                age: snap.age,
+                streams: snap.streams,
+                idle_for: snap.idle_for,
+                last_recv_ago: session.idle_since_recv(),
+                srtt: session.srtt(),
+                min_rtt: session.min_rtt(),
+                ping_unanswered_for: snap.ping_unanswered_for,
+                queued_send_bytes: snap.queued_send_bytes,
+                blocked_writers: snap.blocked_writers,
+                received_total: snap.received_total,
+            });
+        }
     }
 }
 
@@ -603,7 +672,9 @@ mod tests {
             idle_timeout: Duration::from_secs(30),
             min_idle: 0,
             tuning: Tuning::default(),
+            tag: "test".into(),
             label: "test".to_string(),
+            events: None,
         };
         Client::new(
             "127.0.0.1".to_string(),

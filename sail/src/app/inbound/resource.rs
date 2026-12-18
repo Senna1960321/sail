@@ -523,6 +523,7 @@ mod tests {
                     std::time::Duration::from_secs(1),
                     None,
                     Default::default(),
+                    Default::default(),
                 ))),
                 None,
             ))

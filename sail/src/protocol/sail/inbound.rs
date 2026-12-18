@@ -207,6 +207,7 @@ fn build(ctx: &InboundContext<'_>) -> Result<AnyInboundHandler> {
         fallback,
         // Windows bound what a stream holds: one nobody reads is kept.
         tuning: Tuning::from(&ctx.env.options).parking(),
+        carriers: ctx.env.inbound_carriers.clone(),
     });
     let core: AnyInboundHandler = Arc::new(Handler::new(tag.to_owned(), Some(stream), None));
     let layered = layers::inbound(core, &blocks, ctx)?;
@@ -283,6 +284,7 @@ pub struct StreamHandler {
     handshake_timeout: Duration,
     fallback: Option<Fallback>,
     tuning: Tuning,
+    carriers: Arc<crate::app::inbound::carriers::InboundCarriers>,
 }
 
 #[async_trait]
@@ -487,6 +489,13 @@ impl InboundStreamHandler for StreamHandler {
             let close = session.closer();
             user.carry(&sess.inbound_tag, close)
         });
+        let registered = self.carriers.register(
+            &sess.inbound_tag,
+            "sail",
+            crate::user::name(&sess.user),
+            sess.source,
+            session.downgrade(),
+        );
         let (tx, rx) = mpsc::channel(INCOMING_QUEUE);
         let handshake_timeout = self.handshake_timeout;
         crate::runtime::scope::spawn("sail inbound session", async move {
@@ -501,6 +510,7 @@ impl InboundStreamHandler for StreamHandler {
             rx,
             _session: session,
             _carrier: carrier,
+            _registered: registered,
         })))
     }
 }
@@ -635,6 +645,7 @@ struct Incoming {
     /// Kept for as long as streams may come.
     _session: muxcore::Session,
     _carrier: Option<crate::user::Carrier>,
+    _registered: crate::app::inbound::carriers::CarrierGuard,
 }
 
 impl FuturesStream for Incoming {
@@ -675,6 +686,7 @@ mod tests {
             handshake_timeout: Duration::from_secs(2),
             fallback,
             tuning: Tuning::default().parking(),
+            carriers: Default::default(),
         }
     }
 

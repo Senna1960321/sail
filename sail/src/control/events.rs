@@ -561,6 +561,32 @@ pub struct AdmissionChange {
 /// judgment: they come seconds apart at the most).
 pub(crate) const ADMISSION_CAPACITY: usize = 16;
 
+/// Why an outbound multiplexed carrier degraded or failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DegradeSignal {
+    /// A stream did not receive its `SYNACK` in time.
+    SynackTimeout { reused: bool },
+    /// A liveness probe on a stale reused session went unanswered past `after`.
+    ProbeTimeout { after: Duration },
+    /// A session's keepalive ping went unanswered past its timeout.
+    PingTimeout,
+    /// A session's connection accepted no writes while its reader was paused.
+    WriteStall,
+    /// Dialling a new carrier connection timed out.
+    DialTimeout,
+}
+
+/// One carrier degradation signal for an outbound, before coalescing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CarrierDegraded {
+    pub outbound: String,
+    pub signal: DegradeSignal,
+}
+
+/// How many carrier degradation events a subscriber may fall behind on.
+pub(crate) const CARRIER_CAPACITY: usize = 256;
+
 /// The channels, one a kind; cheap to clone, every clone the same.
 #[derive(Clone)]
 pub struct EventHub {
@@ -574,6 +600,7 @@ pub struct EventHub {
     /// The instance's lossless sink of them, when the host asked for one.
     lossless: Option<Arc<super::records::LosslessRecords>>,
     admission: broadcast::Sender<AdmissionChange>,
+    carrier: Channel<CarrierDegraded>,
     /// How often an interim pass records the connections open, as the host
     /// set it; none, never.
     record_interval: tokio::sync::watch::Sender<Option<Duration>>,
@@ -690,6 +717,7 @@ impl EventHub {
             record: Channel::new(capacity.max(1)),
             lossless: lossless.map(super::records::LosslessRecords::new),
             admission: broadcast::channel(ADMISSION_CAPACITY).0,
+            carrier: Channel::new(CARRIER_CAPACITY),
             record_interval: tokio::sync::watch::channel(None).0,
             network: broadcast::channel(crate::net::network::EVENTS).0,
         }
@@ -857,6 +885,19 @@ impl EventHub {
 
     pub fn admission_changes(&self) -> broadcast::Receiver<AdmissionChange> {
         self.admission.subscribe()
+    }
+
+    /// Tells that an outbound carrier degraded; zero-cost when no one listens.
+    #[allow(dead_code)] // Emitted only when muxed outbound protocols are enabled.
+    pub fn carrier_degraded(&self, outbound: &str, signal: DegradeSignal) {
+        self.carrier.emit(|| CarrierDegraded {
+            outbound: outbound.to_owned(),
+            signal,
+        });
+    }
+
+    pub fn carrier_events(&self) -> Subscription<CarrierDegraded> {
+        self.carrier.subscribe()
     }
 
     pub fn group_switches(&self) -> broadcast::Receiver<GroupSwitch> {

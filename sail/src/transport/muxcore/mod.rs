@@ -80,6 +80,8 @@ pub mod stats;
 #[cfg(any(feature = "mux", feature = "muxcore"))]
 pub mod yamux;
 
+#[allow(unused_imports)]
+pub(crate) use session::{CloseIfIdle, SessionRef, SessionSnapshot};
 pub use session::{Session, Stream, MAX_STREAMS, MAX_UNACKED};
 
 /// Default per-user cap on unread inbox bytes across a user's sessions

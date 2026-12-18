@@ -245,6 +245,10 @@ pub struct RuntimeEnv {
     /// memory pressure (`inbound.memory_reserve`), when it is on: the
     /// run's, across its reloads.
     pub admission: Option<Arc<crate::app::inbound::admission::Admission>>,
+    /// Per-instance registry of live inbound muxcore carriers (AnyTLS, Sail/1).
+    pub inbound_carriers: Arc<crate::app::inbound::carriers::InboundCarriers>,
+    /// Per-instance registry of live outbound muxcore carrier pools (AnyTLS, Sail/1).
+    pub outbound_carriers: Arc<crate::app::outbound::carriers::OutboundCarriers>,
 }
 
 pub type SyncRuntimeEnv = Arc<RuntimeEnv>;

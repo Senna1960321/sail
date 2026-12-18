@@ -19,7 +19,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -87,6 +87,10 @@ struct Proto {
     pending_rtt_us: AtomicU64,
     /// Smoothed single-hop RTT in microseconds (0 until first sample).
     srtt_us: AtomicU64,
+    /// Minimum single-hop RTT observed in microseconds (0 until first sample).
+    min_rtt_us: AtomicU64,
+    /// Optional outbound degradation reporter.
+    degrade: OnceLock<(Arc<str>, crate::control::events::EventHub)>,
     /// The client's settings, sent with its first stream.
     settings: Mutex<Option<BytesMut>>,
 }
@@ -103,6 +107,8 @@ impl Proto {
             recv_generation: AtomicU64::new(0),
             pending_rtt_us: AtomicU64::new(0),
             srtt_us: AtomicU64::new(0),
+            min_rtt_us: AtomicU64::new(0),
+            degrade: OnceLock::new(),
             settings: Mutex::new(settings),
         })
     }
@@ -126,6 +132,18 @@ impl Proto {
 
     fn update_srtt(&self, sample_us: u64) {
         let sample_us = sample_us.max(1);
+        let mut prev_min = self.min_rtt_us.load(Ordering::Relaxed);
+        while prev_min == 0 || sample_us < prev_min {
+            match self.min_rtt_us.compare_exchange_weak(
+                prev_min,
+                sample_us,
+                Ordering::Release,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => prev_min = actual,
+            }
+        }
         let mut prev = self.srtt_us.load(Ordering::Relaxed);
         loop {
             let next = if prev == 0 {
@@ -174,6 +192,12 @@ impl Proto {
             return DEFAULT_PROBE_TIMEOUT;
         }
         Duration::from_micros(srtt_us.saturating_mul(3)).clamp(MIN_PROBE_TIMEOUT, MAX_PROBE_TIMEOUT)
+    }
+
+    fn report_degraded(&self, signal: crate::control::events::DegradeSignal) {
+        if let Some((outbound, events)) = self.degrade.get() {
+            events.carrier_degraded(outbound, signal);
+        }
     }
 }
 
@@ -616,6 +640,44 @@ impl Session {
         self.proto.idle_since_recv()
     }
 
+    /// Weak reference to the underlying `muxcore::Session` for inbound
+    /// carrier inspection and idle rotation.
+    #[allow(dead_code)]
+    pub(crate) fn downgrade_core(&self) -> muxcore::SessionRef {
+        self.core.downgrade()
+    }
+
+    /// Snapshot of the underlying `muxcore::Session`, or `None` once closed.
+    #[allow(dead_code)]
+    pub(crate) fn core_snapshot(&self) -> Option<muxcore::SessionSnapshot> {
+        self.core.snapshot()
+    }
+
+    /// Smoothed single-hop RTT measured on this session.
+    #[allow(dead_code)]
+    pub(crate) fn srtt(&self) -> Option<Duration> {
+        let us = self.proto.srtt_us.load(Ordering::Acquire);
+        (us > 0).then(|| Duration::from_micros(us))
+    }
+
+    /// Minimum single-hop RTT measured on this session.
+    #[allow(dead_code)]
+    pub(crate) fn min_rtt(&self) -> Option<Duration> {
+        let us = self.proto.min_rtt_us.load(Ordering::Acquire);
+        (us > 0).then(|| Duration::from_micros(us))
+    }
+
+    /// Attaches a degradation reporter for outbound carrier signals.
+    #[allow(dead_code)]
+    pub(crate) fn set_degrade_reporter(
+        &self,
+        outbound: Arc<str>,
+        events: crate::control::events::EventHub,
+    ) {
+        let _ = self.proto.degrade.set((outbound.clone(), events.clone()));
+        self.core.set_degrade_reporter(outbound, events);
+    }
+
     /// A stream the client opened, as the server hands it out.
     pub fn stream(self: &Arc<Self>, inner: muxcore::Stream) -> Stream {
         Stream {
@@ -694,6 +756,11 @@ impl Session {
                             "anytls reused session got no peer frame within {:?}, closing it",
                             probe_timeout
                         );
+                        live.proto.report_degraded(
+                            crate::control::events::DegradeSignal::ProbeTimeout {
+                                after: probe_timeout,
+                            },
+                        );
                         live.proto.synack_missed.store(id, Ordering::Release);
                         live.close();
                         return;
@@ -708,6 +775,9 @@ impl Session {
                 let current = live.proto.synack_generation.load(Ordering::Acquire);
                 if current == generation && !live.is_closed() {
                     debug!("anytls session got no SYNACK in time, closing it");
+                    live.proto.report_degraded(
+                        crate::control::events::DegradeSignal::SynackTimeout { reused: id >= 2 },
+                    );
                     live.proto.synack_missed.store(id, Ordering::Release);
                     live.close();
                 }

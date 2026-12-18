@@ -117,11 +117,17 @@ fn build(ctx: &mut OutboundContext<'_>) -> Result<AnyOutboundHandler> {
         padding: Arc::new(RwLock::new(Arc::new(codec::default_scheme()))),
         // Windows bound what a stream holds: one nobody reads is kept.
         tuning: Tuning::from(&ctx.env.options).parking(),
+        tag: tag.into(),
         label: format!("outbound={}", tag),
+        events: ctx.env.events.clone(),
         sessions: Mutex::new(Vec::new()),
         dials: Arc::new(Dials::new(STREAMS_PER_SESSION, DIAL_TIMEOUT)),
         check: Mutex::new(None),
     });
+    ctx.env.outbound_carriers.register(
+        tag.to_owned(),
+        Arc::downgrade(&client) as Weak<dyn crate::app::outbound::carriers::OutboundCarrierSource>,
+    );
     let stream: AnyOutboundStreamHandler = Arc::new(StreamHandler { client });
     Ok(HandlerBuilder::default()
         .tag(tag.to_owned())
@@ -145,7 +151,9 @@ pub(crate) struct Client {
     /// The scheme the sessions pad with, which the server may replace.
     padding: PaddingCell,
     tuning: Tuning,
+    tag: Arc<str>,
     label: String,
+    events: crate::control::events::EventHub,
     sessions: Mutex<Vec<Pooled>>,
     /// Sessions being dialled, which streams wait for: their lock is taken
     /// before `sessions`' where both are.
@@ -198,12 +206,27 @@ impl Client {
     async fn session(self: &Arc<Self>, sess: &Session) -> io::Result<Arc<muxcore::Session>> {
         let client = self.clone();
         let sess = sess.clone();
-        self.dials
+        match self
+            .dials
             .get(
                 || self.kept(),
                 move || async move { client.dial(&sess).await },
             )
             .await
+        {
+            Ok(session) => Ok(session),
+            Err(e) => {
+                if e.kind() == io::ErrorKind::TimedOut
+                    && e.to_string().starts_with("sail: no session in ")
+                {
+                    self.events.carrier_degraded(
+                        &self.tag,
+                        crate::control::events::DegradeSignal::DialTimeout,
+                    );
+                }
+                Err(e)
+            }
+        }
     }
 
     /// A new session, kept for the streams after this one.
@@ -218,6 +241,10 @@ impl Client {
             Ok(conn) => conn,
             Err(e) => {
                 let cause = if e.kind() == io::ErrorKind::TimedOut {
+                    self.events.carrier_degraded(
+                        &self.tag,
+                        crate::control::events::DegradeSignal::DialTimeout,
+                    );
                     "timeout"
                 } else {
                     "reset"
@@ -273,6 +300,7 @@ impl Client {
         });
         let (session, _) =
             muxcore::Session::new(conn, codec, false, self.tuning, self.label.as_str());
+        session.set_degrade_reporter(self.tag.clone(), self.events.clone());
         let session = Arc::new(session);
         let mut check = self.check.lock().unwrap_or_else(|e| e.into_inner());
         if check.is_none() && !self.tuning.idle_timeout.is_zero() {
@@ -337,6 +365,38 @@ impl Client {
             inner: stream,
             status: false,
         })
+    }
+}
+
+impl crate::app::outbound::carriers::OutboundCarrierSource for Client {
+    fn snapshot_carriers(
+        &self,
+        out: &mut Vec<crate::app::outbound::carriers::OutboundCarrierInfo>,
+    ) {
+        let sessions: Vec<Arc<muxcore::Session>> = {
+            let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            sessions.retain(|p| !p.session.is_closed());
+            sessions.iter().map(|p| p.session.clone()).collect()
+        };
+        for session in sessions {
+            let Some(snap) = session.snapshot() else {
+                continue;
+            };
+            out.push(crate::app::outbound::carriers::OutboundCarrierInfo {
+                outbound: self.tag.to_string(),
+                protocol: "sail",
+                age: snap.age,
+                streams: snap.streams,
+                idle_for: snap.idle_for,
+                last_recv_ago: snap.last_recv_ago,
+                srtt: snap.srtt,
+                min_rtt: snap.min_rtt,
+                ping_unanswered_for: snap.ping_unanswered_for,
+                queued_send_bytes: snap.queued_send_bytes,
+                blocked_writers: snap.blocked_writers,
+                received_total: snap.received_total,
+            });
+        }
     }
 }
 

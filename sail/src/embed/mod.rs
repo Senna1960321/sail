@@ -33,11 +33,13 @@ pub(crate) mod tun;
 #[cfg(feature = "inbound-tun")]
 pub use tun::{PreparedTun, TunPacketFlow, TunPacketReceiver, TunPacketSender, TunState};
 
+pub use crate::app::inbound::carriers::{CarrierInfo, RetireIdle, RetireReport};
 pub use crate::app::inbound::observer::{
     HandshakeOutcome, InboundHandshakeEvent, InboundTcpObserver, InboundTcpSample, SampleKind,
     SamplePolicy,
 };
 pub use crate::app::inbound::AdmissionInfo;
+pub use crate::app::outbound::carriers::OutboundCarrierInfo;
 pub use crate::control::context::RecordContext;
 pub use crate::control::records::{ConnectionRecordsInfo, RecordEnvelope, RecordStream};
 pub use crate::control::{
@@ -64,10 +66,11 @@ pub use kinds::{
 };
 pub use logs::{LogBatch, LogFilter, LogLine};
 pub use network::{
-    AdmissionChange, AdmissionLevel, ClosedBy, ConnectionRecord, DialFailure, DialStage,
-    DnsExchange, DnsOutcome, DnsSource, DomainSource, End, Event, GroupSwitch, Interface, Kinds,
-    NetworkChangeKind, NetworkChangeReason, NetworkEvent, NetworkKind, NetworkState, Outcome,
-    RecordKind, RouteAction, RoutedConnection, SwitchReason, TunName, UserEvent,
+    AdmissionChange, AdmissionLevel, ClosedBy, ConnectionRecord, DegradeSignal, DialFailure,
+    DialStage, DnsExchange, DnsOutcome, DnsSource, DomainSource, End, Event, GroupSwitch,
+    Interface, Kinds, NetworkChangeKind, NetworkChangeReason, NetworkEvent, NetworkKind,
+    NetworkState, Outcome, RecordKind, RouteAction, RoutedConnection, SwitchReason, TunName,
+    UserEvent,
 };
 #[cfg(feature = "rule-set")]
 pub use rule_set::{MatchInput, RuleSet, RuleSetFormat};
@@ -726,6 +729,35 @@ impl Instance {
     /// tagged.
     pub fn inbound_users(&self, tag: &str) -> Result<Option<Vec<String>>, Error> {
         Ok(self.manager()?.inbound_users(tag)?)
+    }
+
+    /// Live inbound multiplexed carriers (AnyTLS, Sail/1) for `inbound_tag`.
+    pub fn carriers(&self, inbound_tag: &str) -> Result<Vec<CarrierInfo>, Error> {
+        Ok(self.manager()?.env.inbound_carriers.list(inbound_tag))
+    }
+
+    /// Gently retires up to `opts.max` idle inbound multiplexed carriers of
+    /// `inbound_tag` that satisfy `opts.min_age` and `opts.min_idle`, oldest
+    /// first. Carriers with active streams are never interrupted.
+    pub fn retire_idle_carriers(
+        &self,
+        inbound_tag: &str,
+        opts: RetireIdle,
+    ) -> Result<RetireReport, Error> {
+        Ok(self
+            .manager()?
+            .env
+            .inbound_carriers
+            .retire_idle(inbound_tag, opts))
+    }
+
+    /// Live outbound multiplexed carriers across all AnyTLS and Sail/1
+    /// outbound pools, or for `outbound_tag` alone when given.
+    pub fn outbound_carriers(
+        &self,
+        outbound_tag: Option<&str>,
+    ) -> Result<Vec<OutboundCarrierInfo>, Error> {
+        Ok(self.manager()?.env.outbound_carriers.list(outbound_tag))
     }
 
     /// Adds a user, as the inbound's `users` entries are, to the inbound

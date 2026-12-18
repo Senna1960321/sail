@@ -4,6 +4,7 @@ use std::{collections::HashMap, sync::Arc};
 #[cfg(feature = "outbound-select")]
 use tokio::sync::RwLock;
 
+pub(crate) mod carriers;
 pub mod manager;
 
 #[cfg(feature = "plugin")]

@@ -123,6 +123,7 @@ fn build(ctx: &InboundContext<'_>) -> Result<AnyInboundHandler> {
         ctx.env.options.inbound.handshake_timeout,
         fallback,
         (&ctx.env.options).into(),
+        ctx.env.inbound_carriers.clone(),
     ));
     let core: AnyInboundHandler = Arc::new(Handler::new(tag.to_owned(), Some(stream), None));
     layers::inbound(core, &blocks, ctx)

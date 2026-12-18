@@ -107,7 +107,9 @@ fn build(ctx: &mut OutboundContext<'_>) -> Result<AnyOutboundHandler> {
         )?,
         min_idle: options.min_idle_session,
         tuning: (&ctx.env.options).into(),
+        tag: tag.into(),
         label: format!("outbound={}", tag),
+        events: Some(ctx.env.events.clone()),
     };
 
     let (client, cleanup) = Client::new(
@@ -116,6 +118,11 @@ fn build(ctx: &mut OutboundContext<'_>) -> Result<AnyOutboundHandler> {
         &options.password,
         connector,
         client_options,
+    );
+    ctx.env.outbound_carriers.register(
+        tag.to_owned(),
+        Arc::downgrade(&client)
+            as std::sync::Weak<dyn crate::app::outbound::carriers::OutboundCarrierSource>,
     );
     ctx.abort_handles.push(cleanup);
     Ok(HandlerBuilder::default()

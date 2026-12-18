@@ -490,6 +490,8 @@ struct State {
     grown: u64,
     /// With windows: the shortest round trip measured.
     rtt: Option<Duration>,
+    /// With windows: smoothed round trip time (EWMA).
+    srtt: Option<Duration>,
     /// With windows: `rtt` is set, not measured (tests).
     rtt_pinned: bool,
     /// With windows: the ping waiting for its answer, and when it went.
@@ -497,8 +499,12 @@ struct State {
     pings: u32,
     /// With windows: since when a ping has gone out with none answered.
     unanswered: Option<Instant>,
-    /// When the session started, for SETTINGS confirmation latency.
+    /// When the session started, for SETTINGS confirmation latency and age.
     created_at: Instant,
+    /// Since when the session has had zero active streams (`None` while busy).
+    idle_since: Option<Instant>,
+    /// Last time bytes arrived from the underlying connection.
+    last_recv_at: Instant,
     /// Last time stream data flowed in either direction, so keepalive pings
     /// are skipped while streams actively carry data.
     last_data_at: Instant,
@@ -646,6 +652,8 @@ struct Shared {
     budget: OnceLock<&'static TransferBudget>,
     /// Optional per-user caps on buffered inbox and parked window bytes.
     user_budget: OnceLock<Arc<UserBudget>>,
+    /// Optional outbound degradation reporter for client carriers.
+    degrade: OnceLock<(Arc<str>, crate::control::events::EventHub)>,
     /// Who the session serves, as its logs say it.
     label: Arc<str>,
     counters: Arc<Counters>,
@@ -833,6 +841,7 @@ impl Shared {
                     state.data.mark_stream_open();
                 }
                 state.streams.insert(id, Slot::new(self.flow));
+                state.idle_since = None;
                 self.counters.stream_opened(state.ever_opened);
                 state.ever_opened = true;
                 if let Some(frame) = self.codec.ack(id) {
@@ -915,6 +924,10 @@ impl Shared {
                         let rtt = at.elapsed();
                         if !state.rtt_pinned {
                             state.rtt = Some(state.rtt.map_or(rtt, |min| min.min(rtt)));
+                            state.srtt = Some(match state.srtt {
+                                None => rtt,
+                                Some(prev) => (prev * 3 + rtt) / 4,
+                            });
                         }
                         state.ping = None;
                     }
@@ -1336,6 +1349,104 @@ impl Shared {
             self.writer.notify_one();
         }
     }
+
+    fn report_degraded(&self, signal: crate::control::events::DegradeSignal) {
+        if let Some((outbound, events)) = self.degrade.get() {
+            events.carrier_degraded(outbound, signal);
+        }
+    }
+
+    fn snapshot(&self) -> Option<SessionSnapshot> {
+        let state = self.lock();
+        if state.error.is_some() {
+            return None;
+        }
+        let now = Instant::now();
+        Some(SessionSnapshot {
+            created_at: state.created_at,
+            age: now.saturating_duration_since(state.created_at),
+            streams: state.streams.len(),
+            idle_for: state
+                .idle_since
+                .map(|since| now.saturating_duration_since(since)),
+            last_recv_ago: now.saturating_duration_since(state.last_recv_at),
+            srtt: state.srtt,
+            min_rtt: state.rtt,
+            ping_unanswered_for: state
+                .unanswered
+                .map(|since| now.saturating_duration_since(since)),
+            queued_send_bytes: state.total_send_bytes(),
+            blocked_writers: state.write_waiters.len(),
+            received_total: state.received,
+        })
+    }
+}
+
+/// Point-in-time metrics of a live `muxcore::Session`.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SessionSnapshot {
+    pub created_at: Instant,
+    pub age: Duration,
+    pub streams: usize,
+    pub idle_for: Option<Duration>,
+    pub last_recv_ago: Duration,
+    pub srtt: Option<Duration>,
+    pub min_rtt: Option<Duration>,
+    pub ping_unanswered_for: Option<Duration>,
+    pub queued_send_bytes: usize,
+    pub blocked_writers: usize,
+    pub received_total: u64,
+}
+
+/// Outcome of an atomic `SessionRef::close_if_idle` attempt.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CloseIfIdle {
+    Retired,
+    Busy,
+    Gone,
+}
+
+/// Weak handle to a `muxcore::Session` for host inspection and idle rotation.
+#[allow(dead_code)]
+#[derive(Clone)]
+pub(crate) struct SessionRef(std::sync::Weak<Shared>);
+
+#[allow(dead_code)]
+impl SessionRef {
+    pub(crate) fn snapshot(&self) -> Option<SessionSnapshot> {
+        self.0.upgrade()?.snapshot()
+    }
+
+    /// Atomically retires the session only if it currently has zero active
+    /// streams. If the codec supports `go_away`, queues a graceful GOAWAY
+    /// frame before closing. Active streams are never interrupted.
+    pub(crate) fn close_if_idle(&self) -> CloseIfIdle {
+        let Some(shared) = self.0.upgrade() else {
+            return CloseIfIdle::Gone;
+        };
+        let mut state = shared.lock();
+        if state.error.is_some() || state.retired {
+            return CloseIfIdle::Gone;
+        }
+        if !state.streams.is_empty() {
+            return CloseIfIdle::Busy;
+        }
+        if let Some(frame) = shared
+            .codec
+            .go_away(state.last_peer_id, Alert::ShuttingDown)
+        {
+            state.control.push(frame);
+            shared.wake_writer();
+        }
+        state.retired = true;
+        let accept = state.accept.take();
+        drop(state);
+        drop(accept);
+        shared.fail("retired while idle".to_string());
+        CloseIfIdle::Retired
+    }
 }
 
 /// A session over one connection. Its streams hold it: dropping the handle
@@ -1432,11 +1543,14 @@ impl Session {
                 paused_while_waiting: false,
                 grown: 0,
                 rtt: None,
+                srtt: None,
                 rtt_pinned: false,
                 ping: None,
                 pings: 0,
                 unanswered: None,
                 created_at: now,
+                idle_since: Some(now),
+                last_recv_at: now,
                 last_data_at: now,
                 next_ping_at: first_ping_at,
                 accept: accept_tx,
@@ -1446,6 +1560,7 @@ impl Session {
             tuning,
             budget: OnceLock::new(),
             user_budget: OnceLock::new(),
+            degrade: OnceLock::new(),
             label: label.into(),
             counters,
             open_streams: AtomicUsize::new(0),
@@ -1597,6 +1712,7 @@ impl Session {
             state.data.mark_stream_open();
         }
         state.streams.insert(id, slot);
+        state.idle_since = None;
         self.shared.counters.stream_opened(state.ever_opened);
         state.ever_opened = true;
         let open = self.shared.codec.open(id, first);
@@ -1626,6 +1742,29 @@ impl Session {
     #[allow(dead_code)]
     pub(crate) fn set_user_budget(&self, budget: Arc<UserBudget>) {
         let _ = self.shared.user_budget.set(budget);
+    }
+
+    /// Reports carrier degradation signals (`PingTimeout`, `WriteStall`)
+    /// to `events` under `outbound`.
+    #[allow(dead_code)]
+    pub(crate) fn set_degrade_reporter(
+        &self,
+        outbound: Arc<str>,
+        events: crate::control::events::EventHub,
+    ) {
+        let _ = self.shared.degrade.set((outbound, events));
+    }
+
+    /// A weak handle to this session for inspection and idle retirement.
+    #[allow(dead_code)]
+    pub(crate) fn downgrade(&self) -> SessionRef {
+        SessionRef(Arc::downgrade(&self.shared))
+    }
+
+    /// Point-in-time snapshot of this session's state, or `None` once closed.
+    #[allow(dead_code)]
+    pub(crate) fn snapshot(&self) -> Option<SessionSnapshot> {
+        self.shared.snapshot()
     }
 
     /// Outbound stream bytes queued on the session, including the write
@@ -1833,6 +1972,7 @@ async fn read_loop<R: AsyncRead + Unpin>(shared: &Arc<Shared>, mut r: R) -> io::
         if !read_into(&mut r, &mut buf, &mut want, READ_IDLE_AFTER).await? {
             return Ok(());
         }
+        shared.lock().last_recv_at = Instant::now();
     }
 }
 
@@ -1967,10 +2107,12 @@ async fn tick_loop(shared: &Shared) -> String {
             return "closed, and could not write what it had left".to_string();
         }
         if let Some(reason) = shared.check_write_stall() {
+            shared.report_degraded(crate::control::events::DegradeSignal::WriteStall);
             return reason;
         }
         shared.check_stalls();
         if let Some(reason) = shared.check_ping() {
+            shared.report_degraded(crate::control::events::DegradeSignal::PingTimeout);
             return reason;
         }
         shared.maybe_ping(every);
@@ -2040,6 +2182,7 @@ impl Stream {
     pub fn pin_rtt(&self, rtt: Duration) {
         let mut state = self.shared.lock();
         state.rtt = Some(rtt);
+        state.srtt = Some(rtt);
         state.rtt_pinned = true;
     }
 
@@ -2344,6 +2487,9 @@ impl Drop for Stream {
         let Some(mut slot) = state.streams.remove(&self.id) else {
             return;
         };
+        if state.streams.is_empty() {
+            state.idle_since = Some(Instant::now());
+        }
         maybe_shrink_map(&mut state.streams);
         if slot.write_blocked {
             state.write_waiters.retain(|&w| w != self.id);
@@ -2532,5 +2678,56 @@ mod counter_tests {
         maybe_shrink_deque(&mut deque);
         assert!(map.capacity() < SHRINK_MIN_CAP);
         assert!(deque.capacity() < SHRINK_MIN_CAP);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn close_if_idle_respects_active_streams_and_retires_once_idle() {
+        let (left, right) = tokio::io::duplex(65536);
+        let (client, _, client_driver) =
+            Session::start(left, Arc::new(Yamux), false, Tuning::default(), "client");
+        let (server, incoming, server_driver) =
+            Session::start(right, Arc::new(Yamux), true, Tuning::default(), "server");
+        let client_driver = tokio::spawn(client_driver);
+        let server_driver = tokio::spawn(server_driver);
+        let mut incoming = incoming.unwrap();
+
+        let weak = server.downgrade();
+        // Initially idle.
+        assert_eq!(weak.snapshot().unwrap().streams, 0);
+        assert!(weak.snapshot().unwrap().idle_for.is_some());
+
+        // Open a stream: busy, so close_if_idle must refuse without disturbing it.
+        let mut c_stream = client.open().await.unwrap();
+        let mut s_stream = incoming.recv().await.unwrap();
+        assert_eq!(weak.snapshot().unwrap().streams, 1);
+        assert_eq!(weak.snapshot().unwrap().idle_for, None);
+        assert_eq!(weak.close_if_idle(), CloseIfIdle::Busy);
+
+        // The active stream continues carrying data unaffected.
+        c_stream.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 4];
+        s_stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+        s_stream.write_all(b"pong").await.unwrap();
+        c_stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"pong");
+
+        // Drop both ends so the server session returns to idle.
+        drop(c_stream);
+        drop(s_stream);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let snap = weak.snapshot().unwrap();
+        assert_eq!(snap.streams, 0);
+        assert!(snap.idle_for.unwrap() >= Duration::from_secs(2));
+
+        // Now close_if_idle succeeds atomically and a second call reports Gone.
+        assert_eq!(weak.close_if_idle(), CloseIfIdle::Retired);
+        assert_eq!(weak.close_if_idle(), CloseIfIdle::Gone);
+        assert!(weak.snapshot().is_none());
+
+        client.close();
+        server.close();
+        client_driver.abort();
+        server_driver.abort();
     }
 }

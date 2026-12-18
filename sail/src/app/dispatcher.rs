@@ -801,6 +801,14 @@ impl Dispatcher {
             }
             Err(e) => {
                 debug!("transfer dst={} out={} err={}", destination, path, e);
+                self.env
+                    .events
+                    .dial_failed(crate::control::events::DialFailure::new(
+                        path.to_string(),
+                        crate::app::logger::destination(&destination).to_string(),
+                        e.kind(),
+                        crate::control::events::DialStage::Transfer,
+                    ));
                 if let Some(listed) = &listed {
                     listed.ended(match net::relay::is_write_stall(&e) {
                         true => crate::control::events::End::WriteStall,

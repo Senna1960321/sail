@@ -1,5 +1,6 @@
 #[doc(hidden)]
 pub mod admission;
+pub(crate) mod carriers;
 #[cfg(feature = "inbound-tun")]
 pub(crate) mod dynamic_tun;
 #[cfg(feature = "auto-reload")]

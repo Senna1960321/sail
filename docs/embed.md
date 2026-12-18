@@ -706,6 +706,15 @@ started: its level, how many it refused and closed, and how long it was
 under pressure; none when it is off. Sessions that authenticated are
 never touched.
 
+`Kinds::CARRIER` gives `Event::CarrierDegraded { outbound, signal, count }`
+when an outbound multiplexed carrier (AnyTLS or Sail/1) hits a
+degradation signal (`DegradeSignal`: `SynackTimeout { reused }`,
+`ProbeTimeout { after }`, `PingTimeout`, `WriteStall`, or `DialTimeout`).
+Events are coalesced per `(outbound, signal)` over a 1 s window, and
+nothing is allocated when no one subscribes. Established relays that fail
+with a read/write error also emit `Event::DialFailed` with
+`DialStage::Transfer`.
+
 **A host's own admission.** Two checks on `Options`, registered before
 the start and kept across its runs and reloads, refuse what the host's
 own state says to (a credential revoked that no reload has taken out
@@ -1093,6 +1102,29 @@ quickly and never block (hand the event to a channel of the host's).
 Calls for different connections come in no particular order, from any of
 the instance's threads. A panic in one is caught and logged and the
 connection goes on, except under `panic = "abort"` (see Panics).
+
+## Multiplexed carriers
+
+Live multiplexed carriers (AnyTLS and Sail/1) are tracked per instance so
+the host can inspect them and gently rotate old idle inbound connections
+without interrupting active streams.
+
+- `instance.carriers(inbound_tag)` returns `Vec<CarrierInfo>` for live
+  inbound carriers of `inbound_tag` (`id`, `inbound`, `protocol`, `user`,
+  `source`, `age`, `streams`, `idle_for`, `queued_send_bytes`).
+- `instance.retire_idle_carriers(inbound_tag, RetireIdle)` selects live
+  carriers of `inbound_tag` with `streams == 0`, `age >= min_age`, and
+  `idle_for >= min_idle`, takes up to `max` oldest-first, and atomically
+  retires each only if it is still idle (sending a graceful `GOAWAY` first
+  when the protocol supports it, such as Sail/1). It returns a
+  `RetireReport { retired, candidates, skipped_busy }`. Active streams are
+  never interrupted.
+- `instance.outbound_carriers(outbound_tag)` returns
+  `Vec<OutboundCarrierInfo>` across all live AnyTLS and Sail/1 outbound
+  carrier pools (or the named outbound when `Some(tag)`), including
+  `age`, `streams`, `idle_for`, `last_recv_ago`, `srtt`, `min_rtt`,
+  `ping_unanswered_for`, `queued_send_bytes`, `blocked_writers`, and
+  `received_total`.
 
 ## Dialling
 

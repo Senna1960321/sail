@@ -35,6 +35,7 @@ mod test_domain_resolver;
 mod test_dynamic_tun;
 mod test_embed;
 mod test_embed_admit;
+mod test_embed_carriers;
 mod test_embed_rule_set;
 mod test_embed_sessions;
 mod test_embed_tcp_observer;

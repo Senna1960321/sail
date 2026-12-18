@@ -32,6 +32,7 @@ pub struct Handler {
     /// Where what fails to authenticate goes; closed without one.
     fallback: Option<Fallback>,
     tuning: Tuning,
+    carriers: Arc<crate::app::inbound::carriers::InboundCarriers>,
 }
 
 impl Handler {
@@ -41,6 +42,7 @@ impl Handler {
         handshake_timeout: Duration,
         fallback: Option<Fallback>,
         tuning: Tuning,
+        carriers: Arc<crate::app::inbound::carriers::InboundCarriers>,
     ) -> Self {
         Handler {
             users,
@@ -48,6 +50,7 @@ impl Handler {
             handshake_timeout,
             fallback,
             tuning,
+            carriers,
         }
     }
 }
@@ -123,6 +126,13 @@ impl InboundStreamHandler for Handler {
                 }
             })
         });
+        let registered = self.carriers.register(
+            &sess.inbound_tag,
+            "anytls",
+            crate::user::name(&sess.user),
+            sess.source,
+            session.downgrade_core(),
+        );
         // Holds the session only while a stream is being handed out: the
         // `Incoming` keeps it, and each stream its own.
         let weak = Arc::downgrade(&session);
@@ -142,6 +152,7 @@ impl InboundStreamHandler for Handler {
             rx,
             _session: session,
             _carrier: carrier,
+            _registered: registered,
         })))
     }
 }
@@ -192,6 +203,7 @@ struct Incoming {
     /// Kept for as long as streams may come.
     _session: Arc<Session>,
     _carrier: Option<crate::user::Carrier>,
+    _registered: crate::app::inbound::carriers::CarrierGuard,
 }
 
 impl FuturesStream for Incoming {

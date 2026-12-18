@@ -203,6 +203,10 @@ impl Kinds {
     /// Admission under memory pressure changing level
     /// (`inbound.memory_reserve`): `Event::Admission`.
     pub const ADMISSION: Kinds = Kinds(1 << 10);
+    /// Outbound multiplexed carrier degradation signals, coalesced by
+    /// outbound and signal kind over a 1 s window; zero-cost when nobody
+    /// subscribes.
+    pub const CARRIER: Kinds = Kinds(1 << 11);
     /// Every kind there is, and those added later.
     pub const ALL: Kinds = Kinds(u32::MAX);
 
@@ -251,6 +255,13 @@ pub enum Event {
     /// Admission under memory pressure changed level: what has not
     /// authenticated is held back, or no longer.
     Admission(AdmissionChange),
+    /// An outbound multiplexed carrier degraded `count` times with `signal`
+    /// since the previous event for that `(outbound, signal)` pair.
+    CarrierDegraded {
+        outbound: String,
+        signal: DegradeSignal,
+        count: u64,
+    },
     /// Someone else changed what sail set up on the system for a TUN;
     /// see `Kinds::SYSTEM`. `resource` names the TUN first, e.g. "route
     /// 0.0.0.0/0 into tun0: gone".
@@ -355,6 +366,16 @@ impl Instance {
                 Event::ConnectionRecord,
             )));
         }
+        if kinds.contains(Kinds::CARRIER) {
+            let degraded = told_counted(hub.carrier_events(), Kinds::CARRIER, |c| {
+                Event::CarrierDegraded {
+                    outbound: c.outbound,
+                    signal: c.signal,
+                    count: 1,
+                }
+            });
+            streams.push(Box::pin(coalesce_carrier(degraded, CARRIER_WINDOW)));
+        }
         futures::stream::select_all(streams)
     }
 
@@ -429,9 +450,9 @@ impl Instance {
 }
 
 pub use crate::control::events::{
-    AdmissionChange, AdmissionLevel, ClosedBy, ConnectionRecord, DialFailure, DialStage,
-    DnsExchange, DnsOutcome, DnsSource, DomainSource, End, GroupSwitch, Outcome, RecordKind,
-    RouteAction, RoutedConnection, SwitchReason,
+    AdmissionChange, AdmissionLevel, ClosedBy, ConnectionRecord, DegradeSignal, DialFailure,
+    DialStage, DnsExchange, DnsOutcome, DnsSource, DomainSource, End, GroupSwitch, Outcome,
+    RecordKind, RouteAction, RoutedConnection, SwitchReason,
 };
 pub use crate::runtime::TunName;
 
@@ -548,6 +569,109 @@ impl UserEvent {
 
 /// How long the failures of one chain are counted together.
 const DIAL_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
+/// How long carrier degradation signals of one `(outbound, signal)` pair are
+/// coalesced together.
+const CARRIER_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum SignalKey {
+    SynackTimeout(bool),
+    ProbeTimeout,
+    PingTimeout,
+    WriteStall,
+    DialTimeout,
+}
+
+impl SignalKey {
+    fn of(signal: DegradeSignal) -> Self {
+        match signal {
+            DegradeSignal::SynackTimeout { reused } => SignalKey::SynackTimeout(reused),
+            DegradeSignal::ProbeTimeout { .. } => SignalKey::ProbeTimeout,
+            DegradeSignal::PingTimeout => SignalKey::PingTimeout,
+            DegradeSignal::WriteStall => SignalKey::WriteStall,
+            DegradeSignal::DialTimeout => SignalKey::DialTimeout,
+        }
+    }
+}
+
+/// Coalesces `Event::CarrierDegraded` by `(outbound, SignalKey)`: the first
+/// fires immediately and opens a `window`; subsequent signals within the
+/// window are counted and flushed as one event when it closes.
+fn coalesce_carrier(
+    events: impl Stream<Item = Event> + Send + 'static,
+    window: std::time::Duration,
+) -> impl Stream<Item = Event> + Send + 'static {
+    use std::collections::HashMap;
+    use tokio::time::Instant;
+    type Key = (String, SignalKey);
+    type Open = HashMap<Key, (Instant, u64, Option<DegradeSignal>)>;
+    futures::stream::unfold(
+        (Box::pin(events), Open::new(), false),
+        move |(mut events, mut open, mut done)| async move {
+            use futures::StreamExt;
+            loop {
+                let now = Instant::now();
+                let due = open
+                    .iter()
+                    .filter(|(_, (end, _, _))| *end <= now)
+                    .map(|(k, _)| k.clone())
+                    .collect::<Vec<_>>();
+                for key in due {
+                    if let Some((_, count, Some(signal))) = open.remove(&key) {
+                        if count > 0 {
+                            let event = Event::CarrierDegraded {
+                                outbound: key.0,
+                                signal,
+                                count,
+                            };
+                            return Some((event, (events, open, done)));
+                        }
+                    }
+                }
+                if done && open.is_empty() {
+                    return None;
+                }
+                let next_end = open.values().map(|(end, _, _)| *end).min();
+                let item = match (next_end, done) {
+                    (Some(end), true) => {
+                        tokio::time::sleep_until(end).await;
+                        continue;
+                    }
+                    (Some(end), false) => tokio::select! {
+                        item = events.next() => item,
+                        _ = tokio::time::sleep_until(end) => continue,
+                    },
+                    (None, _) => events.next().await,
+                };
+                match item {
+                    None => done = true,
+                    Some(Event::CarrierDegraded {
+                        outbound, signal, ..
+                    }) => {
+                        let now = Instant::now();
+                        let key = (outbound.clone(), SignalKey::of(signal));
+                        match open.get_mut(&key) {
+                            Some((end, count, last)) if *end > now => {
+                                *count += 1;
+                                *last = Some(signal);
+                            }
+                            _ => {
+                                open.insert(key, (now + window, 0, None));
+                                let event = Event::CarrierDegraded {
+                                    outbound,
+                                    signal,
+                                    count: 1,
+                                };
+                                return Some((event, (events, open, done)));
+                            }
+                        }
+                    }
+                    Some(other) => return Some((other, (events, open, done))),
+                }
+            }
+        },
+    )
+}
 
 /// The dial failures of `events` coalesced by chain: a chain's first
 /// failure goes out at once and opens a window; those within it are
@@ -692,6 +816,58 @@ mod tests {
         assert_eq!(count(out.next().await.unwrap()), ("sel>jp".into(), 1));
         // The window closes: the four after the first, as one.
         assert_eq!(count(out.next().await.unwrap()), ("sel>hk".into(), 4));
+        drop(tx);
+        assert!(out.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn carrier_degraded_events_are_coalesced_by_outbound_and_signal() {
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        let mut out = Box::pin(coalesce_carrier(rx, std::time::Duration::from_millis(100)));
+        for ms in [600, 700, 800, 900] {
+            tx.unbounded_send(Event::CarrierDegraded {
+                outbound: "proxy-a".into(),
+                signal: DegradeSignal::ProbeTimeout {
+                    after: std::time::Duration::from_millis(ms),
+                },
+                count: 1,
+            })
+            .unwrap();
+        }
+        tx.unbounded_send(Event::CarrierDegraded {
+            outbound: "proxy-a".into(),
+            signal: DegradeSignal::PingTimeout,
+            count: 1,
+        })
+        .unwrap();
+        assert_eq!(
+            out.next().await,
+            Some(Event::CarrierDegraded {
+                outbound: "proxy-a".into(),
+                signal: DegradeSignal::ProbeTimeout {
+                    after: std::time::Duration::from_millis(600),
+                },
+                count: 1,
+            })
+        );
+        assert_eq!(
+            out.next().await,
+            Some(Event::CarrierDegraded {
+                outbound: "proxy-a".into(),
+                signal: DegradeSignal::PingTimeout,
+                count: 1,
+            })
+        );
+        assert_eq!(
+            out.next().await,
+            Some(Event::CarrierDegraded {
+                outbound: "proxy-a".into(),
+                signal: DegradeSignal::ProbeTimeout {
+                    after: std::time::Duration::from_millis(900),
+                },
+                count: 3,
+            })
+        );
         drop(tx);
         assert!(out.next().await.is_none());
     }
