@@ -59,6 +59,7 @@ mod text;
 
 #[cfg(feature = "outbound-provider")]
 pub(crate) use proxy::external;
+pub(super) use text::after_requirement;
 use text::Profile;
 pub use text::{include_path, managed, remote_includes, Managed};
 

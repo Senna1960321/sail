@@ -388,17 +388,20 @@ pub fn include_path(dir: &Path, url: &str) -> PathBuf {
     dir.join(name.trim_start_matches('.'))
 }
 
+/// Inspect a guarded line without evaluating the requirement.
+pub(in crate::config) fn after_requirement(line: &str) -> &str {
+    match strip_word(line, "#!REQUIREMENT") {
+        Some(rest) => requirement::split(rest).1.trim(),
+        None => line,
+    }
+}
+
 /// The URLs `text`, a profile or a file it includes, includes: what a host
 /// fetches for it.
 pub fn remote_includes(text: &str) -> Vec<String> {
     let mut urls = Vec::new();
     for line in text.lines() {
-        let line = line.trim();
-        // After a requirement, which the host does not weigh.
-        let line = match strip_word(line, "#!REQUIREMENT") {
-            Some(rest) => requirement::split(rest).1.trim(),
-            None => line,
-        };
+        let line = after_requirement(line.trim());
         let Some(list) = strip_word(line, "#!include") else {
             continue;
         };

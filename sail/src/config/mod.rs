@@ -63,10 +63,12 @@ impl Format {
                     directive_format = Format::Surge;
                 }
             }
-            if line.is_empty() || line.starts_with(['#', ';']) || line.starts_with("//") {
-                continue;
-            }
-            if let Some((_, suffix)) = line.strip_prefix('[').and_then(|s| s.split_once(']')) {
+            // A requirement can guard the section header on the same line.
+            #[cfg(feature = "config-surge")]
+            let header = surge::after_requirement(line);
+            #[cfg(not(feature = "config-surge"))]
+            let header = line;
+            if let Some((_, suffix)) = header.strip_prefix('[').and_then(|s| s.split_once(']')) {
                 let tail = suffix.trim_start();
                 if tail.is_empty()
                     || (tail.len() < suffix.len()
@@ -74,6 +76,9 @@ impl Format {
                 {
                     return Format::Surge;
                 }
+            }
+            if line.is_empty() || line.starts_with(['#', ';']) || line.starts_with("//") {
+                continue;
             }
             return Format::Clash;
         }
@@ -203,6 +208,8 @@ mod tests {
             "[Host]\nexample.test = 192.0.2.1\n[rule]\nFINAL,DIRECT",
             "\u{feff}# profile\n[ proxy ] ; endpoints\nNode = direct\n[ rule ]\nFINAL,Node",
             "[Rule] // routing\nFINAL,DIRECT",
+            "#!REQUIREMENT CORE_VERSION>=22 [General]\nloglevel = notify\n[Rule]\nFINAL,DIRECT",
+            "#!requirement \"CORE_VERSION >= 22\" [Proxy] ; conditional\nNode = direct\n[Rule]\nFINAL,Node",
         ] {
             let expected = surge::parse(text).unwrap();
             let parsed = from_string(text).unwrap();
@@ -222,6 +229,10 @@ mod tests {
     #[test]
     fn formats_are_told_apart() {
         assert_eq!(Format::of_text("  {}"), Format::SingBox);
+        assert_eq!(
+            Format::of_text("#!REQUIREMENT CORE_VERSION>=22\nproxies: []\n"),
+            Format::Clash
+        );
         assert_eq!(
             Format::of_text("// sing-box\n/* too */ {}"),
             Format::SingBox
