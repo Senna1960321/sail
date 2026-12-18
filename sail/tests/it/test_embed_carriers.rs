@@ -414,10 +414,7 @@ async fn carrier_degraded_synack_timeout_emits_event() {
                 let (mut sr, mut sw) = server_tcp.split();
                 let c2s = async {
                     let mut buf = [0u8; 4096];
-                    loop {
-                        let Ok(k) = cr.read(&mut buf).await else {
-                            break;
-                        };
+                    while let Ok(k) = cr.read(&mut buf).await {
                         if k == 0 {
                             break;
                         }
@@ -431,10 +428,7 @@ async fn carrier_degraded_synack_timeout_emits_event() {
                 };
                 let s2c = async {
                     let mut buf = [0u8; 4096];
-                    loop {
-                        let Ok(k) = sr.read(&mut buf).await else {
-                            break;
-                        };
+                    while let Ok(k) = sr.read(&mut buf).await {
                         if k == 0 {
                             break;
                         }
