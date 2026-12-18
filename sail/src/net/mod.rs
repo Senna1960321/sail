@@ -30,6 +30,8 @@ pub mod relay;
 pub mod resolver;
 pub mod send_buffer;
 pub(crate) mod target_guard;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) mod tcp_info;
 
 pub use datagram::*;
 pub use dial::{DialDefaults, Dialer, InboundDialer, InstanceDial, SharedDialDefaults};

@@ -65,10 +65,10 @@ impl InboundStreamHandler for Handler {
                 .await
                 .and_then(|read| match crate::user::shut_out(&read.0.data) {
                     false => Ok(read),
-                    true => Err(io::Error::new(
+                    true => Err(crate::app::inbound::observer::shut_out(io::Error::new(
                         io::ErrorKind::PermissionDenied,
                         "unknown user",
-                    )),
+                    ))),
                 });
         let (user, request) = match read {
             Ok(request) => request,

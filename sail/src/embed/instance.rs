@@ -108,6 +108,12 @@ pub(super) struct Inner {
     /// Lock-free handle to the running instance's memory admission state,
     /// populated when the run enters `Running` and cleared on teardown.
     pub(super) admission: arc_swap::ArcSwapOption<crate::app::inbound::admission::Admission>,
+    /// The host's observer of inbound TCP connections, and the number of
+    /// the next connection, which goes on from run to run.
+    inbound_tcp_observer: Option<(
+        Arc<dyn crate::app::inbound::observer::InboundTcpObserver>,
+        Arc<portable_atomic::AtomicU64>,
+    )>,
     me: Weak<Inner>,
 }
 
@@ -155,6 +161,7 @@ impl Instance {
             lossless_records,
             kinds,
             admission,
+            inbound_tcp_observer,
         } = options;
         #[cfg(not(feature = "inbound-tun"))]
         if kinds.dynamic_tun_enabled() {
@@ -225,6 +232,8 @@ impl Instance {
                 lossless_records,
             ),
             admission: arc_swap::ArcSwapOption::empty(),
+            inbound_tcp_observer: inbound_tcp_observer
+                .map(|observer| (observer, Arc::new(portable_atomic::AtomicU64::new(0)))),
             me: me.clone(),
         });
         inner.events.set_record_interval(record_interval);
@@ -657,6 +666,15 @@ impl Inner {
         host.clash_modes = self.clash_modes;
         host.events = Some(self.events.clone());
         host.embedded = !self.signals;
+        host.inbound_tcp_observer =
+            self.inbound_tcp_observer
+                .as_ref()
+                .map(|(observer, next_id)| {
+                    crate::app::inbound::observer::ObserverRef::new(
+                        observer.clone(),
+                        next_id.clone(),
+                    )
+                });
         let options = crate::StartOptions {
             signals: self.signals,
             config: match config {

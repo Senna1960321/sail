@@ -255,10 +255,13 @@ where
             let aes =
                 AesBlock::new(&identity_subkey(&config.psk, &salt)).map_err(|_| crypto_err())?;
             aes.decrypt(&mut eih)?;
-            let (_, user) = users
-                .find(&eih)
-                .filter(|(_, user)| !crate::user::shut_out(&user.name))
-                .ok_or_else(|| bad("unknown user"))?;
+            let (_, user) = match users.find(&eih) {
+                Some((_, user)) if crate::user::shut_out(&user.name) => {
+                    return Err(crate::app::inbound::observer::shut_out(bad("unknown user")))
+                }
+                Some(found) => found,
+                None => return Err(bad("unknown user")),
+            };
             (user.psk.clone(), user.name.clone())
         }
     };

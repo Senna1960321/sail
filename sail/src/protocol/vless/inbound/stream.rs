@@ -114,10 +114,16 @@ impl InboundStreamHandler for Handler {
             None => reading.await,
         };
         let consumed = recording.seen;
+        let mut shut_out = false;
         let authorized = match request {
-            Ok(request) => self
-                .authorize(&request)
-                .map(|(user, flow)| (request, user, flow)),
+            Ok(request) => {
+                shut_out = self
+                    .users
+                    .get(&*request.uuid)
+                    .is_some_and(|user| crate::user::shut_out(&user.name));
+                self.authorize(&request)
+                    .map(|(user, flow)| (request, user, flow))
+            }
             // What is not a VLESS request from a user; the other errors are
             // the connection failing, and there is nothing to relay.
             Err(e) => match e.kind() {
@@ -130,10 +136,11 @@ impl InboundStreamHandler for Handler {
         let (request, user, flow) = match authorized {
             Ok(authorized) => authorized,
             Err(why) => {
-                return Err(match &self.fallback {
+                let e = match &self.fallback {
                     Some(fallback) => fallback.relay(&sess, stream, consumed, &why),
                     None => refused(why),
-                })
+                };
+                return Err(crate::app::inbound::observer::shut_out_if(shut_out, e));
             }
         };
         sess.user = user.name.clone();

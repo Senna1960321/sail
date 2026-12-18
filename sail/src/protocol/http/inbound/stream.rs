@@ -210,6 +210,17 @@ pub(super) fn authenticate(
     inbound_tag: &str,
     authorization: Option<&str>,
 ) -> Option<Option<crate::user::UserRef>> {
+    credential(users, authorization)
+        .filter(|user| !crate::user::shut_out_on(user, inbound_tag))
+        .cloned()
+}
+
+/// The user whose name and password `Proxy-Authorization` gives, whether
+/// or not `user_limits` shuts it out.
+fn credential<'a>(
+    users: &'a Passwords,
+    authorization: Option<&str>,
+) -> Option<&'a Option<crate::user::UserRef>> {
     let (scheme, credentials) = authorization?.trim().split_once(' ')?;
     if !scheme.eq_ignore_ascii_case("basic") {
         return None;
@@ -221,13 +232,8 @@ pub(super) fn authenticate(
         let _ = crate::common::secret::constant_time_eq(b"", password.as_bytes());
         return None;
     };
-    if crate::common::secret::constant_time_eq(expected.as_bytes(), password.as_bytes())
-        && !crate::user::shut_out_on(user, inbound_tag)
-    {
-        Some(user.clone())
-    } else {
-        None
-    }
+    crate::common::secret::constant_time_eq(expected.as_bytes(), password.as_bytes())
+        .then_some(user)
 }
 
 struct HttpStream {
@@ -312,7 +318,16 @@ impl HttpStream {
                             let _ = self.origin.shutdown().await;
                         }
                     }
-                    return Err(io::Error::other("http proxy authentication failed"));
+                    // A user's credential: refused as `user_limits` shuts it out.
+                    let shut_out =
+                        credential(auth.users, head.header("Proxy-Authorization")).is_some();
+                    return Err(crate::app::inbound::observer::shut_out_if(
+                        shut_out,
+                        io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "http proxy authentication failed",
+                        ),
+                    ));
                 }
             }
         };

@@ -192,7 +192,7 @@ impl Fallback {
             )
             .instrument(sess.span()),
         );
-        io::Error::new(io::ErrorKind::PermissionDenied, message)
+        crate::app::inbound::observer::relayed(message)
     }
 }
 
@@ -342,6 +342,10 @@ mod tests {
         let (peer, _ours) = tokio::io::duplex(64);
         let e = fallback.relay(&Session::default(), Box::new(peer), b"GET".to_vec(), "no");
         assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            crate::app::inbound::observer::classify(&e),
+            crate::app::inbound::observer::HandshakeOutcome::FallbackRelayed
+        );
         let (mut accepted, _) = web.accept().await.unwrap();
         let mut first = [0u8; 3];
         accepted.read_exact(&mut first).await.unwrap();

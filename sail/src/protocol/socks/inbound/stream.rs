@@ -388,12 +388,13 @@ impl Handler {
             stream.read_exact(&mut buf[..]).await?;
             let password = String::from_utf8_lossy(&buf).to_string();
 
+            let mut shut_out = false;
             let accepted = match users.get(&username) {
                 Some((expected, user))
-                    if constant_time_eq(expected.as_bytes(), password.as_bytes())
-                        && !crate::user::shut_out_on(user, &sess.inbound_tag) =>
+                    if constant_time_eq(expected.as_bytes(), password.as_bytes()) =>
                 {
-                    Some(user)
+                    shut_out = crate::user::shut_out_on(user, &sess.inbound_tag);
+                    (!shut_out).then_some(user)
                 }
                 Some(_) => None,
                 None => {
@@ -406,7 +407,13 @@ impl Handler {
                 sess.user = user.clone();
             } else {
                 crate::net::refuse(&mut stream, &[0x01, 0x01]).await?;
-                return Err(io::Error::other("socks5 authentication failed"));
+                return Err(crate::app::inbound::observer::shut_out_if(
+                    shut_out,
+                    io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "socks5 authentication failed",
+                    ),
+                ));
             }
         }
 

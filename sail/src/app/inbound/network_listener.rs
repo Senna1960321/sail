@@ -252,6 +252,7 @@ async fn handshake_tcp_stream(
     handler: AnyInboundHandler,
     dispatcher: Arc<Dispatcher>,
     mut place: super::HandshakePlace,
+    report: Option<&super::observer::HandshakeReport>,
 ) -> io::Result<(AnyInboundTransport, tracing::Span)> {
     // A connection without addresses has already gone away.
     let source = stream.peer_addr()?;
@@ -280,13 +281,18 @@ async fn handshake_tcp_stream(
             (options.tcp_send_buffer, options.tcp_send_buffer_max)
         };
         let stream = crate::net::send_buffer::Growing::new(stream, base * 1024, max * 1024);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let stream = stream.with_probe(report.map(|report| report.probe()));
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let _ = report;
         // Transforms the TCP stream into an inbound transport.
         let mut transport = timeout(
             dispatcher.env().options.inbound.handshake_timeout,
             handler.stream()?.handle(sess, Box::new(stream)),
         )
         .instrument(tracing::Span::current())
-        .await??;
+        .await
+        .map_err(|_| super::observer::handshake_timed_out())??;
         // It authenticated: admission under memory pressure leaves it be.
         place.succeeded();
         // A stream to be routed keeps its place until the dispatcher has
@@ -307,21 +313,39 @@ async fn handshake_tcp_stream(
 }
 
 // Handle an accepted inbound TCP stream, which holds `place` among its
-// inbound's handshakes until it is a session or is closed.
+// inbound's handshakes until it is a session or is closed. `report`, when
+// the host observes the inbound's connections, is told how the handshake
+// ended.
 async fn handle_inbound_tcp_stream(
     stream: TcpStream,
     handler: AnyInboundHandler,
     dispatcher: Arc<Dispatcher>,
     nat_manager: Arc<NatManager>,
     place: super::HandshakePlace,
+    report: Option<Arc<super::observer::HandshakeReport>>,
 ) -> io::Result<()> {
-    let (transport, span) = Box::pin(handshake_tcp_stream(
+    let handshake = Box::pin(handshake_tcp_stream(
         stream,
         handler.clone(),
         dispatcher.clone(),
         place,
+        report.as_deref(),
     ))
-    .await?;
+    .await;
+    if let Some(report) = report {
+        match &handshake {
+            Ok((transport, _)) => report.report(
+                super::observer::HandshakeOutcome::Ok,
+                match transport {
+                    InboundTransport::Stream(_, sess) => crate::user::name(&sess.user),
+                    InboundTransport::Datagram(_, Some(sess)) => crate::user::name(&sess.user),
+                    _ => None,
+                },
+            ),
+            Err(e) => report.report(super::observer::classify(e), None),
+        }
+    }
+    let (transport, span) = handshake?;
     handle_inbound_transport(
         transport,
         handler,
@@ -362,6 +386,7 @@ async fn handle_tcp_listen(
     let handshakes =
         super::handshakes::Handshakes::new(handler.tag(), &dispatcher.env().options.inbound);
     let tag: Arc<str> = handler.tag().as_str().into();
+    let observer = dispatcher.env().host.inbound_tcp_observer.clone();
     loop {
         let (stream, source) = match listener.accept().await {
             Ok(accepted) => {
@@ -373,6 +398,7 @@ async fn handle_tcp_listen(
                 continue;
             }
         };
+        let accepted_at = observer.as_ref().map(|_| std::time::Instant::now());
         // Under memory pressure, what has not authenticated is held back
         // (admission.rs): the stalled handshakes are closed, and this one
         // may be refused.
@@ -402,6 +428,7 @@ async fn handle_tcp_listen(
         let dispatcher_cloned = dispatcher.clone();
         let nat_manager_cloned = nat_manager.clone();
         let removed = until_removed(removed_rx.clone());
+        let observed = observer.clone().zip(accepted_at).map(|o| (o, tag.clone()));
         crate::runtime::scope::spawn("inbound tcp", async move {
             #[cfg(feature = "fault-injection")]
             fault_point!(crate::fault::Point::ContainedTask, "a connection's task");
@@ -412,6 +439,13 @@ async fn handle_tcp_listen(
                     return;
                 }
             }
+            // Told once: as the handshake ends, or `Closed` when this task
+            // ends first.
+            let report = observed.map(|((observer, accepted_at), tag)| {
+                let local = stream.local_addr().unwrap_or(listen_addr);
+                observer.handshake(tag, source, local, accepted_at)
+            });
+            let evicted = report.clone();
             // Handle each TCP stream, for as long as its inbound is there.
             tokio::select! {
                 result = handle_inbound_tcp_stream(
@@ -420,6 +454,7 @@ async fn handle_tcp_listen(
                     dispatcher_cloned,
                     nat_manager_cloned,
                     place,
+                    report,
                 ) => {
                     if let Err(e) = result {
                         debug!("handle inbound stream failed: {}", e);
@@ -433,6 +468,9 @@ async fn handle_tcp_listen(
                         None => std::future::pending().await,
                     }
                 } => {
+                    if let Some(report) = &evicted {
+                        report.report(super::observer::HandshakeOutcome::Evicted, None);
+                    }
                     debug!("connection from {} closed in its handshake: stalled under memory pressure", source);
                 }
             }
@@ -660,7 +698,7 @@ mod frame_size_tests {
         std::mem::size_of::<Fut>()
     }
 
-    fn future_size_of_5<A, B, C, D, E, Fut>(_: fn(A, B, C, D, E) -> Fut) -> usize {
+    fn future_size_of_6<A, B, C, D, E, F, Fut>(_: fn(A, B, C, D, E, F) -> Fut) -> usize {
         std::mem::size_of::<Fut>()
     }
 
@@ -678,7 +716,7 @@ mod frame_size_tests {
             "serve_incoming future grew to {incoming_size} bytes (must stay <= 512 B)"
         );
 
-        let tcp_stream_size = future_size_of_5(handle_inbound_tcp_stream);
+        let tcp_stream_size = future_size_of_6(handle_inbound_tcp_stream);
         eprintln!(
             "size_of: AnyBaseInboundTransport={base_transport_size}B, serve_incoming={incoming_size}B, handle_inbound_tcp_stream={tcp_stream_size}B"
         );

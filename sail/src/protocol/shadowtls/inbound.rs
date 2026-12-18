@@ -328,10 +328,14 @@ impl InboundStreamHandler for Handler {
         let name = server_name(&hello)
             .ok_or_else(|| denied("the first record is not a ClientHello".into()))?;
         let (target, other) = self.targets(&name);
+        let mut shut_out = false;
         let user = authenticate(&hello, self.users.iter().map(|(_, p)| p.as_slice()))
             .and_then(|i| match crate::user::shut_out(&self.users[i].0) {
                 false => Ok(i),
-                true => Err("no user's password signed it"),
+                true => {
+                    shut_out = true;
+                    Err("no user's password signed it")
+                }
             })
             .and_then(|i| {
                 let cr = client_random(&hello).ok_or("ClientHello too short")?;
@@ -344,7 +348,10 @@ impl InboundStreamHandler for Handler {
             Ok(i) => (&self.users[i].0, &self.users[i].1),
             Err(why) => {
                 let other = other.ok_or_else(|| {
-                    denied(format!("{}; no handshake server for {:?}", why, name))
+                    crate::app::inbound::observer::shut_out_if(
+                        shut_out,
+                        denied(format!("{}; no handshake server for {:?}", why, name)),
+                    )
                 })?;
                 let mut consumed = hello.to_vec();
                 consumed.extend_from_slice(&records.into_inner());
@@ -366,10 +373,13 @@ impl InboundStreamHandler for Handler {
                     )
                     .instrument(sess.span()),
                 );
-                return Err(denied(format!(
-                    "{}; relayed to the handshake server {}:{}",
+                let relayed = crate::app::inbound::observer::relayed(format!(
+                    "shadowtls: {}; relayed to the handshake server {}:{}",
                     why, other.server, other.port
-                )));
+                ));
+                return Err(crate::app::inbound::observer::shut_out_if(
+                    shut_out, relayed,
+                ));
             }
         };
         let target = target.ok_or_else(|| denied(format!("no handshake server for {:?}", name)))?;

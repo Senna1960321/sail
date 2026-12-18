@@ -33,6 +33,10 @@ pub(crate) mod tun;
 #[cfg(feature = "inbound-tun")]
 pub use tun::{PreparedTun, TunPacketFlow, TunPacketReceiver, TunPacketSender, TunState};
 
+pub use crate::app::inbound::observer::{
+    HandshakeOutcome, InboundHandshakeEvent, InboundTcpObserver, InboundTcpSample, SampleKind,
+    SamplePolicy,
+};
 pub use crate::app::inbound::AdmissionInfo;
 pub use crate::control::context::RecordContext;
 pub use crate::control::records::{ConnectionRecordsInfo, RecordEnvelope, RecordStream};
@@ -147,6 +151,7 @@ pub struct Options {
     lossless_records: Option<usize>,
     kinds: kinds::HostKinds,
     admission: crate::app::inbound::admission::HostHooks,
+    inbound_tcp_observer: Option<Arc<dyn InboundTcpObserver>>,
 }
 
 impl Options {
@@ -317,6 +322,16 @@ impl Options {
     {
         self.kinds = self.kinds.with_outbound(name, Arc::new(factory))?;
         Ok(self)
+    }
+
+    /// Tells `observer` of the TCP connections the instance's inbounds
+    /// accept: how each handshake ended, and samples of the kernel's
+    /// `TCP_INFO` while they carry data (Linux and Android). It is the
+    /// instance's for all its runs and reloads (docs/embed.md, Inbound TCP
+    /// observer). Without one, nothing is measured.
+    pub fn inbound_tcp_observer(mut self, observer: Arc<dyn InboundTcpObserver>) -> Self {
+        self.inbound_tcp_observer = Some(observer);
+        self
     }
 
     /// Whether the modes the rules name are there without a Clash API, as

@@ -9,6 +9,7 @@ pub use admission::AdmissionInfo;
 mod magic;
 pub use handshakes::HandshakePlace;
 pub mod network_listener;
+pub(crate) mod observer;
 mod resource;
 
 #[cfg(feature = "inbound-tun")]

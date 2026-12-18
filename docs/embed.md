@@ -1030,6 +1030,70 @@ those wrappers against the exact SDK source; older device results do not
 validate a new dependency. Protect physical egress before enabling capture
 and report genuine physical network state, not the capture interface.
 
+## Inbound TCP observer
+
+`Options::inbound_tcp_observer(Arc<dyn InboundTcpObserver>)` tells the
+host of each TCP connection sail's own inbounds accept (Trojan, VLESS,
+VMess, Shadowsocks, AnyTLS, ShadowTLS, Sail/1, HTTP, SOCKS, mixed, and
+the layers under them, REALITY and TLS among them; not QUIC, TUN or a
+host's own links). It is the instance's, for all its runs and reloads.
+Without one nothing is measured: a connection costs one `Option` check.
+
+```rust
+struct Observer;
+impl InboundTcpObserver for Observer {
+    fn sample_policy(&self) -> SamplePolicy {
+        let mut policy = SamplePolicy::default();
+        policy.min_interval = Duration::from_secs(30);
+        policy
+    }
+    fn on_handshake(&self, e: &InboundHandshakeEvent<'_>) { /* ... */ }
+    fn on_tcp_sample(&self, s: &InboundTcpSample<'_>) { /* ... */ }
+}
+let options = Options::new().inbound_tcp_observer(Arc::new(Observer));
+```
+
+**Handshakes.** `on_handshake` is called once for each connection that
+reaches its handshake, as it ends, with `conn_id` (unique in the instance
+and increasing, across its runs), the inbound's tag, both addresses, the
+time from its accept and a `HandshakeOutcome`:
+
+| Outcome | When |
+|---|---|
+| `Ok` | It authenticated; `user` is its user's name where the protocol carries one session (not a multiplexed one's) |
+| `Timeout` | Not done within `inbound.handshake_timeout` |
+| `AuthFailed` | Refused: a credential that is no user's, or a protocol error the inbound treats as one |
+| `FallbackRelayed` | Failed to authenticate and relayed to the inbound's fallback, or REALITY's or ShadowTLS's handshake server |
+| `UserShutOut` | A user's credential that `user_limits` shuts out (quota, expiry, taken out of the inbound), relayed to a fallback or not |
+| `Evicted` | Closed as stalled under memory pressure (`inbound.memory_reserve`) |
+| `Closed` | Closed in its handshake as its inbound was removed or the instance stopped |
+| `IoError(kind)` | The connection failed otherwise |
+
+A connection refused before its handshake (admission, `admit_source`,
+`inbound.max_handshakes`) is not told: it has no `conn_id`. What happens
+once a handshake is `Ok` is the connection records' to tell.
+
+**Samples (Linux and Android).** While a connection carries data, it is
+sampled from its own reads and writes, with no timer: at most every
+`SamplePolicy::min_interval` (15 s by default), and only once the bytes the
+kernel counts as acknowledged and received moved `min_bytes` (256 KiB)
+since its previous sample. As it closes, a `SampleKind::Close` sample is
+taken if they moved `close_min_bytes` (64 KiB): a connection's `Close`
+sample, if any, is its last. An `InboundTcpSample` carries the kernel's
+`TCP_INFO`: the round-trip times, the congestion window and what is in
+flight, and the counters (bytes, segments, retransmissions, the limited
+times) as deltas since the previous sample. A field the kernel is too old
+to fill is `None` (the minimum RTT and unsent bytes from Linux 4.6, the
+delivery rate from 4.9, the limited times from 4.10). Elsewhere
+`on_tcp_sample` is never called. `sample_policy` is read once each time
+the instance starts.
+
+The callbacks run on the connection's task, synchronously: they must return
+quickly and never block (hand the event to a channel of the host's).
+Calls for different connections come in no particular order, from any of
+the instance's threads. A panic in one is caught and logged and the
+connection goes on, except under `panic = "abort"` (see Panics).
+
 ## Dialling
 
 `dial_tcp` and `dial_udp` go through the outbound named, whatever the

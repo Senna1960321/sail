@@ -855,10 +855,10 @@ async fn hung_up(target: &mut TcpStream) -> io::Error {
 }
 
 fn not_ours(what: &str) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::PermissionDenied,
-        format!("reality: {}, relayed to the handshake server", what),
-    )
+    crate::app::inbound::observer::relayed(format!(
+        "reality: {}, relayed to the handshake server",
+        what
+    ))
 }
 
 #[async_trait]

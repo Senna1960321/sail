@@ -42,6 +42,10 @@ pub struct Growing {
     inner: TcpStream,
     #[cfg(any(target_os = "linux", target_os = "android"))]
     growth: Option<Growth>,
+    /// Samples it for the host's observer, when there is one: whether the
+    /// buffer grows or not.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    probe: Option<Box<crate::app::inbound::observer::probe::TcpProbe>>,
 }
 
 impl Growing {
@@ -56,11 +60,50 @@ impl Growing {
             #[cfg(any(target_os = "linux", target_os = "android"))]
             growth: (base > 0 && max > base)
                 .then(|| Growth::new(base, max, crate::runtime::transfer_budget::global())),
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            probe: None,
         }
+    }
+
+    /// Sampled by `probe` as it reads, writes and closes.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(crate) fn with_probe(
+        mut self,
+        probe: Option<Box<crate::app::inbound::observer::probe::TcpProbe>>,
+    ) -> Self {
+        self.probe = probe;
+        self
     }
 
     pub fn get_ref(&self) -> &TcpStream {
         &self.inner
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn moved(&mut self, n: usize) {
+        if let Some(probe) = &mut self.probe {
+            probe.moved(&self.inner, n);
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn wrote(&mut self, cx: &mut Context<'_>, written: &Poll<io::Result<usize>>) {
+        if let Some(growth) = &mut self.growth {
+            growth.wrote(&self.inner, cx, written.is_pending());
+        }
+        if let Poll::Ready(Ok(n)) = written {
+            self.moved(*n);
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+impl Drop for Growing {
+    fn drop(&mut self) {
+        // Before the descriptor closes with `inner`.
+        if let Some(mut probe) = self.probe.take() {
+            probe.closing(&self.inner);
+        }
     }
 }
 
@@ -237,37 +280,13 @@ fn window_limited(stream: &TcpStream, size: usize) -> bool {
     }
 }
 
-/// The start of Linux's `struct tcp_info`, to `tcpi_notsent_bytes` (Linux
-/// 4.6): libc's Android one ends before it.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-#[repr(C)]
-#[derive(Default)]
-struct TcpInfo {
-    bytes: [u8; 8],
-    words: [u32; 24],
-    rates: [u64; 4],
-    segs: [u32; 2],
-    notsent_bytes: u32,
-}
-
 /// The bytes `stream` has queued and not yet sent; none on a kernel too old
-/// to say.
+/// to say (before 4.6).
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn unsent(stream: &TcpStream) -> Option<usize> {
-    use std::os::unix::io::AsRawFd;
-    let mut info = TcpInfo::default();
-    let mut len = std::mem::size_of::<TcpInfo>() as libc::socklen_t;
-    let ret = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::IPPROTO_TCP,
-            libc::TCP_INFO,
-            &mut info as *mut _ as *mut libc::c_void,
-            &mut len,
-        )
-    };
-    let end = std::mem::offset_of!(TcpInfo, notsent_bytes) + std::mem::size_of::<u32>();
-    (ret == 0 && len as usize >= end).then_some(info.notsent_bytes as usize)
+    super::tcp_info::read(stream)?
+        .notsent_bytes
+        .map(|bytes| bytes as usize)
 }
 
 impl AsyncRead for Growing {
@@ -276,7 +295,15 @@ impl AsyncRead for Growing {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_read(cx, buf)
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let before = buf.filled().len();
+        let read = Pin::new(&mut self.inner).poll_read(cx, buf);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Poll::Ready(Ok(())) = read {
+            let n = buf.filled().len() - before;
+            self.moved(n);
+        }
+        read
     }
 }
 
@@ -289,9 +316,7 @@ impl AsyncWrite for Growing {
         let me = self.get_mut();
         let written = Pin::new(&mut me.inner).poll_write(cx, buf);
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        if let Some(growth) = &mut me.growth {
-            growth.wrote(&me.inner, cx, written.is_pending());
-        }
+        me.wrote(cx, &written);
         written
     }
 
@@ -303,9 +328,7 @@ impl AsyncWrite for Growing {
         let me = self.get_mut();
         let written = Pin::new(&mut me.inner).poll_write_vectored(cx, bufs);
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        if let Some(growth) = &mut me.growth {
-            growth.wrote(&me.inner, cx, written.is_pending());
-        }
+        me.wrote(cx, &written);
         written
     }
 

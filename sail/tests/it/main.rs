@@ -37,6 +37,7 @@ mod test_embed;
 mod test_embed_admit;
 mod test_embed_rule_set;
 mod test_embed_sessions;
+mod test_embed_tcp_observer;
 mod test_examples;
 mod test_fakeip;
 mod test_fallback;

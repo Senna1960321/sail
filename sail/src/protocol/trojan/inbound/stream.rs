@@ -187,21 +187,22 @@ impl InboundStreamHandler for Handler {
                 .unwrap_or(Ok(false))?,
             None => reading.await?,
         };
-        let user = match complete {
-            true => self
-                .keys
-                .get(&auth[..KEY_LEN])
-                .filter(|user| !crate::user::shut_out(user))
-                .ok_or("unknown password"),
-            false => Err("not a Trojan request"),
+        let (user, shut_out) = match complete {
+            true => match self.keys.get(&auth[..KEY_LEN]) {
+                Some(user) if crate::user::shut_out(user) => (Err("unknown password"), true),
+                Some(user) => (Ok(user), false),
+                None => (Err("unknown password"), false),
+            },
+            false => (Err("not a Trojan request"), false),
         };
         let user = match user {
             Ok(user) => user,
             Err(why) => {
-                return Err(match &self.fallback {
+                let e = match &self.fallback {
                     Some(fallback) => fallback.relay(&sess, stream, auth[..read].to_vec(), why),
                     None => io::Error::new(io::ErrorKind::PermissionDenied, why),
-                })
+                };
+                return Err(crate::app::inbound::observer::shut_out_if(shut_out, e));
             }
         };
         sess.user = user.clone();

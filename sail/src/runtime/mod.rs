@@ -81,6 +81,9 @@ pub struct Host {
     pub kinds: crate::embed::kinds::HostKinds,
     /// The embedding host's own admission checks, run after sail's.
     pub admission_hooks: Option<crate::app::inbound::admission::HostHooksRef>,
+    /// What the embedding host is told of the TCP connections inbounds
+    /// accept: their handshakes and `TCP_INFO` samples.
+    pub inbound_tcp_observer: Option<crate::app::inbound::observer::ObserverRef>,
     /// Whether this run belongs to an `embed::Instance`, whose log level is
     /// scoped to its own `InstanceLog` rather than the process subscriber.
     pub embedded: bool,
@@ -395,6 +398,7 @@ impl StartSettings {
                 events: None,
                 kinds: Default::default(),
                 admission_hooks: None,
+                inbound_tcp_observer: None,
                 embedded: false,
                 run_dir: match self.run_dir {
                     None => crate::platform::sweep::RunDir::Default,
