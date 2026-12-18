@@ -320,12 +320,15 @@ mod tests {
         let flipped = URL_SAFE_NO_PAD
             .encode([0u8; 32])
             .bytes()
-            .chain(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_".iter().copied())
+            .chain(
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+                    .iter()
+                    .copied(),
+            )
             .find(|c| {
                 let mut t = text.clone().into_bytes();
                 t[42] = *c;
-                *c != last
-                    && URL_SAFE_NO_PAD.decode(&t).is_ok_and(|b| b == bytes)
+                *c != last && URL_SAFE_NO_PAD.decode(&t).is_ok_and(|b| b == bytes)
             });
         if let Some(c) = flipped {
             loose.replace_range(42.., std::str::from_utf8(&[c]).unwrap());

@@ -804,8 +804,9 @@ fn test_sail_fallback_immediate_and_cross_session_replay_rejected() -> anyhow::R
                 .start(sail::embed::Config::Json(config.to_string()))
                 .await?;
 
-            let roots =
-                sail::transport::tls::roots::Roots::of(sail::config::model::CertificateStore::None)?;
+            let roots = sail::transport::tls::roots::Roots::of(
+                sail::config::model::CertificateStore::None,
+            )?;
             let tls_client = sail::transport::tls::TlsClient::new(
                 &[String::from("http/1.1")],
                 Some(&cert_pem),
@@ -923,13 +924,7 @@ fn test_sail_hot_reload_users_and_cert() -> anyhow::Result<()> {
             // Open live streams for alice and bob before replacement.
             let mut alice_live = timeout(
                 Duration::from_secs(5),
-                common::new_socks_stream(
-                    "127.0.0.1",
-                    alice1_socks,
-                    &session_to(echo),
-                    None,
-                    None,
-                ),
+                common::new_socks_stream("127.0.0.1", alice1_socks, &session_to(echo), None, None),
             )
             .await??;
             alice_live.write_all(b"hi").await?;
@@ -988,18 +983,16 @@ fn test_sail_hot_reload_users_and_cert() -> anyhow::Result<()> {
             );
 
             // Invalid replacement (duplicate key_id) fails atomically.
-            anyhow::ensure!(
-                instance
-                    .replace_inbound_users(
-                        "sail-in",
-                        vec![
-                            serde_json::json!({ "name": "a", "token": alice_tok2 }),
-                            serde_json::json!({ "name": "b", "token": alice_tok2 }),
-                        ],
-                    )
-                    .await
-                    .is_err()
-            );
+            anyhow::ensure!(instance
+                .replace_inbound_users(
+                    "sail-in",
+                    vec![
+                        serde_json::json!({ "name": "a", "token": alice_tok2 }),
+                        serde_json::json!({ "name": "b", "token": alice_tok2 }),
+                    ],
+                )
+                .await
+                .is_err());
             echo_stream(carol1_socks, echo, 4, 32).await?;
 
             // add_inbound_user + remove_inbound_user.
@@ -1043,8 +1036,9 @@ fn test_sail_hot_reload_users_and_cert() -> anyhow::Result<()> {
                     ],
                 )
                 .await?;
-            let roots =
-                sail::transport::tls::roots::Roots::of(sail::config::model::CertificateStore::None)?;
+            let roots = sail::transport::tls::roots::Roots::of(
+                sail::config::model::CertificateStore::None,
+            )?;
             let tls_v2 = sail::transport::tls::TlsClient::new(
                 &[String::from("http/1.1")],
                 Some(&cert2_pem),

@@ -733,7 +733,10 @@ impl Shared {
     /// to end for `e`, its reading of the peer's frames failing: what the
     /// peer broke, if it did. A connection that failed tells nothing.
     fn alert_on(&self, e: &io::Error) {
-        let alert = match e.get_ref().and_then(|inner| inner.downcast_ref::<Violation>()) {
+        let alert = match e
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<Violation>())
+        {
             Some(violation) => violation.alert,
             None if e.kind() == io::ErrorKind::InvalidData => Alert::Protocol,
             None => return,
@@ -1586,6 +1589,7 @@ impl Session {
 
     /// Takes `id` to be the next stream this end opens (tests).
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn skip_ids_to(&self, id: u32) {
         self.shared.lock().next_id = id;
     }

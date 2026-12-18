@@ -159,7 +159,16 @@ fn build(ctx: &InboundContext<'_>) -> Result<AnyInboundHandler> {
             )?,
             None => ctx.env.users.bind_named(user.name.as_deref()),
         };
-        if users.insert(id, UserEntry { token: Secret(token), user: bound }).is_some() {
+        if users
+            .insert(
+                id,
+                UserEntry {
+                    token: Secret(token),
+                    user: bound,
+                },
+            )
+            .is_some()
+        {
             return Err(anyhow!(
                 "[{}] inbound: users: two tokens share a key_id",
                 tag
@@ -234,9 +243,7 @@ impl InboundStreamHandler for ExporterStream {
         sess: ProxySession,
         stream: AnyStream,
     ) -> io::Result<AnyInboundTransport> {
-        sess.state
-            .get::<KeyingMaterial>()
-            .request(EXPORTER_LABEL);
+        sess.state.get::<KeyingMaterial>().request(EXPORTER_LABEL);
         self.0.stream()?.handle(sess, stream).await
     }
 }
@@ -850,7 +857,10 @@ mod tests {
             .await
             .unwrap()
             .unwrap_err();
-        assert!(muxcore::is_unprocessed(&err), "expected Unprocessed, got {err}");
+        assert!(
+            muxcore::is_unprocessed(&err),
+            "expected Unprocessed, got {err}"
+        );
     }
 
     #[tokio::test]
@@ -893,11 +903,7 @@ mod tests {
         assert_eq!(last.id(), u16::MAX as u32);
         // Session retired after handing out 0xFFFF.
         assert!(!client.is_reusable());
-        let err = client
-            .open()
-            .await
-            .err()
-            .expect("stream ids exhausted");
+        let err = client.open().await.err().expect("stream ids exhausted");
         assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
 
         // The last stream itself still works cleanly.

@@ -39,7 +39,9 @@ impl KeyingMaterial {
     /// What was exported for `label`, once the handshake is done.
     pub fn get(&self, label: &str) -> Option<[u8; KEYING_MATERIAL_LEN]> {
         let held = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        held.as_ref().filter(|e| e.label == label).and_then(|e| e.value)
+        held.as_ref()
+            .filter(|e| e.label == label)
+            .and_then(|e| e.value)
     }
 
     /// Sets what was exported for `label` without TLS (tests).

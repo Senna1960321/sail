@@ -173,8 +173,7 @@ impl Client {
             .iter()
             .find(|p| {
                 p.session.is_reusable()
-                    && p.session.num_streams()
-                        < STREAMS_PER_SESSION.min(p.session.stream_limit())
+                    && p.session.num_streams() < STREAMS_PER_SESSION.min(p.session.stream_limit())
             })
             .map(|p| p.session.clone())
     }
@@ -199,9 +198,7 @@ impl Client {
         sess.destination = self.server.clone();
         sess.forget_sniffed();
         sess.state = ConnectionState::default();
-        sess.state
-            .get::<KeyingMaterial>()
-            .request(EXPORTER_LABEL);
+        sess.state.get::<KeyingMaterial>().request(EXPORTER_LABEL);
         let mut conn = self.connector.connect(&sess).await?;
         let exporter = sess
             .state

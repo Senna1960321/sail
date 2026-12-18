@@ -152,7 +152,10 @@ pub(crate) fn settings_frame(max_streams: u16, scheme: Option<&PaddingScheme>) -
     let mut body = BytesMut::new();
     put_entry(&mut body, SETTING_MAX_STREAMS, &max_streams.to_be_bytes());
     // A server refuses a longer scheme (`MAX_SCHEME_TEXT`).
-    if let Some(raw) = scheme.map(PaddingScheme::raw).filter(|r| r.len() <= MAX_SCHEME_TEXT) {
+    if let Some(raw) = scheme
+        .map(PaddingScheme::raw)
+        .filter(|r| r.len() <= MAX_SCHEME_TEXT)
+    {
         put_entry(&mut body, SETTING_SCHEME, raw);
     }
     put_entry(&mut body, SETTING_FEATURES, &0u32.to_be_bytes());
@@ -462,12 +465,7 @@ impl Decoder for SailDecoder {
                     4 + usize::from(u16::from_be_bytes([buf[2], buf[3]]))
                 }
                 FRAME_SETTINGS | FRAME_ALERT => return Ok(None),
-                kind => {
-                    return Err(protocol_error(format!(
-                        "sail: unknown frame type {}",
-                        kind
-                    )))
-                }
+                kind => return Err(protocol_error(format!("sail: unknown frame type {}", kind))),
             };
             if buf.len() < len {
                 return Ok(None);
@@ -496,7 +494,8 @@ impl Decoder for SailDecoder {
                     // The code says why, for the sender's logs; what the
                     // receiver does is the same whatever it is.
                     let _code = header.get_u8();
-                    self.framing.frame(&[Event::GoAwayAfter(last_id)], None, &[]);
+                    self.framing
+                        .frame(&[Event::GoAwayAfter(last_id)], None, &[]);
                 }
                 FRAME_ALERT => {
                     let code = header.get_u8();
@@ -656,7 +655,6 @@ pub(crate) fn digest(scheme: &PaddingScheme) -> [u8; 8] {
     let hash = Sha256::digest(scheme.raw());
     hash[..8].try_into().expect("8 of 32 bytes")
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -820,8 +818,7 @@ mod tests {
         assert!(decode_all(&mut *srv.decoder(true), &plain_settings()).is_err());
 
         let (codec, _) = client();
-        let e = decode_all(&mut *codec.decoder(false), &codec.ping(false, 1).unwrap())
-            .unwrap_err();
+        let e = decode_all(&mut *codec.decoder(false), &codec.ping(false, 1).unwrap()).unwrap_err();
         assert!(e.to_string().contains("not SETTINGS"), "{}", e);
         // An HTTP answer from a fallback web server is not SETTINGS.
         assert!(decode_all(&mut *codec.decoder(false), b"HTTP/1.1 400").is_err());
