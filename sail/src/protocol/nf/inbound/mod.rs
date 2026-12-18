@@ -52,17 +52,17 @@ impl NfDirection {
 
 #[derive(Debug)]
 enum NfFilteringFlag {
-    NfBlock,                   // Block the activity
-    NfFilter,                  // Filter the transmitted packets
-    NfIndicateConnectRequests, // Indicate outgoing connect requests to API
+    Block,                   // Block the activity
+    Filter,                  // Filter the transmitted packets
+    IndicateConnectRequests, // Indicate outgoing connect requests to API
 }
 
 impl NfFilteringFlag {
     fn value(&self) -> u32 {
         match self {
-            Self::NfBlock => 1,
-            Self::NfFilter => 2,
-            Self::NfIndicateConnectRequests => 16,
+            Self::Block => 1,
+            Self::Filter => 2,
+            Self::IndicateConnectRequests => 16,
         }
     }
 }
@@ -323,7 +323,7 @@ unsafe extern "C" fn tcpConnectRequest(id: EndpointId, conn_info: *mut NfTcpConn
         if remote_addr.is_ipv6() {
             // Block IPv6.
             addr_of_mut!((*conn_info).filteringFlag)
-                .write_unaligned(NfFilteringFlag::NfBlock.value());
+                .write_unaligned(NfFilteringFlag::Block.value());
             return;
         }
 
@@ -951,7 +951,7 @@ unsafe fn init_nf(
     let rule = NfRule {
         protocol: IPPROTO_TCP,
         direction: NfDirection::Out.value(),
-        filteringFlag: NfFilteringFlag::NfIndicateConnectRequests.value(),
+        filteringFlag: NfFilteringFlag::IndicateConnectRequests.value(),
         ..Default::default()
     };
     // SAFETY: `rule` is a live `NfRule` for the call.
@@ -961,7 +961,7 @@ unsafe fn init_nf(
     }
 
     let rule = NfRule {
-        filteringFlag: NfFilteringFlag::NfFilter.value(),
+        filteringFlag: NfFilteringFlag::Filter.value(),
         ..Default::default()
     };
     // SAFETY: `rule` is a live `NfRule` for the call.
