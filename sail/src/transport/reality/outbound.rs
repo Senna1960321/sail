@@ -287,6 +287,7 @@ impl OutboundStreamHandler for Handler {
             .handshake()
             .await
             .map_err(|e| io::Error::other(format!("reality handshake failed: {}", e)))?;
+        crate::transport::tls::exporter::export_requested(&sess.state, stream.conn().ssl())?;
         Ok(Box::new(stream))
     }
 }

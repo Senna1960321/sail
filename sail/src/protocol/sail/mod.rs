@@ -1,14 +1,33 @@
 //! Sail/1: sail's own protocol (sail#60). Streams over one TLS connection,
-//! authenticated once by the session's prelude, with amux's frames
-//! (`codec`): windows, half-close, a stream reset alone. A connection that
-//! does not open with a valid prelude goes to the inbound's fallback, a web
-//! server, with the bytes read of it.
+//! authenticated once by the session's prelude, which is bound to that TLS
+//! session, with amux's frames and a few of its own (`codec`): windows,
+//! half-close, a stream reset alone, settings, going away, and alerts. A
+//! connection that does not open with a valid prelude goes to the
+//! inbound's fallback, a web server, with the bytes read of it.
 //!
 //! All integers are big-endian.
 //!
-//! - Prelude, client to server, once: `version u8 = 1 | token [32] |
-//!   digest [8] | pad_len u16 | pad`. `digest` names the padding scheme
-//!   the client holds; a server with another sends it a SCHEME frame.
+//! - Prelude, client to server, once: `version u8 = 1 | key_id [8] |
+//!   tag [16] | digest [8] | ext_len u16 | ext | pad_len u16 | pad`.
+//!   `key_id` is the first 8 bytes of `SHA-256("sail/1 key id" || token)`,
+//!   which a server looks the user up by. `tag` is the first 16 bytes of
+//!   `HMAC-SHA256(token, "sail/1 auth" || exporter)`, `exporter` the 32
+//!   bytes of keying material the TLS session exports for
+//!   `EXPORTER-sail/1 auth` with an empty context: a prelude captured from
+//!   one session cannot be replayed or relayed into another. `digest` names
+//!   the padding scheme the client holds; a server with another sends it
+//!   in its SETTINGS. `ext` is `key u8 | len u16 | value` entries, unknown
+//!   keys ignored; none are defined.
+//! - The server's first frame is SETTINGS (`codec`), which confirm to the
+//!   client that it authenticated. The client does not wait for them.
+//! - Fixed by the protocol: every stream's window starts at 256 KiB each
+//!   way (`muxcore::INITIAL_WINDOW`), and a sender past it is a
+//!   flow-control error. Stream ids are `u16`, the client's, from 1,
+//!   strictly increasing and never reused; 0 is reserved. A client whose
+//!   next id would pass `0xFFFF` opens its next streams on another
+//!   session, and a server takes a stream opened at or below the last as
+//!   a protocol error. Streams past the server's `max_streams` are refused
+//!   alone, with the status `Busy`.
 //! - A stream begins, client to server, with `network u8 (1 TCP, 2 UDP) |
 //!   atyp u8 (1 IPv4, 2 domain, 3 IPv6) | alen u8 (domain only) | addr |
 //!   port u16`, its data right after: the client does not wait. A UDP
@@ -43,8 +62,18 @@ mod parking_tests;
 
 /// The prelude's version.
 pub(crate) const VERSION: u8 = 1;
-/// The prelude before its padding: version, token, digest, pad_len.
-pub(crate) const PRELUDE_HEAD: usize = 1 + 32 + 8 + 2;
+/// The label of the TLS keying material a prelude's tag is bound to.
+pub(crate) const EXPORTER_LABEL: &str = "EXPORTER-sail/1 auth";
+/// A key id's length, and a tag's.
+pub(crate) const KEY_ID: usize = 8;
+pub(crate) const TAG: usize = 16;
+/// What of a prelude authenticates it: version, key id, tag.
+pub(crate) const PRELUDE_AUTH: usize = 1 + KEY_ID + TAG;
+/// The prelude before its extensions: the above, digest, ext_len.
+pub(crate) const PRELUDE_HEAD: usize = PRELUDE_AUTH + 8 + 2;
+
+const KEY_ID_CONTEXT: &[u8] = b"sail/1 key id";
+const TAG_CONTEXT: &[u8] = b"sail/1 auth";
 
 /// A stream's network.
 pub(crate) const NETWORK_TCP: u8 = 1;
@@ -124,13 +153,45 @@ pub(crate) fn token(text: &str) -> anyhow::Result<[u8; 32]> {
     Ok(bytes)
 }
 
-/// The prelude, its padding `pad` random bytes long.
-pub(crate) fn prelude(token: &[u8; 32], digest: &[u8; 8], pad: usize) -> Vec<u8> {
+/// The id a server looks the user of `token` up by.
+pub(crate) fn key_id(token: &[u8; 32]) -> [u8; KEY_ID] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(KEY_ID_CONTEXT);
+    hash.update(token);
+    hash.finalize()[..KEY_ID]
+        .try_into()
+        .expect("KEY_ID of 32 bytes")
+}
+
+/// The tag that proves `token` on the TLS session `exporter` is the
+/// keying material of.
+pub(crate) fn auth_tag(token: &[u8; 32], exporter: &[u8; 32]) -> [u8; TAG] {
+    use hmac::{Hmac, Mac};
+    let mut mac =
+        <Hmac<sha2::Sha256> as Mac>::new_from_slice(token).expect("HMAC takes any key size");
+    mac.update(TAG_CONTEXT);
+    mac.update(exporter);
+    mac.finalize().into_bytes()[..TAG]
+        .try_into()
+        .expect("TAG of 32 bytes")
+}
+
+/// The prelude for `token` on the TLS session whose keying material is
+/// `exporter`, its padding `pad` random bytes long and no extensions.
+pub(crate) fn prelude(
+    token: &[u8; 32],
+    exporter: &[u8; 32],
+    digest: &[u8; 8],
+    pad: usize,
+) -> Vec<u8> {
     let pad = pad.min(u16::MAX as usize);
-    let mut buf = Vec::with_capacity(PRELUDE_HEAD + pad);
+    let mut buf = Vec::with_capacity(PRELUDE_HEAD + 2 + pad);
     buf.push(VERSION);
-    buf.extend_from_slice(token);
+    buf.extend_from_slice(&key_id(token));
+    buf.extend_from_slice(&auth_tag(token, exporter));
     buf.extend_from_slice(digest);
+    buf.extend_from_slice(&0u16.to_be_bytes());
     buf.extend_from_slice(&(pad as u16).to_be_bytes());
     let mut padding = vec![0u8; pad];
     rand::Rng::fill(&mut rand::thread_rng(), &mut padding[..]);
@@ -138,21 +199,25 @@ pub(crate) fn prelude(token: &[u8; 32], digest: &[u8; 8], pad: usize) -> Vec<u8>
     buf
 }
 
-/// What the head of a prelude says: version, token, digest, pad_len.
+/// What the head of a prelude says.
 pub(crate) struct Head {
     pub version: u8,
-    pub token: [u8; 32],
+    pub key_id: [u8; KEY_ID],
+    pub tag: [u8; TAG],
     pub digest: [u8; 8],
-    pub pad: usize,
+    pub ext: usize,
 }
 
 impl Head {
     pub(crate) fn parse(head: &[u8; PRELUDE_HEAD]) -> Head {
         Head {
             version: head[0],
-            token: head[1..33].try_into().expect("32 bytes"),
-            digest: head[33..41].try_into().expect("8 bytes"),
-            pad: u16::from_be_bytes([head[41], head[42]]).into(),
+            key_id: head[1..9].try_into().expect("8 bytes"),
+            tag: head[9..PRELUDE_AUTH].try_into().expect("16 bytes"),
+            digest: head[PRELUDE_AUTH..PRELUDE_AUTH + 8]
+                .try_into()
+                .expect("8 bytes"),
+            ext: u16::from_be_bytes([head[PRELUDE_HEAD - 2], head[PRELUDE_HEAD - 1]]).into(),
         }
     }
 }
@@ -245,32 +310,66 @@ mod tests {
     #[test]
     fn a_token_is_canonical_base64url_and_errors_keep_it_out() {
         use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-        let text = URL_SAFE_NO_PAD.encode([0xa5; 32]);
-        assert_eq!(token(&text).unwrap(), [0xa5; 32]);
+        let bytes = random_token();
+        let text = URL_SAFE_NO_PAD.encode(bytes);
+        assert_eq!(token(&text).unwrap(), bytes);
         // The last character carries two unused bits: set, it is not
         // canonical.
         let mut loose = text.clone();
-        loose.replace_range(42.., "B");
+        let last = text.as_bytes()[42];
+        let flipped = URL_SAFE_NO_PAD
+            .encode([0u8; 32])
+            .bytes()
+            .chain(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_".iter().copied())
+            .find(|c| {
+                let mut t = text.clone().into_bytes();
+                t[42] = *c;
+                *c != last
+                    && URL_SAFE_NO_PAD.decode(&t).is_ok_and(|b| b == bytes)
+            });
+        if let Some(c) = flipped {
+            loose.replace_range(42.., std::str::from_utf8(&[c]).unwrap());
+        }
         for bad in [text.clone() + "=", "short".into(), "!".repeat(43), loose] {
+            if bad == text {
+                continue;
+            }
             let error = token(&bad).unwrap_err().to_string();
             assert!(!error.contains(&bad), "{}", error);
         }
     }
 
-    /// The prelude and stream headers, byte for byte.
+    fn random_token() -> [u8; 32] {
+        rand::random()
+    }
+
+    /// The prelude and stream headers, byte for byte: the key id and tag
+    /// as SHA-256 and HMAC-SHA256 make them, outside this module's code.
     #[test]
     fn literal_prelude_and_headers() {
-        let p = prelude(&[0x11; 32], &[0x22; 8], 3);
-        assert_eq!(p.len(), PRELUDE_HEAD + 3);
+        use hmac::{Hmac, Mac};
+        use sha2::{Digest, Sha256};
+        let token = random_token();
+        let exporter: [u8; 32] = rand::random();
+        let p = prelude(&token, &exporter, &[0x22; 8], 3);
+        assert_eq!(p.len(), PRELUDE_HEAD + 2 + 3);
         assert_eq!(p[0], 1);
-        assert_eq!(&p[1..33], [0x11; 32]);
-        assert_eq!(&p[33..41], [0x22; 8]);
-        assert_eq!(&p[41..43], [0, 3]);
+        let id = Sha256::digest([&b"sail/1 key id"[..], &token].concat());
+        assert_eq!(&p[1..9], &id[..8]);
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&token).unwrap();
+        mac.update(&[&b"sail/1 auth"[..], &exporter].concat());
+        assert_eq!(&p[9..25], &mac.finalize().into_bytes()[..16]);
+        assert_eq!(&p[25..33], [0x22; 8]);
+        // No extensions, then three bytes of padding.
+        assert_eq!(&p[33..37], [0, 0, 0, 3]);
         let head = Head::parse(p[..PRELUDE_HEAD].try_into().unwrap());
         assert_eq!(
-            (head.version, head.token, head.digest, head.pad),
-            (1, [0x11; 32], [0x22; 8], 3)
+            (head.version, head.key_id, head.tag, head.digest, head.ext),
+            (1, key_id(&token), auth_tag(&token, &exporter), [0x22; 8], 0)
         );
+        // Another TLS session, another tag; another token, another id.
+        assert_ne!(auth_tag(&token, &rand::random()), head.tag);
+        assert_ne!(key_id(&random_token()), head.key_id);
 
         let v4: SocksAddr = "127.0.0.1:443".parse::<SocketAddr>().unwrap().into();
         assert_eq!(stream_header(1, &v4).unwrap(), [1, 1, 127, 0, 0, 1, 1, 187]);

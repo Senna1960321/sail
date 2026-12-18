@@ -934,6 +934,7 @@ impl InboundStreamHandler for Handler {
             e = hung_up(&mut target) => return Err(e),
         }
         drop(target);
+        crate::transport::tls::exporter::export_requested(&sess.state, stream.conn().ssl())?;
         Ok(InboundTransport::Stream(Box::new(stream), sess))
     }
 }

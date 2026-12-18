@@ -30,15 +30,16 @@ use crate::adapter::registry::{OutboundContext, OutboundFactory, OutboundRegistr
 use crate::adapter::*;
 use crate::common::secret::Secret;
 use crate::protocol::anytls::session::PaddingCell;
-use crate::session::{Session, SocksAddr};
+use crate::session::{ConnectionState, Session, SocksAddr};
 use crate::transport::idle::{self, Idle};
 use crate::transport::layers::{Blocks, Connector};
 use crate::transport::muxcore::{self, Tuning};
+use crate::transport::tls::KeyingMaterial;
 use crate::transport::uot;
 
 use super::codec::{self, Role, Sail};
 use super::dials::Dials;
-use super::{prelude, stream_header, Status, NETWORK_TCP, NETWORK_UDP};
+use super::{prelude, stream_header, Status, EXPORTER_LABEL, NETWORK_TCP, NETWORK_UDP};
 
 /// The streams one session carries at once; a stream past them opens a new
 /// session. Measured in sail#60's third phase across 1, 8, 32 and 128: 8
@@ -170,7 +171,11 @@ impl Client {
         let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         sessions
             .iter()
-            .find(|p| p.session.is_reusable() && p.session.num_streams() < STREAMS_PER_SESSION)
+            .find(|p| {
+                p.session.is_reusable()
+                    && p.session.num_streams()
+                        < STREAMS_PER_SESSION.min(p.session.stream_limit())
+            })
             .map(|p| p.session.clone())
     }
 
@@ -193,7 +198,16 @@ impl Client {
         let mut sess = sess.clone();
         sess.destination = self.server.clone();
         sess.forget_sniffed();
+        sess.state = ConnectionState::default();
+        sess.state
+            .get::<KeyingMaterial>()
+            .request(EXPORTER_LABEL);
         let mut conn = self.connector.connect(&sess).await?;
+        let exporter = sess
+            .state
+            .get::<KeyingMaterial>()
+            .get(EXPORTER_LABEL)
+            .ok_or_else(|| io::Error::other("sail: missing TLS keying material"))?;
         let scheme = self
             .padding
             .read()
@@ -203,6 +217,7 @@ impl Client {
         // waits for the server.
         conn.write_all(&prelude(
             &self.token,
+            &exporter,
             &codec::digest(&scheme),
             scheme.auth_padding(),
         ))
@@ -248,16 +263,30 @@ impl Client {
             None => NETWORK_TCP,
         };
         let header = stream_header(network, &sess.destination)?;
-        let mut stream = if sess.new_conn_once {
-            self.dial(sess).await?.open().await?
+        let stream = if sess.new_conn_once {
+            let mut stream = self.dial(sess).await?.open().await?;
+            stream.write_all(&header).await?;
+            stream
         } else {
-            match self.session(sess).await?.open().await {
+            let first = match self.session(sess).await?.open().await {
+                Ok(mut stream) => match stream.write_all(&header).await {
+                    Ok(()) => Ok(stream),
+                    Err(e) if muxcore::is_unprocessed(&e) => Err(e),
+                    Err(e) => return Err(e),
+                },
+                Err(e) => Err(e),
+            };
+            match first {
                 Ok(stream) => stream,
-                // Gone since it was found or dialled: another.
-                Err(_) => self.session(sess).await?.open().await?,
+                // Gone since it was found or dialled, or the server sent
+                // GOAWAY before processing this stream: open on another.
+                Err(_) => {
+                    let mut stream = self.session(sess).await?.open().await?;
+                    stream.write_all(&header).await?;
+                    stream
+                }
             }
         };
-        stream.write_all(&header).await?;
         Ok(ClientStream {
             inner: stream,
             status: false,

@@ -45,7 +45,7 @@ fn runtime() -> tokio::runtime::Runtime {
 fn codec(server: bool) -> Arc<dyn Codec> {
     let scheme = Arc::new(super::codec::default_scheme());
     let role = if server {
-        Role::Server(scheme)
+        Role::server(scheme, false)
     } else {
         let cell: PaddingCell = Arc::new(RwLock::new(scheme));
         Role::Client(cell)

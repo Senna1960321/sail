@@ -27,13 +27,14 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use sail::session::{Session, SocksAddr};
 
-/// The 32 bytes 0x5a and 0x33, as tokens.
-const ALICE: &str = "WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo";
-const BOB: &str = "MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzM";
-/// A token no user has: 32 bytes of 0x11.
-const NOBODY: &str = "ERERERERERERERERERERERERERERERERERERERERERE";
+fn random_token() -> ([u8; 32], String) {
+    let bytes: [u8; 32] = rand::random();
+    let text = URL_SAFE_NO_PAD.encode(bytes);
+    (bytes, text)
+}
 
 struct Certs {
     cert: String,
@@ -167,15 +168,15 @@ fn socks_to_sail(socks_port: u16, server_port: u16, token: &str, certs: &Certs) 
 
 /// A server that lets only `alice` through: the user's name has to reach
 /// routing for anything to work.
-fn sail_server(port: u16, certs: &Certs) -> String {
+fn sail_server(port: u16, certs: &Certs, alice: &str, bob: &str) -> String {
     serde_json::json!({
         "inbounds": [{
             "type": "sail",
             "listen": "127.0.0.1",
             "listen_port": port,
             "users": [
-                { "name": "alice", "token": ALICE },
-                { "name": "bob", "token": BOB }
+                { "name": "alice", "token": alice },
+                { "name": "bob", "token": bob }
             ],
             "padding_scheme": ["stop=4", "0=10-20", "1=200-300", "2=100-200,c,300-400", "3=50-60"],
             "tls": {
@@ -225,17 +226,20 @@ async fn counting_server() -> anyhow::Result<SocketAddr> {
 #[test]
 fn test_sail_to_sail() -> anyhow::Result<()> {
     let certs = certs("sail")?;
+    let (_, alice) = random_token();
+    let (_, bob) = random_token();
+    let (_, nobody) = random_token();
     common::retry_port_clash(|| {
-        let [server, socks, nobody, bob, closed] = common::free_ports();
+        let [server, socks, nobody_port, bob_port, closed] = common::free_ports();
         let rt = runtime()?;
         let (forwarder, connections) = rt.block_on(counting_forwarder(server))?;
         let ids = common::run_sail_instances(
             &rt,
             vec![
-                sail_server(server, &certs),
-                socks_to_sail(socks, forwarder, ALICE, &certs),
-                socks_to_sail(nobody, server, NOBODY, &certs),
-                socks_to_sail(bob, server, BOB, &certs),
+                sail_server(server, &certs, &alice, &bob),
+                socks_to_sail(socks, forwarder, &alice, &certs),
+                socks_to_sail(nobody_port, server, &nobody, &certs),
+                socks_to_sail(bob_port, server, &bob, &certs),
             ],
         )?;
         let result = rt.block_on(async {
@@ -286,7 +290,7 @@ fn test_sail_to_sail() -> anyhow::Result<()> {
             );
 
             // A token no user has, and a user the rules do not let through.
-            for port in [nobody, bob] {
+            for port in [nobody_port, bob_port] {
                 let result = echo_stream(port, echo, 1, 10).await;
                 anyhow::ensure!(result.is_err(), "port {}: expected a failure", port);
             }
@@ -318,6 +322,8 @@ fn test_sail_to_sail() -> anyhow::Result<()> {
 #[test]
 fn test_sail_cold_pool_shares_dials() -> anyhow::Result<()> {
     let certs = certs("sail-cold")?;
+    let (_, alice) = random_token();
+    let (_, bob) = random_token();
     common::retry_port_clash(|| {
         let [server, six, twenty] = common::free_ports();
         let rt = runtime()?;
@@ -326,9 +332,9 @@ fn test_sail_cold_pool_shares_dials() -> anyhow::Result<()> {
         let ids = common::run_sail_instances(
             &rt,
             vec![
-                sail_server(server, &certs),
-                socks_to_sail(six, to6, ALICE, &certs),
-                socks_to_sail(twenty, to20, ALICE, &certs),
+                sail_server(server, &certs, &alice, &bob),
+                socks_to_sail(six, to6, &alice, &certs),
+                socks_to_sail(twenty, to20, &alice, &certs),
             ],
         )?;
         let result = rt.block_on(async {
@@ -495,12 +501,17 @@ async fn tapping_forwarder(target: u16) -> anyhow::Result<(u16, Arc<TlsRecordTap
     Ok((port, tap))
 }
 
-fn sail_server_with_scheme(port: u16, certs: &Certs, scheme: Option<&[&str]>) -> String {
+fn sail_server_with_scheme(
+    port: u16,
+    certs: &Certs,
+    alice: &str,
+    scheme: Option<&[&str]>,
+) -> String {
     let mut inbound = serde_json::json!({
         "type": "sail",
         "listen": "127.0.0.1",
         "listen_port": port,
-        "users": [{ "name": "alice", "token": ALICE }],
+        "users": [{ "name": "alice", "token": alice }],
         "tls": {
             "enabled": true,
             "certificate_path": certs.cert,
@@ -529,6 +540,7 @@ fn sail_server_with_scheme(port: u16, certs: &Certs, scheme: Option<&[&str]>) ->
 #[test]
 fn test_sail_phase4_padding_and_warm_idle_burst() -> anyhow::Result<()> {
     let certs = certs("sail-pad")?;
+    let (_, alice) = random_token();
     common::retry_port_clash(|| {
         let [default_srv, zero_srv, default_socks, zero_socks] = common::free_ports();
         let rt = runtime()?;
@@ -537,10 +549,10 @@ fn test_sail_phase4_padding_and_warm_idle_burst() -> anyhow::Result<()> {
         let ids = common::run_sail_instances(
             &rt,
             vec![
-                sail_server_with_scheme(default_srv, &certs, None),
-                sail_server_with_scheme(zero_srv, &certs, Some(&["stop=0"])),
-                socks_to_sail(default_socks, default_fwd, ALICE, &certs),
-                socks_to_sail(zero_socks, zero_fwd, ALICE, &certs),
+                sail_server_with_scheme(default_srv, &certs, &alice, None),
+                sail_server_with_scheme(zero_srv, &certs, &alice, Some(&["stop=0"])),
+                socks_to_sail(default_socks, default_fwd, &alice, &certs),
+                socks_to_sail(zero_socks, zero_fwd, &alice, &certs),
             ],
         )?;
         let result = rt.block_on(async {
@@ -550,8 +562,8 @@ fn test_sail_phase4_padding_and_warm_idle_burst() -> anyhow::Result<()> {
 
             // (a) Fresh sessions with the built-in default scheme: the
             // client's second `0x17` record (after TLS 1.3 Finished = 53 B)
-            // carries the 43 B prelude head + 16..=96 B pad + 17 B AEAD =
-            // 76..=156 B, varying across sessions instead of fixed 90 B.
+            // carries the 37 B prelude (35 B head + 2 B pad_len) + 16..=96 B
+            // pad + 17 B AEAD = 70..=150 B, varying across sessions.
             let mut prelude_records = BTreeSet::new();
             for i in 0..10u8 {
                 echo_stream(default_socks, echo, i, 64).await?;
@@ -575,8 +587,8 @@ fn test_sail_phase4_padding_and_warm_idle_burst() -> anyhow::Result<()> {
                     );
                     let prelude_rec = recs[1];
                     anyhow::ensure!(
-                        (76..=156).contains(&prelude_rec),
-                        "conn {idx}: prelude outer record {prelude_rec} not in 76..=156"
+                        (70..=150).contains(&prelude_rec),
+                        "conn {idx}: prelude outer record {prelude_rec} not in 70..=150"
                     );
                     prelude_records.insert(prelude_rec);
                 }
@@ -714,6 +726,345 @@ fn test_sail_phase4_padding_and_warm_idle_burst() -> anyhow::Result<()> {
             anyhow::Ok(())
         });
         common::shutdown_instances(&rt, ids);
+        result
+    })
+}
+
+/// Builds a valid Wire v1 prelude for `token` bound to `exporter`.
+fn build_prelude(token: &[u8; 32], exporter: &[u8; 32]) -> Vec<u8> {
+    use hmac::{Hmac, Mac};
+    use sha2::{Digest, Sha256};
+
+    let mut key_id_hash = Sha256::new();
+    key_id_hash.update(b"sail/1 key id");
+    key_id_hash.update(token);
+    let key_id = &key_id_hash.finalize()[..8];
+
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(token).unwrap();
+    mac.update(b"sail/1 auth");
+    mac.update(exporter);
+    let tag = &mac.finalize().into_bytes()[..16];
+
+    let mut buf = Vec::with_capacity(37);
+    buf.push(1); // VERSION
+    buf.extend_from_slice(key_id);
+    buf.extend_from_slice(tag);
+    buf.extend_from_slice(&[0u8; 8]); // digest
+    buf.extend_from_slice(&0u16.to_be_bytes()); // ext_len
+    buf.extend_from_slice(&0u16.to_be_bytes()); // pad_len
+    buf
+}
+
+#[test]
+fn test_sail_fallback_immediate_and_cross_session_replay_rejected() -> anyhow::Result<()> {
+    let certs = certs("sail-fb")?;
+    let (alice_bytes, alice_text) = random_token();
+    let cert_pem = std::fs::read_to_string(&certs.cert)?;
+    common::retry_port_clash(|| {
+        let server_port = common::free_port();
+        let rt = runtime()?;
+        let result = rt.block_on(async {
+            let fb_listener = TcpListener::bind("127.0.0.1:0").await?;
+            let fb_port = fb_listener.local_addr()?.port();
+            let fb_task = tokio::spawn(async move {
+                while let Ok((mut conn, _)) = fb_listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 64];
+                        if let Ok(n) = conn.read(&mut buf).await {
+                            if n > 0 {
+                                let _ = conn.write_all(b"HTTP/1.1 200 FALLBACK\r\n\r\n").await;
+                            }
+                        }
+                    });
+                }
+            });
+
+            let config = serde_json::json!({
+                "inbounds": [{
+                    "type": "sail",
+                    "tag": "sail-fb",
+                    "listen": "127.0.0.1",
+                    "listen_port": server_port,
+                    "users": [{ "name": "alice", "token": alice_text }],
+                    "fallback": { "server": "127.0.0.1", "server_port": fb_port },
+                    "tls": {
+                        "enabled": true,
+                        "certificate_path": certs.cert,
+                        "key_path": certs.key,
+                        "alpn": ["http/1.1"]
+                    }
+                }],
+                "outbounds": [{ "type": "direct" }]
+            });
+            let instance = sail::embed::Instance::new(
+                sail::embed::Options::new()
+                    .runtime(sail::embed::Runtime::Host(tokio::runtime::Handle::current())),
+            )?;
+            instance
+                .start(sail::embed::Config::Json(config.to_string()))
+                .await?;
+
+            let roots =
+                sail::transport::tls::roots::Roots::of(sail::config::model::CertificateStore::None)?;
+            let tls_client = sail::transport::tls::TlsClient::new(
+                &[String::from("http/1.1")],
+                Some(&cert_pem),
+                false,
+                None,
+                &roots,
+            )?;
+
+            // (1) First byte != 0x01 goes to fallback immediately without waiting
+            // for PRELUDE_HEAD or HEADER_TIMEOUT.
+            let tcp = TcpStream::connect(("127.0.0.1", server_port)).await?;
+            let mut tls_a = tls_client.connect("localhost", tcp, None, None).await?;
+            let exporter_a =
+                sail::transport::tls::exporter::export(tls_a.conn().ssl(), "EXPORTER-sail/1 auth")?;
+            let start = Instant::now();
+            tls_a.write_all(b"GET / HTTP/1.1\r\n\r\n").await?;
+            let mut reply = [0u8; 25];
+            timeout(Duration::from_secs(2), tls_a.read_exact(&mut reply)).await??;
+            anyhow::ensure!(
+                &reply == b"HTTP/1.1 200 FALLBACK\r\n\r\n",
+                "unexpected fallback reply: {:?}",
+                String::from_utf8_lossy(&reply)
+            );
+            anyhow::ensure!(
+                start.elapsed() < Duration::from_millis(500),
+                "non-v1 fallback took {:?}",
+                start.elapsed()
+            );
+
+            // (2) Replay a valid prelude bound to session A into a fresh TLS
+            // session B: the tag does not match session B's exporter, so it
+            // must go to fallback instead of authenticating.
+            let replayed_prelude = build_prelude(&alice_bytes, &exporter_a);
+            let tcp_b = TcpStream::connect(("127.0.0.1", server_port)).await?;
+            let mut tls_b = tls_client.connect("localhost", tcp_b, None, None).await?;
+            tls_b.write_all(&replayed_prelude).await?;
+            let mut reply_b = [0u8; 25];
+            timeout(Duration::from_secs(2), tls_b.read_exact(&mut reply_b)).await??;
+            anyhow::ensure!(
+                &reply_b == b"HTTP/1.1 200 FALLBACK\r\n\r\n",
+                "replayed prelude did not fall back: {:?}",
+                String::from_utf8_lossy(&reply_b)
+            );
+
+            fb_task.abort();
+            instance.stop().await?;
+            anyhow::Ok(())
+        });
+        result
+    })
+}
+
+#[test]
+fn test_sail_hot_reload_users_and_cert() -> anyhow::Result<()> {
+    let certs_v1 = certs("sail-reload-v1")?;
+    let (_, alice_tok1) = random_token();
+    let (_, bob_tok1) = random_token();
+    let (_, alice_tok2) = random_token();
+    let (_, carol_tok1) = random_token();
+    common::retry_port_clash(|| {
+        let [server_port, alice1_socks, bob1_socks, alice2_socks, carol1_socks] =
+            common::free_ports();
+        let rt = runtime()?;
+        // Spin up SOCKS -> Sail clients outside `rt.block_on` (since
+        // `run_sail_instances` uses `rt.block_on` internally).
+        let client_ids = common::run_sail_instances(
+            &rt,
+            vec![
+                socks_to_sail(alice1_socks, server_port, &alice_tok1, &certs_v1),
+                socks_to_sail(bob1_socks, server_port, &bob_tok1, &certs_v1),
+                socks_to_sail(alice2_socks, server_port, &alice_tok2, &certs_v1),
+                socks_to_sail(carol1_socks, server_port, &carol_tok1, &certs_v1),
+            ],
+        )?;
+        let result = rt.block_on(async {
+            let (echo, echo_server) = common::run_tcp_echo_server("127.0.0.1:0").await?;
+            let echo_server = tokio::spawn(echo_server);
+
+            let server_cfg = serde_json::json!({
+                "inbounds": [{
+                    "type": "sail",
+                    "tag": "sail-in",
+                    "listen": "127.0.0.1",
+                    "listen_port": server_port,
+                    "users": [
+                        { "name": "alice", "token": alice_tok1 },
+                        { "name": "bob", "token": bob_tok1 }
+                    ],
+                    "tls": {
+                        "enabled": true,
+                        "certificate_path": certs_v1.cert,
+                        "key_path": certs_v1.key,
+                        "alpn": ["http/1.1"]
+                    }
+                }],
+                "outbounds": [{ "type": "direct" }]
+            });
+            let instance = sail::embed::Instance::new(
+                sail::embed::Options::new()
+                    .runtime(sail::embed::Runtime::Host(tokio::runtime::Handle::current())),
+            )?;
+            instance
+                .start(sail::embed::Config::Json(server_cfg.to_string()))
+                .await?;
+
+            // Sail inbound must advertise reloadable = true.
+            let inbounds = instance.inbounds()?;
+            anyhow::ensure!(
+                inbounds.len() == 1 && inbounds[0].tag == "sail-in" && inbounds[0].reloadable,
+                "sail inbound should be reloadable: {inbounds:?}"
+            );
+
+            tokio::time::sleep(Duration::from_millis(150)).await;
+
+            // Open live streams for alice and bob before replacement.
+            let mut alice_live = timeout(
+                Duration::from_secs(5),
+                common::new_socks_stream(
+                    "127.0.0.1",
+                    alice1_socks,
+                    &session_to(echo),
+                    None,
+                    None,
+                ),
+            )
+            .await??;
+            alice_live.write_all(b"hi").await?;
+            let mut b = [0u8; 2];
+            alice_live.read_exact(&mut b).await?;
+            anyhow::ensure!(&b == b"hi");
+
+            let mut bob_live = timeout(
+                Duration::from_secs(5),
+                common::new_socks_stream("127.0.0.1", bob1_socks, &session_to(echo), None, None),
+            )
+            .await??;
+            bob_live.write_all(b"hi").await?;
+            bob_live.read_exact(&mut b).await?;
+            anyhow::ensure!(&b == b"hi");
+
+            // Atomically replace users: rotate alice's token, remove bob, add carol.
+            instance
+                .replace_inbound_users(
+                    "sail-in",
+                    vec![
+                        serde_json::json!({ "name": "alice", "token": alice_tok2 }),
+                        serde_json::json!({ "name": "carol", "token": carol_tok1 }),
+                    ],
+                )
+                .await?;
+
+            // Removed user bob's live stream is closed and new connections fail.
+            let bob_closed = timeout(Duration::from_secs(3), async {
+                let mut tmp = [0u8; 8];
+                match bob_live.read(&mut tmp).await {
+                    Ok(0) | Err(_) => true,
+                    Ok(_) => false,
+                }
+            })
+            .await
+            .unwrap_or(false);
+            anyhow::ensure!(bob_closed, "removed user bob's live stream did not close");
+            anyhow::ensure!(
+                echo_stream(bob1_socks, echo, 1, 16).await.is_err(),
+                "removed user bob should not reconnect"
+            );
+
+            // Retained user alice's existing stream stays alive.
+            alice_live.write_all(b"stay").await?;
+            let mut stay = [0u8; 4];
+            timeout(Duration::from_secs(3), alice_live.read_exact(&mut stay)).await??;
+            anyhow::ensure!(&stay == b"stay");
+
+            // New token for alice and newly added carol work without rebinding.
+            echo_stream(alice2_socks, echo, 2, 64).await?;
+            echo_stream(carol1_socks, echo, 3, 64).await?;
+            anyhow::ensure!(
+                instance.inbound_users("sail-in")?
+                    == Some(vec!["alice".to_string(), "carol".to_string()])
+            );
+
+            // Invalid replacement (duplicate key_id) fails atomically.
+            anyhow::ensure!(
+                instance
+                    .replace_inbound_users(
+                        "sail-in",
+                        vec![
+                            serde_json::json!({ "name": "a", "token": alice_tok2 }),
+                            serde_json::json!({ "name": "b", "token": alice_tok2 }),
+                        ],
+                    )
+                    .await
+                    .is_err()
+            );
+            echo_stream(carol1_socks, echo, 4, 32).await?;
+
+            // add_inbound_user + remove_inbound_user.
+            let (_, dave_tok) = random_token();
+            instance
+                .add_inbound_user(
+                    "sail-in",
+                    serde_json::json!({ "name": "dave", "token": dave_tok }),
+                )
+                .await?;
+            anyhow::ensure!(
+                instance.inbound_users("sail-in")?
+                    == Some(vec![
+                        "alice".to_string(),
+                        "carol".to_string(),
+                        "dave".to_string()
+                    ])
+            );
+            instance.remove_inbound_user("sail-in", "dave").await?;
+            anyhow::ensure!(
+                instance.inbound_users("sail-in")?
+                    == Some(vec!["alice".to_string(), "carol".to_string()])
+            );
+
+            // Live cert swap: overwrite cert/key files on disk with a fresh
+            // certificate and trigger resource rebuild; new TLS handshakes must
+            // validate against the new certificate while the port stays bound.
+            let rcgen::CertifiedKey {
+                cert: cert2,
+                key_pair: key2,
+            } = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
+            let cert2_pem = cert2.pem();
+            std::fs::write(&certs_v1.cert, &cert2_pem)?;
+            std::fs::write(&certs_v1.key, key2.serialize_pem())?;
+            instance
+                .replace_inbound_users(
+                    "sail-in",
+                    vec![
+                        serde_json::json!({ "name": "alice", "token": alice_tok2 }),
+                        serde_json::json!({ "name": "carol", "token": carol_tok1 }),
+                    ],
+                )
+                .await?;
+            let roots =
+                sail::transport::tls::roots::Roots::of(sail::config::model::CertificateStore::None)?;
+            let tls_v2 = sail::transport::tls::TlsClient::new(
+                &[String::from("http/1.1")],
+                Some(&cert2_pem),
+                false,
+                None,
+                &roots,
+            )?;
+            let tcp = TcpStream::connect(("127.0.0.1", server_port)).await?;
+            let _connected = timeout(
+                Duration::from_secs(3),
+                tls_v2.connect("localhost", tcp, None, None),
+            )
+            .await??;
+
+            drop(alice_live);
+            echo_server.abort();
+            instance.stop().await?;
+            anyhow::Ok(())
+        });
+        common::shutdown_instances(&rt, client_ids);
         result
     })
 }

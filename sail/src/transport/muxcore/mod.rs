@@ -82,6 +82,81 @@ pub mod yamux;
 
 pub use session::{Session, Stream, MAX_STREAMS, MAX_UNACKED};
 
+/// Why a session is closed, or why streams past a point are not taken,
+/// as a protocol that says so tells its peer (Sail/1's ALERT and GOAWAY).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Alert {
+    Normal = 0,
+    Protocol = 1,
+    FlowControl = 2,
+    StreamLimit = 3,
+    ShuttingDown = 4,
+    Internal = 5,
+}
+
+impl Alert {
+    /// What a code a peer sent means.
+    pub fn describe(code: u8) -> &'static str {
+        match code {
+            0 => "normal",
+            1 => "protocol error",
+            2 => "flow-control error",
+            3 => "stream limit",
+            4 => "shutting down",
+            5 => "internal error",
+            _ => "unknown reason",
+        }
+    }
+}
+
+/// The peer broke its protocol: carried in an `io::Error`, so that a
+/// session whose protocol tells its peer why it closes says which
+/// (`Codec::alert`).
+#[derive(Debug)]
+pub struct Violation {
+    pub alert: Alert,
+    pub why: String,
+}
+
+impl std::fmt::Display for Violation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
+impl std::error::Error for Violation {}
+
+/// An error for the peer's violation `alert`, saying `why`.
+pub fn violation(alert: Alert, why: impl Into<String>) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        Violation {
+            alert,
+            why: why.into(),
+        },
+    )
+}
+
+/// A stream the peer never processed, as its GOAWAY says: what was sent
+/// on it may be sent again, on another session.
+#[derive(Debug)]
+pub struct Unprocessed(pub String);
+
+impl std::fmt::Display for Unprocessed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unprocessed {}
+
+/// Whether `e` is a stream's that the peer never processed.
+pub fn is_unprocessed(e: &io::Error) -> bool {
+    e.get_ref()
+        .is_some_and(|inner| inner.downcast_ref::<Unprocessed>().is_some())
+}
+
 /// The window every stream starts with, where there are windows.
 pub const INITIAL_WINDOW: u32 = 256 << 10;
 
@@ -217,6 +292,13 @@ pub enum Event {
     Pong(u32),
     /// The peer takes no more streams.
     GoAway,
+    /// The peer takes no stream above this id: those this end opened
+    /// above it, it never processed.
+    GoAwayAfter(u32),
+    /// The peer's settings, whose arrival confirms that it authenticated
+    /// this end (Sail/1's SETTINGS): the most streams it takes at once, if
+    /// it says.
+    Settings { max_streams: Option<u32> },
     /// The peer failed to open a stream this end opened, and says why.
     Refused(u32, String),
     /// A frame the protocol answers with, sent ahead of stream data.
@@ -267,6 +349,37 @@ pub trait Codec: Send + Sync + 'static {
     /// A ping, or its answer, if the protocol has them.
     fn ping(&self, _ack: bool, _opaque: u32) -> Option<Bytes> {
         None
+    }
+    /// What this end sends first, ahead of anything else, if the protocol
+    /// has it.
+    fn preface(&self) -> Option<Bytes> {
+        None
+    }
+    /// Tells the peer why the session is about to be closed, if the
+    /// protocol can.
+    fn alert(&self, _alert: Alert, _text: &str) -> Option<Bytes> {
+        None
+    }
+    /// Tells the peer that no stream above `last_id` is taken, if the
+    /// protocol can.
+    fn go_away(&self, _last_id: u32, _alert: Alert) -> Option<Bytes> {
+        None
+    }
+    /// The most streams a server takes from its peer at once.
+    fn max_streams(&self) -> usize {
+        MAX_STREAMS
+    }
+    /// Whether the protocol holds the peer to its stream ids increasing,
+    /// a stream opened at or below the last one being a violation, and to
+    /// sending nothing on a stream after its FIN, which resets the stream.
+    fn strict_streams(&self) -> bool {
+        false
+    }
+    /// Whether a client's session is known to be authenticated only once
+    /// the peer's settings come (`Event::Settings`): one that ends before
+    /// says so.
+    fn confirms(&self) -> bool {
+        false
     }
 
     /// Reads frames, for a server or a client.

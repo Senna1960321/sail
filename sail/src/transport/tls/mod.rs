@@ -5,6 +5,7 @@ pub mod client_auth;
 mod conn;
 #[cfg(any(feature = "outbound-tls", feature = "quic"))]
 pub(crate) mod ech;
+pub mod exporter;
 pub mod fingerprint;
 #[cfg(test)]
 pub(crate) mod hello;
@@ -105,6 +106,7 @@ fn configure_context<T>(
 pub use client::TlsClient;
 pub use client_auth::{ClientAuth, ClientAuthFields, ClientAuthMode};
 pub use conn::BoringConnection;
+pub use exporter::KeyingMaterial;
 pub use fingerprint::Fingerprint;
 pub use options::{CertificatePins, ClientOptions, Pins, PublicKeyPins, TlsVersionRange};
 

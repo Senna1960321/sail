@@ -1,19 +1,33 @@
-//! Sail/1's frames: amux's (`transport::amux`), all big-endian, with two
-//! more, carried by the stream core (`transport::muxcore`):
+//! Sail/1's frames, all big-endian, carried by the stream core
+//! (`transport::muxcore`).
+//!
+//! A frame's first byte is its type. `0x00`-`0x3F` are core frames, and
+//! one of them this end does not know ends the session as a protocol
+//! error; `0x40`-`0x7F` are extension frames, each `type | len u16 |
+//! body`, skipped by a reader that does not know them; `0x80`-`0xFF` are
+//! reserved, and end the session.
 //!
 //! - `0x00 SYN | id u16`: the client opens a stream.
 //! - `0x01 DATA | id u16 | len u16 | data`: at most `MAX_DATA` bytes, so
 //!   that a frame and its header fill one TLS record.
-//! - `0x02 FIN | id u16`: no more data this way; the other goes on.
+//! - `0x02 FIN | id u16`: no more data this way; the other goes on. DATA
+//!   after it, the same way, resets the stream.
 //! - `0x03 WINDOW | id u16 | delta u32`.
 //! - `0x04 RST | id u16`: the stream is abandoned both ways.
 //! - `0x05 PING | ack u8 | opaque u32`.
 //! - `0x06 PAD | len u16 | bytes`: padding, skipped by the reader.
-//! - `0x07 SCHEME | len u16 | text`: the server's padding scheme, sent
-//!   only to a client whose prelude named another; it pads its next
-//!   sessions with it.
-//!
-//! Any other type ends the session: only PAD is ignored.
+//! - `0x07 SETTINGS | len u16 | entries`: the server's, exactly once, its
+//!   first frame after the prelude, padded as its first write. Entries are
+//!   `key u8 | len u16 | value`, unknown keys ignored: `0x01 max_streams
+//!   u16`, the most streams it takes at once; `0x02 scheme`, its padding
+//!   scheme's text, only to a client whose prelude named another, which
+//!   pads its next sessions with it; `0x03 features u32`, none defined,
+//!   all zero. Its arrival confirms to the client that it authenticated.
+//! - `0x08 GOAWAY | last_id u16 | code u8`: the sender takes no stream
+//!   above `last_id`; the client opens its streams past it on another
+//!   session, and those it has go on.
+//! - `0x09 ALERT | code u8 | len u16 | text`: why the sender is about to
+//!   close the session (`muxcore::Alert`).
 
 use std::io;
 use std::sync::Arc;
@@ -22,7 +36,11 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 use crate::protocol::anytls::padding::{PaddingScheme, Size};
 use crate::protocol::anytls::session::PaddingCell;
-use crate::transport::muxcore::{Closing, Codec, Decoder, Event, Flow, Framing, Shaper};
+use crate::transport::muxcore::{
+    violation, Alert, Closing, Codec, Decoder, Event, Flow, Framing, Shaper,
+};
+
+use super::Status;
 
 pub(crate) const FRAME_SYN: u8 = 0x00;
 pub(crate) const FRAME_DATA: u8 = 0x01;
@@ -31,7 +49,28 @@ pub(crate) const FRAME_WINDOW: u8 = 0x03;
 pub(crate) const FRAME_RST: u8 = 0x04;
 pub(crate) const FRAME_PING: u8 = 0x05;
 pub(crate) const FRAME_PAD: u8 = 0x06;
-pub(crate) const FRAME_SCHEME: u8 = 0x07;
+pub(crate) const FRAME_SETTINGS: u8 = 0x07;
+pub(crate) const FRAME_GOAWAY: u8 = 0x08;
+pub(crate) const FRAME_ALERT: u8 = 0x09;
+/// The last core frame type; extension frames run from the next to
+/// `LAST_EXTENSION`, and the types after are reserved.
+const LAST_CORE: u8 = 0x3f;
+const LAST_EXTENSION: u8 = 0x7f;
+
+/// SETTINGS' keys.
+pub(crate) const SETTING_MAX_STREAMS: u8 = 0x01;
+pub(crate) const SETTING_SCHEME: u8 = 0x02;
+pub(crate) const SETTING_FEATURES: u8 = 0x03;
+
+/// The most streams a server takes from a client at once, which its
+/// SETTINGS say.
+pub(crate) const MAX_STREAMS: u16 = 1024;
+
+/// The longest padding scheme a server takes: well past any useful one,
+/// and short of what SETTINGS carry with their other entries.
+pub(crate) const MAX_SCHEME_TEXT: usize = 16 << 10;
+/// The most of an ALERT's text sent, and shown of one received.
+const MAX_ALERT_TEXT: usize = 256;
 
 /// The header of a DATA frame.
 pub(crate) const DATA_HEADER: usize = 5;
@@ -101,23 +140,76 @@ pub(crate) fn pad_frame(len: usize) -> BytesMut {
     buf
 }
 
-/// The SCHEME frame carrying `scheme`'s text.
-pub(crate) fn scheme_frame(scheme: &PaddingScheme) -> BytesMut {
-    let raw = scheme.raw();
-    let mut buf = BytesMut::with_capacity(3 + raw.len());
-    buf.put_u8(FRAME_SCHEME);
-    buf.put_u16(raw.len() as u16);
-    buf.put_slice(raw);
-    buf
+fn put_entry(buf: &mut BytesMut, key: u8, value: &[u8]) {
+    buf.put_u8(key);
+    buf.put_u16(value.len() as u16);
+    buf.put_slice(value);
+}
+
+/// The SETTINGS frame of a server taking `max_streams` at once, carrying
+/// `scheme`'s text where given.
+pub(crate) fn settings_frame(max_streams: u16, scheme: Option<&PaddingScheme>) -> Bytes {
+    let mut body = BytesMut::new();
+    put_entry(&mut body, SETTING_MAX_STREAMS, &max_streams.to_be_bytes());
+    // A server refuses a longer scheme (`MAX_SCHEME_TEXT`).
+    if let Some(raw) = scheme.map(PaddingScheme::raw).filter(|r| r.len() <= MAX_SCHEME_TEXT) {
+        put_entry(&mut body, SETTING_SCHEME, raw);
+    }
+    put_entry(&mut body, SETTING_FEATURES, &0u32.to_be_bytes());
+    let mut buf = BytesMut::with_capacity(3 + body.len());
+    buf.put_u8(FRAME_SETTINGS);
+    buf.put_u16(body.len() as u16);
+    buf.put_slice(&body);
+    buf.freeze()
+}
+
+/// The GOAWAY frame taking no stream above `last_id`.
+pub(crate) fn go_away_frame(last_id: u32, alert: Alert) -> Bytes {
+    let mut buf = BytesMut::with_capacity(4);
+    buf.put_u8(FRAME_GOAWAY);
+    buf.put_u16(last_id.min(u16::MAX.into()) as u16);
+    buf.put_u8(alert as u8);
+    buf.freeze()
+}
+
+/// The ALERT frame saying `alert`, and `text` as far as `MAX_ALERT_TEXT`
+/// bytes of it go, cut where a character begins.
+pub(crate) fn alert_frame(alert: Alert, text: &str) -> Bytes {
+    let mut end = text.len().min(MAX_ALERT_TEXT);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let text = &text.as_bytes()[..end];
+    let mut buf = BytesMut::with_capacity(4 + text.len());
+    buf.put_u8(FRAME_ALERT);
+    buf.put_u8(alert as u8);
+    buf.put_u16(text.len() as u16);
+    buf.put_slice(text);
+    buf.freeze()
 }
 
 /// Which end a session is, and the scheme it pads with.
 #[derive(Clone)]
 pub(crate) enum Role {
-    /// A client: the scheme shared by its sessions, which a SCHEME frame
-    /// replaces.
+    /// A client: the scheme shared by its sessions, which SETTINGS
+    /// replace.
     Client(PaddingCell),
-    Server(Arc<PaddingScheme>),
+    /// A server: its scheme, and whether its SETTINGS carry it, the
+    /// client's prelude having named another.
+    Server {
+        scheme: Arc<PaddingScheme>,
+        send_scheme: bool,
+    },
+}
+
+impl Role {
+    /// A server padding with `scheme`.
+    pub(crate) fn server(scheme: Arc<PaddingScheme>, send_scheme: bool) -> Self {
+        Role::Server {
+            scheme,
+            send_scheme,
+        }
+    }
 }
 
 /// Sail/1's frames, for the core.
@@ -161,8 +253,13 @@ impl Codec for Sail {
         buf.freeze()
     }
 
+    /// The status `Busy`, then the reset: the client's stream fails alone,
+    /// saying why.
     fn refuse(&self, id: u32) -> Bytes {
-        Bytes::copy_from_slice(&short(FRAME_RST, id))
+        let mut buf = BytesMut::with_capacity(DATA_HEADER + 1 + 3);
+        put_data(&mut buf, id, &[Status::Busy as u8]);
+        buf.put_slice(&short(FRAME_RST, id));
+        buf.freeze()
     }
 
     fn data(&self, id: u32, bytes: &[u8]) -> Bytes {
@@ -192,26 +289,60 @@ impl Codec for Sail {
         Some(buf.freeze())
     }
 
+    fn preface(&self) -> Option<Bytes> {
+        match &self.role {
+            Role::Client(_) => None,
+            Role::Server {
+                scheme,
+                send_scheme,
+            } => Some(settings_frame(
+                MAX_STREAMS,
+                send_scheme.then_some(scheme.as_ref()),
+            )),
+        }
+    }
+
+    fn alert(&self, alert: Alert, text: &str) -> Option<Bytes> {
+        Some(alert_frame(alert, text))
+    }
+
+    fn go_away(&self, last_id: u32, alert: Alert) -> Option<Bytes> {
+        Some(go_away_frame(last_id, alert))
+    }
+
+    fn max_streams(&self) -> usize {
+        MAX_STREAMS.into()
+    }
+
+    fn strict_streams(&self) -> bool {
+        true
+    }
+
+    fn confirms(&self) -> bool {
+        matches!(self.role, Role::Client(_))
+    }
+
     fn decoder(&self, _server: bool) -> Box<dyn Decoder> {
         Box::new(SailDecoder {
             framing: Framing::default(),
-            scheme: match &self.role {
+            client: match &self.role {
                 Role::Client(cell) => Some(cell.clone()),
-                Role::Server(_) => None,
+                Role::Server { .. } => None,
             },
-            scheme_text: None,
+            settled: false,
         })
     }
 
     fn shaper(&self) -> Option<Box<dyn Shaper>> {
         let initial_done = match &self.role {
             Role::Client(cell) => initial_done_at(cell.read().ok()?.as_ref(), 1),
-            Role::Server(scheme) => initial_done_at(scheme, 1),
+            Role::Server { scheme, .. } => initial_done_at(scheme, 1),
         };
         Some(Box::new(Padder {
             role: self.role.clone(),
             // The prelude was the client's write 0, and the server's own
-            // first write is its 1 as well: the two pad alike.
+            // first write, its SETTINGS, is its 1 as well: the two pad
+            // alike.
             next_pkt: 1,
             initial_done,
             warm_left: 0,
@@ -221,53 +352,127 @@ impl Codec for Sail {
 
 struct SailDecoder {
     framing: Framing,
-    /// A client's: where a SCHEME frame's scheme goes.
-    scheme: Option<PaddingCell>,
-    /// A SCHEME frame's text, while it is read.
-    scheme_text: Option<(BytesMut, usize)>,
+    /// A client's: where SETTINGS' scheme goes. `None` on a server.
+    client: Option<PaddingCell>,
+    /// A client's: SETTINGS, which come first and once, have come.
+    settled: bool,
 }
 
-fn invalid(what: String) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, what)
+fn protocol_error(why: String) -> io::Error {
+    violation(Alert::Protocol, why)
+}
+
+/// What an ALERT's text says, for logs: valid UTF-8, no control
+/// characters, no longer than `MAX_ALERT_TEXT`.
+fn shown(text: &[u8]) -> String {
+    String::from_utf8_lossy(&text[..text.len().min(MAX_ALERT_TEXT)])
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+impl SailDecoder {
+    /// A client's reading of the server's SETTINGS `body`.
+    fn settings(&mut self, mut body: Bytes) -> io::Result<Event> {
+        let Some(cell) = &self.client else {
+            return Err(protocol_error("sail: SETTINGS from a client".into()));
+        };
+        if self.settled {
+            return Err(protocol_error("sail: a second SETTINGS".into()));
+        }
+        self.settled = true;
+        let mut max_streams = None;
+        while body.has_remaining() {
+            if body.remaining() < 3 {
+                return Err(protocol_error("sail: a SETTINGS entry cut short".into()));
+            }
+            let key = body.get_u8();
+            let len = usize::from(body.get_u16());
+            if body.remaining() < len {
+                return Err(protocol_error("sail: a SETTINGS entry cut short".into()));
+            }
+            let value = body.split_to(len);
+            match key {
+                SETTING_MAX_STREAMS => {
+                    let value: [u8; 2] = value[..].try_into().map_err(|_| {
+                        protocol_error(format!("sail: max_streams of {} bytes", len))
+                    })?;
+                    max_streams = Some(u32::from(u16::from_be_bytes(value)));
+                }
+                // A scheme that does not read, or asks too much, is not
+                // taken: the client keeps the one it has.
+                SETTING_SCHEME => {
+                    if let Some(scheme) = PaddingScheme::parse(&value) {
+                        if let Ok(mut held) = cell.write() {
+                            *held = Arc::new(scheme);
+                        }
+                    }
+                }
+                SETTING_FEATURES if len != 4 => {
+                    return Err(protocol_error(format!("sail: features of {} bytes", len)));
+                }
+                _ => {}
+            }
+        }
+        Ok(Event::Settings { max_streams })
+    }
 }
 
 impl Decoder for SailDecoder {
     fn decode(&mut self, buf: &mut BytesMut) -> io::Result<Option<Event>> {
         loop {
-            if let Some((text, left)) = &mut self.scheme_text {
-                let n = (*left).min(buf.len());
-                text.extend_from_slice(&buf.split_to(n));
-                *left -= n;
-                if *left > 0 {
-                    return Ok(None);
-                }
-                let (text, _) = self.scheme_text.take().expect("a scheme being read");
-                // A scheme that does not read, or asks too much, is not
-                // taken: the client keeps the one it has.
-                if let (Some(cell), Some(scheme)) = (&self.scheme, PaddingScheme::parse(&text)) {
-                    if let Ok(mut held) = cell.write() {
-                        *held = Arc::new(scheme);
-                    }
-                }
-                continue;
-            }
             if let Some(next) = self.framing.next(buf) {
                 return Ok(next);
             }
             let Some(&kind) = buf.first() else {
                 return Ok(None);
             };
+            if self.client.is_some() && !self.settled && kind != FRAME_SETTINGS {
+                return Err(protocol_error(format!(
+                    "sail: the server's first frame is of type {}, not SETTINGS",
+                    kind
+                )));
+            }
+            if kind > LAST_EXTENSION {
+                return Err(protocol_error(format!(
+                    "sail: reserved frame type {}",
+                    kind
+                )));
+            }
+            if kind > LAST_CORE {
+                if buf.len() < 3 {
+                    return Ok(None);
+                }
+                let len = usize::from(u16::from_be_bytes([buf[1], buf[2]]));
+                buf.advance(3);
+                self.framing.skip(len);
+                continue;
+            }
             let len = match kind {
-                FRAME_SYN | FRAME_FIN | FRAME_RST | FRAME_PAD | FRAME_SCHEME => 3,
+                FRAME_SYN | FRAME_FIN | FRAME_RST | FRAME_PAD => 3,
                 FRAME_DATA => DATA_HEADER,
                 FRAME_WINDOW => 7,
                 FRAME_PING => 6,
-                kind => return Err(invalid(format!("sail: unknown frame type {}", kind))),
+                FRAME_GOAWAY => 4,
+                // Read whole, body and all.
+                FRAME_SETTINGS if buf.len() >= 3 => {
+                    3 + usize::from(u16::from_be_bytes([buf[1], buf[2]]))
+                }
+                FRAME_ALERT if buf.len() >= 4 => {
+                    4 + usize::from(u16::from_be_bytes([buf[2], buf[3]]))
+                }
+                FRAME_SETTINGS | FRAME_ALERT => return Ok(None),
+                kind => {
+                    return Err(protocol_error(format!(
+                        "sail: unknown frame type {}",
+                        kind
+                    )))
+                }
             };
             if buf.len() < len {
                 return Ok(None);
             }
-            let mut header = buf.split_to(len);
+            let mut header = buf.split_to(len).freeze();
             header.advance(1);
             match kind {
                 FRAME_PING => {
@@ -281,13 +486,28 @@ impl Decoder for SailDecoder {
                     self.framing.frame(&[event], None, &[]);
                 }
                 FRAME_PAD => self.framing.skip(usize::from(header.get_u16())),
-                FRAME_SCHEME => {
-                    // Only a server sends one.
-                    if self.scheme.is_none() {
-                        return Err(invalid("sail: a SCHEME frame from a client".into()));
-                    }
-                    let left = usize::from(header.get_u16());
-                    self.scheme_text = Some((BytesMut::with_capacity(left), left));
+                FRAME_SETTINGS => {
+                    header.advance(2);
+                    let event = self.settings(header)?;
+                    self.framing.frame(&[event], None, &[]);
+                }
+                FRAME_GOAWAY => {
+                    let last_id = u32::from(header.get_u16());
+                    // The code says why, for the sender's logs; what the
+                    // receiver does is the same whatever it is.
+                    let _code = header.get_u8();
+                    self.framing.frame(&[Event::GoAwayAfter(last_id)], None, &[]);
+                }
+                FRAME_ALERT => {
+                    let code = header.get_u8();
+                    header.advance(2);
+                    let why = format!(
+                        "sail: the peer closed the session: {} ({}): {}",
+                        Alert::describe(code),
+                        code,
+                        shown(&header)
+                    );
+                    self.framing.frame(&[Event::Close(why)], None, &[]);
                 }
                 _ => {
                     let id = u32::from(header.get_u16());
@@ -296,7 +516,10 @@ impl Decoder for SailDecoder {
                         FRAME_DATA => {
                             let len = usize::from(header.get_u16());
                             if len > MAX_DATA {
-                                return Err(invalid(format!("sail: a DATA frame of {}", len)));
+                                return Err(protocol_error(format!(
+                                    "sail: a DATA frame of {}",
+                                    len
+                                )));
                             }
                             self.framing.frame(&[], Some((id, len)), &[]);
                         }
@@ -327,7 +550,7 @@ impl Padder {
     fn scheme(&self) -> Option<Arc<PaddingScheme>> {
         match &self.role {
             Role::Client(cell) => cell.read().ok().map(|s| s.clone()),
-            Role::Server(scheme) => Some(scheme.clone()),
+            Role::Server { scheme, .. } => Some(scheme.clone()),
         }
     }
 }
@@ -434,6 +657,7 @@ pub(crate) fn digest(scheme: &PaddingScheme) -> [u8; 8] {
     hash[..8].try_into().expect("8 of 32 bytes")
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -449,6 +673,12 @@ mod tests {
         )
     }
 
+    fn server(send_scheme: bool) -> Sail {
+        Sail {
+            role: Role::server(Arc::new(default_scheme()), send_scheme),
+        }
+    }
+
     fn decode_all(decoder: &mut dyn Decoder, bytes: &[u8]) -> io::Result<Vec<Event>> {
         let mut buf = BytesMut::from(bytes);
         let mut events = Vec::new();
@@ -457,6 +687,18 @@ mod tests {
         }
         assert!(buf.is_empty(), "left undecoded: {:?}", buf);
         Ok(events)
+    }
+
+    /// The alert a decoding failure carries.
+    fn alert_of(e: &io::Error) -> Option<Alert> {
+        e.get_ref()
+            .and_then(|i| i.downcast_ref::<crate::transport::muxcore::Violation>())
+            .map(|v| v.alert)
+    }
+
+    /// The SETTINGS a server without a scheme to send sends.
+    fn plain_settings() -> Bytes {
+        settings_frame(MAX_STREAMS, None)
     }
 
     /// A full DATA frame and its header are one TLS record, exactly.
@@ -474,7 +716,7 @@ mod tests {
 
     /// The frames, byte for byte.
     #[test]
-    fn frames_are_amuxs_with_pad_and_scheme() {
+    fn literal_frames() {
         let (codec, _) = client();
         assert_eq!(
             &codec.open(3, b"hi")[..],
@@ -490,19 +732,63 @@ mod tests {
         let pad = pad_frame(10);
         assert_eq!(pad.len(), 10);
         assert_eq!(&pad[..3], [6, 0, 7]);
+        // Status Busy, then the reset.
+        assert_eq!(&codec.refuse(3)[..], [1, 0, 3, 0, 1, 5, 4, 0, 3]);
+
+        // max_streams 1024, features 0.
+        assert_eq!(
+            &plain_settings()[..],
+            [7, 0, 12, 1, 0, 2, 0x04, 0x00, 3, 0, 4, 0, 0, 0, 0]
+        );
+        let scheme = PaddingScheme::parse_strict("stop=1\n0=1-2").unwrap();
+        let mut want = vec![7, 0, 27, 1, 0, 2, 0, 64, 2, 0, 12];
+        want.extend_from_slice(b"stop=1\n0=1-2");
+        want.extend_from_slice(&[3, 0, 4, 0, 0, 0, 0]);
+        assert_eq!(&settings_frame(64, Some(&scheme))[..], want);
+
+        assert_eq!(
+            &codec.go_away(0x1234, Alert::ShuttingDown).unwrap()[..],
+            [8, 0x12, 0x34, 4]
+        );
+        assert_eq!(
+            &codec.alert(Alert::FlowControl, "too much").unwrap()[..],
+            [9, 2, 0, 8, b't', b'o', b'o', b' ', b'm', b'u', b'c', b'h']
+        );
+        // Cut to its bound, where a character begins.
+        let long = "é".repeat(MAX_ALERT_TEXT);
+        let alert = alert_frame(Alert::Internal, &long);
+        assert_eq!(alert.len(), 4 + MAX_ALERT_TEXT);
+        assert!(std::str::from_utf8(&alert[4..]).is_ok());
     }
 
-    /// PAD is skipped, wherever it falls; frames around it come through.
+    /// A server's preface is its SETTINGS, with its scheme only where the
+    /// client holds another; a client has none.
     #[test]
-    fn pad_is_skipped() {
+    fn only_a_server_has_a_preface() {
+        let (codec, _) = client();
+        assert!(codec.preface().is_none());
+        assert_eq!(server(false).preface().unwrap(), plain_settings());
+        let with = server(true).preface().unwrap();
+        assert_eq!(with[0], FRAME_SETTINGS);
+        assert!(with
+            .windows(DEFAULT_SCHEME.len())
+            .any(|w| w == DEFAULT_SCHEME.as_bytes()));
+    }
+
+    /// PAD and extension frames are skipped, wherever they fall; frames
+    /// around them come through.
+    #[test]
+    fn pad_and_extensions_are_skipped() {
         let (codec, _) = client();
         let mut bytes = BytesMut::new();
         bytes.extend_from_slice(&codec.open(1, b""));
         bytes.extend_from_slice(&pad_frame(40));
+        bytes.extend_from_slice(&[0x40, 0, 3, 1, 2, 3]);
         bytes.extend_from_slice(&codec.data(1, b"abc"));
         bytes.extend_from_slice(&pad_frame(3));
+        bytes.extend_from_slice(&[0x7f, 0, 0]);
         bytes.extend_from_slice(&codec.fin(1));
-        let events = decode_all(&mut *codec.decoder(false), &bytes).unwrap();
+        let events = decode_all(&mut *server(false).decoder(true), &bytes).unwrap();
         assert_eq!(
             events,
             [
@@ -513,45 +799,103 @@ mod tests {
         );
     }
 
-    /// Unknown types, a DATA frame past the bound, and SCHEME from a client
-    /// end the session.
+    /// Unknown core types, reserved types, a DATA frame past the bound,
+    /// SETTINGS from a client, anything but SETTINGS first from a server,
+    /// and a second SETTINGS end the session as protocol errors.
     #[test]
     fn what_is_not_a_frame_fails_closed() {
-        let (codec, _) = client();
-        for kind in [8u8, 0x40, 0xff] {
-            assert!(decode_all(&mut *codec.decoder(false), &[kind, 0, 1]).is_err());
+        let srv = server(false);
+        for bad in [
+            &[0x0a, 0, 1][..],
+            &[0x3f, 0, 1],
+            &[0x80, 0, 0],
+            &[0xff, 0, 0],
+        ] {
+            let e = decode_all(&mut *srv.decoder(true), bad).unwrap_err();
+            assert_eq!(alert_of(&e), Some(Alert::Protocol), "{:?}", bad);
         }
         let mut too_long = vec![FRAME_DATA, 0, 1];
         too_long.extend_from_slice(&((MAX_DATA + 1) as u16).to_be_bytes());
-        assert!(decode_all(&mut *codec.decoder(false), &too_long).is_err());
-        let server = Sail {
-            role: Role::Server(Arc::new(default_scheme())),
-        };
-        let scheme = scheme_frame(&default_scheme());
-        assert!(decode_all(&mut *server.decoder(true), &scheme).is_err());
+        assert!(decode_all(&mut *srv.decoder(true), &too_long).is_err());
+        assert!(decode_all(&mut *srv.decoder(true), &plain_settings()).is_err());
+
+        let (codec, _) = client();
+        let e = decode_all(&mut *codec.decoder(false), &codec.ping(false, 1).unwrap())
+            .unwrap_err();
+        assert!(e.to_string().contains("not SETTINGS"), "{}", e);
+        // An HTTP answer from a fallback web server is not SETTINGS.
+        assert!(decode_all(&mut *codec.decoder(false), b"HTTP/1.1 400").is_err());
+        let mut twice = plain_settings().to_vec();
+        twice.extend_from_slice(&plain_settings());
+        assert!(decode_all(&mut *codec.decoder(false), &twice).is_err());
+        // Reserved types fail on a client as well, SETTINGS come.
+        let mut reserved = plain_settings().to_vec();
+        reserved.extend_from_slice(&[0x90, 0, 0]);
+        assert!(decode_all(&mut *codec.decoder(false), &reserved).is_err());
     }
 
-    /// A client takes the scheme a SCHEME frame carries, read in pieces;
-    /// one that does not parse leaves its own.
+    /// A client reads SETTINGS in pieces: its max_streams come out, and
+    /// it takes the scheme they carry; one that does not parse leaves its
+    /// own, unknown keys are ignored, and entries cut short fail.
     #[test]
-    fn a_client_takes_the_servers_scheme() {
+    fn a_client_reads_the_servers_settings() {
         let (codec, cell) = client();
         let new = PaddingScheme::parse_strict("stop=2\n0=30-30\n1=100-100").unwrap();
-        let frame = scheme_frame(&new);
+        let frame = settings_frame(64, Some(&new));
         let mut decoder = codec.decoder(false);
         let mut buf = BytesMut::new();
+        let mut events = Vec::new();
         for byte in frame.iter() {
             buf.put_u8(*byte);
-            assert_eq!(decoder.decode(&mut buf).unwrap(), None);
+            while let Some(event) = decoder.decode(&mut buf).unwrap() {
+                events.push(event);
+            }
         }
+        assert_eq!(
+            events,
+            [Event::Settings {
+                max_streams: Some(64)
+            }]
+        );
         assert_eq!(cell.read().unwrap().raw(), new.raw());
 
         let mut garbage = BytesMut::new();
-        garbage.put_u8(FRAME_SCHEME);
-        garbage.put_u16(5);
-        garbage.put_slice(b"nope!");
-        decode_all(&mut *codec.decoder(false), &garbage).unwrap();
+        garbage.put_u8(FRAME_SETTINGS);
+        garbage.put_u16(8 + 4);
+        put_entry(&mut garbage, SETTING_SCHEME, b"nope!");
+        put_entry(&mut garbage, 0x7e, b"x");
+        assert_eq!(
+            decode_all(&mut *codec.decoder(false), &garbage).unwrap(),
+            [Event::Settings { max_streams: None }]
+        );
         assert_eq!(cell.read().unwrap().raw(), new.raw());
+
+        for bad in [
+            &[7u8, 0, 2, 1, 0][..],
+            &[7, 0, 5, 1, 0, 3, 0, 0],
+            &[7, 0, 4, 1, 0, 1, 9],
+            &[7, 0, 5, 3, 0, 2, 0, 0],
+        ] {
+            let e = decode_all(&mut *codec.decoder(false), bad).unwrap_err();
+            assert_eq!(alert_of(&e), Some(Alert::Protocol), "{:?}", bad);
+        }
+    }
+
+    /// GOAWAY and ALERT read back as the session's events; an ALERT's
+    /// text is shown without its control characters.
+    #[test]
+    fn go_away_and_alert_read_back() {
+        let (codec, _) = client();
+        let mut bytes = plain_settings().to_vec();
+        bytes.extend_from_slice(&go_away_frame(7, Alert::Normal));
+        bytes.extend_from_slice(&alert_frame(Alert::ShuttingDown, "bye\nnow"));
+        let events = decode_all(&mut *codec.decoder(false), &bytes).unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[1], Event::GoAwayAfter(7));
+        let Event::Close(why) = &events[2] else {
+            panic!("{:?}", events[2]);
+        };
+        assert!(why.contains("shutting down (4): bye now"), "{}", why);
     }
 
     /// A padded write comes out as the scheme's records, and decodes to
@@ -561,11 +905,12 @@ mod tests {
         let scheme =
             PaddingScheme::parse_strict("stop=3\n0=30-30\n1=200-200\n2=50-50,c,60-60").unwrap();
         let codec = Sail {
-            role: Role::Server(Arc::new(scheme)),
+            role: Role::server(Arc::new(scheme), false),
         };
         let mut shaper = codec.shaper().unwrap();
-        let first = BytesMut::from(&codec.data(1, b"hello")[..]);
-        let records = shaper.shape(first);
+        // Write 1, the server's SETTINGS, padded to 200.
+        let settings = BytesMut::from(&codec.preface().unwrap()[..]);
+        let records = shaper.shape(settings);
         assert_eq!(records.iter().map(|r| r.len()).collect::<Vec<_>>(), [200]);
         // Write 2: 50, a check (more is left), 60.
         let second = BytesMut::from(&codec.data(1, &[1; 70])[..]);
@@ -579,19 +924,26 @@ mod tests {
         assert_eq!(shaper.shape(third).len(), 1);
         assert!(!shaper.active());
 
+        // A client reads the padded SETTINGS, then stream data.
+        let (client, _) = client();
         let mut all = BytesMut::new();
-        all.extend_from_slice(&codec.open(1, b""));
         all.extend_from_slice(
             &pad(
-                BytesMut::from(&codec.data(1, b"hello")[..]),
+                BytesMut::from(&codec.preface().unwrap()[..]),
                 &[Size::Record(200)],
             )
             .concat(),
         );
-        let events = decode_all(&mut *codec.decoder(true), &all).unwrap();
+        all.extend_from_slice(&codec.data(1, b"hello"));
+        let events = decode_all(&mut *client.decoder(false), &all).unwrap();
         assert_eq!(
             events,
-            [Event::Open(1), Event::Data(1, Bytes::from_static(b"hello"))]
+            [
+                Event::Settings {
+                    max_streams: Some(MAX_STREAMS.into())
+                },
+                Event::Data(1, Bytes::from_static(b"hello"))
+            ]
         );
     }
 
@@ -629,7 +981,7 @@ mod tests {
     fn idle_warm_open_arms_three_writes_and_returns_to_unshaped() {
         let scheme = PaddingScheme::parse_strict("stop=3\n0=16-96\n1=180-180\n2=90-90").unwrap();
         let codec = Sail {
-            role: Role::Server(Arc::new(scheme)),
+            role: Role::server(Arc::new(scheme), false),
         };
         let mut shaper = codec.shaper().unwrap();
 
@@ -707,7 +1059,7 @@ mod tests {
             PaddingScheme::parse(b"stop=4").unwrap(),
         ] {
             let off = Sail {
-                role: Role::Server(Arc::new(disabled)),
+                role: Role::server(Arc::new(disabled), false),
             };
             let mut s = off.shaper().unwrap();
             assert!(!s.active());

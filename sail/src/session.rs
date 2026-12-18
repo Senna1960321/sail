@@ -309,6 +309,16 @@ impl ConnectionState {
             .downcast::<T>()
             .expect("the entry of a type holds that type")
     }
+
+    /// The connection's `T`, if a layer has made it.
+    pub fn find<T: std::any::Any + Send + Sync>(&self) -> Option<std::sync::Arc<T>> {
+        let map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&std::any::TypeId::of::<T>()).cloned().map(|entry| {
+            entry
+                .downcast::<T>()
+                .expect("the entry of a type holds that type")
+        })
+    }
 }
 
 /// What a host's own inbound kind tells its own outbound kind of a

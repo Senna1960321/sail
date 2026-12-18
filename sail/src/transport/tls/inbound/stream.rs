@@ -99,6 +99,7 @@ impl InboundStreamHandler for Handler {
         let vision = VisionState::of(&sess);
         let mut stream = TlsStream::new(BoringConnection::server(ssl)?, stream, Some(vision));
         stream.handshake().await?;
+        super::super::exporter::export_requested(&sess.state, stream.conn().ssl())?;
         // For the protocol above, whose fallback is chosen by it.
         sess.tls_alpn = stream
             .conn()

@@ -118,6 +118,7 @@ impl Handler {
                     format!("connect tls failed: {}", e),
                 )
             })?;
+        super::super::exporter::export_requested(&sess.state, tls_stream.conn().ssl())?;
         Ok(tls_stream)
     }
 

@@ -36,7 +36,7 @@ use tokio::time::{timeout, Instant};
 use tracing::{debug, trace};
 
 use super::stats::{self, Counters};
-use super::{Closing, Codec, Event, Flow, Tuning, INITIAL_WINDOW};
+use super::{Alert, Closing, Codec, Event, Flow, Tuning, Unprocessed, Violation, INITIAL_WINDOW};
 use crate::runtime::transfer_budget::{self, TransferBudget};
 
 /// Stream data queued for the connection: past this, streams with data
@@ -117,6 +117,9 @@ struct Slot {
     parked: u64,
     /// The peer failed to open the stream, and said why.
     refused: Option<String>,
+    /// Refused because the peer went away before it processed the stream
+    /// (`Event::GoAwayAfter`): what was sent on it may be sent again.
+    unprocessed: bool,
     /// Opened by this end, and not yet acknowledged by the peer, nor reset
     /// or refused (`State::unacked`).
     unacked: bool,
@@ -159,6 +162,7 @@ impl Slot {
             stalled: false,
             parked: 0,
             refused: None,
+            unprocessed: false,
             unacked: false,
             sent_past_fin: false,
             progress: now,
@@ -457,6 +461,12 @@ struct State {
     retired: bool,
     /// The id of the next stream this end opens.
     next_id: u32,
+    /// The highest id of a stream the peer opened.
+    last_peer_id: u32,
+    /// A client's: the peer's settings came (`Event::Settings`).
+    confirmed: bool,
+    /// The most streams the peer takes at once, as it said.
+    peer_max_streams: usize,
     /// Streams this end opened that the peer has not answered, where it
     /// acknowledges them: no more than `MAX_UNACKED`.
     unacked: usize,
@@ -660,6 +670,14 @@ impl Shared {
     fn fail(&self, reason: String) {
         let mut state = self.lock();
         if state.error.is_none() {
+            // What ended a client's session before the server confirmed
+            // that it authenticated is likely that it did not: a fallback
+            // web server answered, or nothing did.
+            let reason = if !self.server && self.codec.confirms() && !state.confirmed {
+                format!("authentication not confirmed ({})", reason)
+            } else {
+                reason
+            };
             debug!("{} session closed: {}", self.codec.name(), reason);
             state.error = Some(reason);
             self.counters.session_closed();
@@ -711,6 +729,25 @@ impl Shared {
         Ok(())
     }
 
+    /// Tells the peer, where the protocol can, why the session is about
+    /// to end for `e`, its reading of the peer's frames failing: what the
+    /// peer broke, if it did. A connection that failed tells nothing.
+    fn alert_on(&self, e: &io::Error) {
+        let alert = match e.get_ref().and_then(|inner| inner.downcast_ref::<Violation>()) {
+            Some(violation) => violation.alert,
+            None if e.kind() == io::ErrorKind::InvalidData => Alert::Protocol,
+            None => return,
+        };
+        let text = e.to_string();
+        if let Some(frame) = self.codec.alert(alert, &text) {
+            let mut state = self.lock();
+            if state.error.is_none() {
+                state.control.push(frame);
+                self.writer.notify_one();
+            }
+        }
+    }
+
     /// Waits until no inbox is full.
     async fn wait_for_room(&self) {
         loop {
@@ -732,13 +769,29 @@ impl Shared {
         let state = &mut *guard;
         match event {
             Event::Open(id) => {
-                if state.streams.contains_key(&id) {
+                if self.codec.strict_streams() {
+                    // Ids only increase: one at or below the last, a
+                    // stream open already among them, is not the peer's
+                    // to reuse.
+                    if id <= state.last_peer_id {
+                        return Err(super::violation(
+                            Alert::Protocol,
+                            format!(
+                                "{}: stream {} opened after stream {}",
+                                self.codec.name(),
+                                id,
+                                state.last_peer_id
+                            ),
+                        ));
+                    }
+                } else if state.streams.contains_key(&id) {
                     return Ok(());
                 }
+                state.last_peer_id = state.last_peer_id.max(id);
                 if !self.server
                     || state.retired
                     || state.accept.is_none()
-                    || state.streams.len() >= MAX_STREAMS
+                    || state.streams.len() >= self.codec.max_streams()
                 {
                     self.counters.refused();
                     return self.control(state, self.codec.refuse(id));
@@ -773,8 +826,8 @@ impl Shared {
                         .checked_add(delta)
                         .filter(|w| *w <= MAX_SEND_WINDOW)
                         .ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidData,
+                            super::violation(
+                                Alert::FlowControl,
                                 format!("{}: window overflows", self.codec.name()),
                             )
                         })?;
@@ -835,6 +888,44 @@ impl Shared {
                 }
             }
             Event::GoAway => state.going_away = true,
+            Event::GoAwayAfter(last_id) => {
+                state.going_away = true;
+                // A server's peer opens no streams of its own to give up.
+                if !self.server {
+                    let gone: Vec<u32> = state
+                        .streams
+                        .keys()
+                        .copied()
+                        .filter(|id| *id > last_id)
+                        .collect();
+                    for id in gone {
+                        state.clear_write_blocked(id);
+                        state.data.purge_peer_ended(id, self.closing);
+                        if let Some(slot) = state.streams.get_mut(&id) {
+                            slot.refused = Some(format!(
+                                "{}: the server went away before stream {}",
+                                self.codec.name(),
+                                id
+                            ));
+                            slot.unprocessed = true;
+                            if let Some(w) = slot.read_waker.take() {
+                                to_wake.push(w);
+                            }
+                            if let Some(w) = slot.write_waker.take() {
+                                to_wake.push(w);
+                            }
+                        }
+                        self.answer(state, id);
+                    }
+                    state.collect_woken_writers(self.codec.max_data(), &mut to_wake);
+                }
+            }
+            Event::Settings { max_streams } => {
+                state.confirmed = true;
+                if let Some(max) = max_streams {
+                    state.peer_max_streams = usize::try_from(max).unwrap_or(usize::MAX);
+                }
+            }
             Event::Refused(id, why) => {
                 state.clear_write_blocked(id);
                 state.data.purge_peer_ended(id, self.closing);
@@ -879,10 +970,28 @@ impl Shared {
             }
             return Ok(());
         };
+        // Data after the peer's FIN: the stream is reset, alone, and what
+        // else comes for it is dropped.
+        if slot.remote_fin && self.codec.strict_streams() {
+            if slot.reset {
+                return Ok(());
+            }
+            slot.reset = true;
+            slot.wake();
+            state.clear_write_blocked(id);
+            state.data.purge_peer_ended(id, self.closing);
+            debug!(
+                "{} {} stream {}: data after its FIN, reset",
+                self.codec.name(),
+                self.label,
+                id
+            );
+            return self.control(state, self.codec.reset(id));
+        }
         if self.flow == Flow::Window {
             if data.len() as u32 > slot.recv_window {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
+                return Err(super::violation(
+                    Alert::FlowControl,
                     format!("{}: stream {} sent past its window", self.codec.name(), id),
                 ));
             }
@@ -1180,6 +1289,9 @@ impl Session {
                 going_away: false,
                 retired: false,
                 next_id: codec.first_id(server),
+                last_peer_id: 0,
+                confirmed: false,
+                peer_max_streams: MAX_STREAMS,
                 unacked: 0,
                 received: 0,
                 full: 0,
@@ -1235,7 +1347,10 @@ impl Session {
                 let reason = tokio::select! {
                     result = read_loop(&shared, r) => match result {
                         Ok(()) => "connection closed".to_string(),
-                        Err(e) => e.to_string(),
+                        Err(e) => {
+                            shared.alert_on(&e);
+                            e.to_string()
+                        }
                     },
                     reason = &mut writer => {
                         shared.fail(reason);
@@ -1250,6 +1365,10 @@ impl Session {
             }
         });
         *shared.task.lock().unwrap_or_else(|e| e.into_inner()) = Some(task);
+        if let Some(preface) = shared.codec.preface() {
+            let mut state = shared.lock();
+            state.control.push(preface);
+        }
         shared.ping();
         (Session { shared }, accept_rx, driver.map(drop))
     }
@@ -1297,19 +1416,32 @@ impl Session {
         if state.unacked >= MAX_UNACKED {
             return Ok(None);
         }
-        if state.streams.len() >= MAX_STREAMS {
+        if state.streams.len() >= MAX_STREAMS.min(state.peer_max_streams) {
             return Err(io::Error::other(format!("{}: too many streams", name)));
         }
         let id = state.next_id;
-        state.next_id = id
+        if id > self.shared.codec.max_id() {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                format!("{}: stream ids exhausted", name),
+            ));
+        }
+        match id
             .checked_add(self.shared.codec.id_step())
             .filter(|id| *id <= self.shared.codec.max_id())
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    format!("{}: stream ids exhausted", name),
-                )
-            })?;
+        {
+            Some(next) => state.next_id = next,
+            // The last id: the session takes no new streams after this
+            // one, and ends with its last, as new streams go on another.
+            None => {
+                state.next_id = u32::MAX;
+                state.retired = true;
+                debug!(
+                    "{} {} session retired: its stream ids are used up",
+                    name, self.shared.label
+                );
+            }
+        }
         let mut slot = Slot::new(self.shared.flow);
         if self.shared.flow == Flow::Window {
             if first.len() > slot.send_window as usize {
@@ -1405,6 +1537,57 @@ impl Session {
     /// Ends the session and every stream on it, at once.
     pub fn close(&self) {
         self.shared.abort("closed");
+    }
+
+    /// Ends the session, telling the peer why where the protocol can: what
+    /// is queued is still written, for a while. Without a way to tell, as
+    /// `close`.
+    pub fn close_with(&self, alert: Alert) {
+        let Some(frame) = self.shared.codec.alert(alert, "") else {
+            return self.close();
+        };
+        {
+            let mut state = self.shared.lock();
+            if state.error.is_none() {
+                state.control.push(frame);
+            }
+        }
+        self.shared.fail("closed".to_string());
+    }
+
+    /// Takes no stream the peer opens from now on, telling it so where the
+    /// protocol can, with the last it opened: a client opens the streams
+    /// it sent past that on another session, and those it has go on. The
+    /// session ends once they are done.
+    pub fn go_away(&self, alert: Alert) {
+        {
+            let mut state = self.shared.lock();
+            if state.error.is_none() {
+                if let Some(frame) = self.shared.codec.go_away(state.last_peer_id, alert) {
+                    state.control.push(frame);
+                    self.shared.wake_writer();
+                }
+            }
+        }
+        self.retire();
+    }
+
+    /// Whether the peer's settings have come, confirming that it
+    /// authenticated this end (`Codec::confirms`).
+    pub fn confirmed(&self) -> bool {
+        self.shared.lock().confirmed
+    }
+
+    /// The most streams this end may have open on the session at once:
+    /// its own limit, or less where the peer said so.
+    pub fn stream_limit(&self) -> usize {
+        MAX_STREAMS.min(self.shared.lock().peer_max_streams)
+    }
+
+    /// Takes `id` to be the next stream this end opens (tests).
+    #[cfg(test)]
+    pub(crate) fn skip_ids_to(&self, id: u32) {
+        self.shared.lock().next_id = id;
     }
 
     /// What closes the session, as `close` does, without keeping it.
@@ -1741,6 +1924,18 @@ fn refused(why: &str) -> io::Error {
     io::Error::new(io::ErrorKind::ConnectionRefused, why.to_string())
 }
 
+/// A refused stream's error: one the peer never processed says so.
+fn refused_slot(slot: &Slot, why: &str) -> io::Error {
+    if slot.unprocessed {
+        io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            Unprocessed(why.to_string()),
+        )
+    } else {
+        refused(why)
+    }
+}
+
 fn stalled(shared: &Shared) -> io::Error {
     io::Error::new(
         io::ErrorKind::TimedOut,
@@ -1841,7 +2036,7 @@ impl AsyncRead for Stream {
             return Poll::Ready(Ok(()));
         }
         if let Some(why) = &slot.refused {
-            return Poll::Ready(Err(refused(why)));
+            return Poll::Ready(Err(refused_slot(slot, why)));
         }
         if slot.remote_fin || (shared.closing == Closing::Whole && slot.local_fin) {
             return Poll::Ready(Ok(()));
@@ -1879,8 +2074,9 @@ impl AsyncWrite for Stream {
             return Poll::Ready(Err(stalled(shared)));
         }
         if let Some(why) = slot.refused.clone() {
+            let error = refused_slot(slot, &why);
             state.clear_write_blocked(self.id);
-            return Poll::Ready(Err(refused(&why)));
+            return Poll::Ready(Err(error));
         }
         if slot.reset {
             state.clear_write_blocked(self.id);

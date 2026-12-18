@@ -174,7 +174,13 @@ pub fn sail(data: &[u8]) {
     if let Some(raw_head) = data.get(..PRELUDE_HEAD) {
         let head: &[u8; PRELUDE_HEAD] = raw_head.try_into().expect("PRELUDE_HEAD bytes");
         let parsed = Head::parse(head);
-        let _ = std::hint::black_box((parsed.version, parsed.token, parsed.digest, parsed.pad));
+        let _ = std::hint::black_box((
+            parsed.version,
+            parsed.key_id,
+            parsed.tag,
+            parsed.digest,
+            parsed.ext,
+        ));
     }
     let _ = std::hint::black_box(read_stream_header(&mut &data[..]).now_or_never());
     if let Some(&b) = data.first() {
@@ -183,7 +189,7 @@ pub fn sail(data: &[u8]) {
 
     let scheme = Arc::new(PaddingScheme::default());
     for role in [
-        Role::Server(scheme.clone()),
+        Role::server(scheme.clone(), false),
         Role::Client(Arc::new(RwLock::new(scheme))),
     ] {
         let codec = Sail { role };
