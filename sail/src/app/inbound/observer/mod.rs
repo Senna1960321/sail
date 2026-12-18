@@ -297,6 +297,9 @@ impl Drop for HandshakeReport {
 }
 
 /// Why a handshake error is not what its kind alone says.
+/// Some variants are only constructed when the inbound protocols that emit
+/// them are compiled in.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mark {
     Timeout,
@@ -335,6 +338,7 @@ pub(crate) fn handshake_timed_out() -> io::Error {
 
 /// A connection that failed to authenticate was relayed to `message`'s
 /// fallback: refused, as far as the inbound is concerned.
+#[allow(dead_code)]
 pub(crate) fn relayed(message: String) -> io::Error {
     marked(
         io::ErrorKind::PermissionDenied,
@@ -345,11 +349,13 @@ pub(crate) fn relayed(message: String) -> io::Error {
 
 /// `e`, the refusal of a credential whose user `user_limits` shuts out;
 /// its kind and message kept.
+#[allow(dead_code)]
 pub(crate) fn shut_out(e: io::Error) -> io::Error {
     marked(e.kind(), Mark::UserShutOut, e.to_string())
 }
 
 /// `e`, marked as `shut_out` says if `user_shut_out`.
+#[allow(dead_code)]
 pub(crate) fn shut_out_if(user_shut_out: bool, e: io::Error) -> io::Error {
     match user_shut_out {
         true => shut_out(e),
