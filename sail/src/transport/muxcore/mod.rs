@@ -82,6 +82,102 @@ pub mod yamux;
 
 pub use session::{Session, Stream, MAX_STREAMS, MAX_UNACKED};
 
+/// Default per-user cap on unread inbox bytes across a user's sessions
+/// (16 MiB) and on parked stream window bytes (4 MiB).
+pub const DEFAULT_USER_INBOX_CAP: u64 = 16 << 20;
+pub const DEFAULT_USER_PARKED_CAP: u64 = 4 << 20;
+
+/// Per-user caps on buffered inbox bytes and parked stream window bytes,
+/// shared across all sessions of one user so a single user cannot exhaust
+/// the global transfer budget or memory.
+#[derive(Debug)]
+pub struct UserBudget {
+    max_inbox: u64,
+    max_parked: u64,
+    inbox: portable_atomic::AtomicU64,
+    parked: portable_atomic::AtomicU64,
+}
+
+impl UserBudget {
+    pub fn new(max_inbox: u64, max_parked: u64) -> Self {
+        UserBudget {
+            max_inbox,
+            max_parked,
+            inbox: portable_atomic::AtomicU64::new(0),
+            parked: portable_atomic::AtomicU64::new(0),
+        }
+    }
+
+    pub fn try_add_inbox(&self, bytes: u64) -> bool {
+        try_add_capped(&self.inbox, bytes, self.max_inbox)
+    }
+
+    pub fn release_inbox(&self, bytes: u64) {
+        release_capped(&self.inbox, bytes);
+    }
+
+    pub fn try_add_parked(&self, bytes: u64) -> bool {
+        try_add_capped(&self.parked, bytes, self.max_parked)
+    }
+
+    pub fn release_parked(&self, bytes: u64) {
+        release_capped(&self.parked, bytes);
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn inbox_held(&self) -> u64 {
+        self.inbox.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn parked_held(&self) -> u64 {
+        self.parked.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+impl Default for UserBudget {
+    fn default() -> Self {
+        Self::new(DEFAULT_USER_INBOX_CAP, DEFAULT_USER_PARKED_CAP)
+    }
+}
+
+fn try_add_capped(counter: &portable_atomic::AtomicU64, delta: u64, cap: u64) -> bool {
+    if delta == 0 {
+        return true;
+    }
+    let mut cur = counter.load(std::sync::atomic::Ordering::Acquire);
+    loop {
+        let Some(next) = cur.checked_add(delta) else {
+            return false;
+        };
+        if next > cap {
+            return false;
+        }
+        match counter.compare_exchange_weak(
+            cur,
+            next,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+fn release_capped(counter: &portable_atomic::AtomicU64, delta: u64) {
+    if delta == 0 {
+        return;
+    }
+    let _ = counter.fetch_update(
+        std::sync::atomic::Ordering::AcqRel,
+        std::sync::atomic::Ordering::Acquire,
+        |cur| Some(cur.saturating_sub(delta)),
+    );
+}
+
 /// Why a session is closed, or why streams past a point are not taken,
 /// as a protocol that says so tells its peer (Sail/1's ALERT and GOAWAY).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,6 +286,9 @@ pub struct Tuning {
     /// fails. Parked streams keep a session open for as long as they last,
     /// so something else has to notice a peer that is gone.
     pub ping_timeout: Option<Duration>,
+    /// Maximum duration a stalled stream may remain parked before it is
+    /// reset and its window budget released.
+    pub max_park_duration: Option<Duration>,
 }
 
 impl Default for Tuning {
@@ -216,6 +315,7 @@ impl From<&crate::runtime::options::RuntimeOptions> for Tuning {
             idle_timeout: options.profile.carrier_idle_timeout(),
             park_stalled: false,
             ping_timeout: None,
+            max_park_duration: None,
         }
     }
 }
@@ -224,6 +324,9 @@ impl From<&crate::runtime::options::RuntimeOptions> for Tuning {
 /// well past the round trips of a loaded mobile link, short of the
 /// minutes a TCP connection to a vanished peer takes to fail.
 pub const PING_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Maximum duration a stalled stream may remain parked before being reset.
+pub const MAX_PARK_DURATION: Duration = Duration::from_secs(300);
 
 impl Tuning {
     /// This tuning, for a protocol whose windows bound what each stream
@@ -235,6 +338,7 @@ impl Tuning {
         Tuning {
             park_stalled: true,
             ping_timeout: Some(PING_TIMEOUT),
+            max_park_duration: Some(MAX_PARK_DURATION),
             ..self
         }
     }
@@ -395,9 +499,10 @@ pub trait Shaper: Send {
     /// Whether writes are still shaped. While they are, each frame, or run
     /// of frames queued at once, is a write of its own.
     fn active(&mut self) -> bool;
-    /// Called before queued stream frames are taken when a stream opened on
-    /// a session that had had streams before and had none left.
-    fn on_idle_stream_open(&mut self) {}
+    /// Called before queued stream frames are taken when a new stream opens
+    /// on an established session (idle or busy) so the shaper can pad its
+    /// opening writes without disrupting steady-state bulk transfers.
+    fn on_stream_open(&mut self) {}
     /// The records one write is made of, each written and flushed on its
     /// own.
     fn shape(&mut self, write: BytesMut) -> Vec<BytesMut>;

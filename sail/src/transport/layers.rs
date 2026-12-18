@@ -1057,6 +1057,7 @@ pub struct Connector {
     layers: AnyOutboundHandler,
     dns_client: SyncDnsClient,
     tls: bool,
+    tls_insecure_without_pins: bool,
 }
 
 impl Connector {
@@ -1080,10 +1081,19 @@ impl Connector {
                 dialer: layering.dialer.clone(),
             }))
             .build();
+        let tls_enabled = blocks.tls().is_some() && layers != Layers::BeneathTls;
+        let tls_insecure_without_pins = tls_enabled
+            && blocks.tls().is_some_and(|t| {
+                t.insecure
+                    && !t.reality.as_ref().is_some_and(|r| r.enabled)
+                    && t.certificate_sha256.is_none()
+                    && t.certificate_public_key_sha256.is_none()
+            });
         Ok(Connector {
             layers: layered(handover, blocks, layering, layers)?,
             dns_client,
-            tls: blocks.tls().is_some() && layers != Layers::BeneathTls,
+            tls: tls_enabled,
+            tls_insecure_without_pins,
         })
     }
 
@@ -1097,12 +1107,19 @@ impl Connector {
             layers: handler,
             dns_client,
             tls: false,
+            tls_insecure_without_pins: false,
         }
     }
 
     /// Whether the connections are made over TLS (or REALITY).
     pub fn tls(&self) -> bool {
         self.tls
+    }
+
+    /// Whether TLS has `insecure: true` without any certificate/key pin.
+    #[allow(dead_code)]
+    pub fn tls_insecure_without_pins(&self) -> bool {
+        self.tls_insecure_without_pins
     }
 
     /// The layers hear of a change of network, for the connections they

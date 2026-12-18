@@ -64,7 +64,7 @@ pub(crate) const SETTING_FEATURES: u8 = 0x03;
 
 /// The most streams a server takes from a client at once, which its
 /// SETTINGS say.
-pub(crate) const MAX_STREAMS: u16 = 1024;
+pub(crate) const MAX_STREAMS: u16 = 64;
 
 /// The longest padding scheme a server takes: well past any useful one,
 /// and short of what SETTINGS carry with their other entries.
@@ -85,21 +85,22 @@ const MAX_PAD: usize = u16::MAX as usize;
 const WARM_BURST_WRITES: u8 = 3;
 
 /// The scheme a Sail/1 client starts with and a Sail/1 server defaults to:
-/// AnyTLS's default with write 0 (the session prelude) widened from a fixed
-/// 30 bytes to 16..96 so fresh sessions do not share a constant 90-byte
-/// second outer TLS record, while leaving AnyTLS's own default untouched.
+/// write 0 (the session prelude) is widened to 16..96 so fresh sessions do
+/// not share a constant second outer TLS record, and write 3 replaces the
+/// fixed `9-9` entry with a range (`8-32`) so no packet entry has a fixed
+/// length, while leaving AnyTLS's own default untouched.
 pub(crate) const DEFAULT_SCHEME: &str = "stop=8
 0=16-96
 1=100-400
 2=400-500,c,500-1000,c,500-1000,c,500-1000,c,500-1000
-3=9-9,500-1000
+3=8-32,500-1000
 4=500-1000
 5=500-1000
 6=500-1000
 7=500-1000";
 
 /// The first 8 bytes of SHA-256(`DEFAULT_SCHEME`).
-pub(crate) const DEFAULT_DIGEST: [u8; 8] = [0x1d, 0x95, 0xad, 0x59, 0x3c, 0x65, 0x48, 0x62];
+pub(crate) const DEFAULT_DIGEST: [u8; 8] = [0x38, 0x82, 0x98, 0xbe, 0x83, 0x0f, 0xa3, 0x7f];
 
 /// Sail/1's built-in default padding scheme.
 pub(crate) fn default_scheme() -> PaddingScheme {
@@ -285,10 +286,22 @@ impl Codec for Sail {
     }
 
     fn ping(&self, ack: bool, opaque: u32) -> Option<Bytes> {
-        let mut buf = BytesMut::with_capacity(6);
+        let pad_len = match &self.role {
+            Role::Client(cell) => cell
+                .read()
+                .ok()
+                .filter(|s| scheme_has_padding(s))
+                .map(|_| rand::Rng::gen_range(&mut rand::thread_rng(), 16usize..=96)),
+            Role::Server { scheme, .. } => scheme_has_padding(scheme)
+                .then(|| rand::Rng::gen_range(&mut rand::thread_rng(), 16usize..=96)),
+        };
+        let mut buf = BytesMut::with_capacity(6 + pad_len.unwrap_or(0));
         buf.put_u8(FRAME_PING);
         buf.put_u8(ack as u8);
         buf.put_u32(opaque);
+        if let Some(len) = pad_len {
+            buf.extend_from_slice(&pad_frame(len));
+        }
         Some(buf.freeze())
     }
 
@@ -584,7 +597,7 @@ impl Shaper for Padder {
         !self.initial_done || self.warm_left > 0
     }
 
-    fn on_idle_stream_open(&mut self) {
+    fn on_stream_open(&mut self) {
         let Some(scheme) = self.scheme() else {
             self.initial_done = true;
             return;
@@ -612,6 +625,11 @@ impl Shaper for Padder {
             self.initial_done = true;
         }
         if self.warm_left > 0 {
+            // Keep steady-state full MAX_DATA records unsplit while busy
+            // sessions pad opening writes of newly opened streams.
+            if write.len() >= TLS_RECORD {
+                return vec![write];
+            }
             let step = WARM_BURST_WRITES - self.warm_left;
             self.warm_left -= 1;
             return pad(write, &[warm_burst_size(step)]);
@@ -726,17 +744,28 @@ mod tests {
             &codec.window_update(3, 9).unwrap()[..],
             [3, 0, 3, 0, 0, 0, 9]
         );
-        assert_eq!(&codec.ping(true, 5).unwrap()[..], [5, 1, 0, 0, 0, 5]);
+        let ping = codec.ping(true, 5).unwrap();
+        assert_eq!(&ping[..6], [5, 1, 0, 0, 0, 5]);
+        assert!(ping.len() >= 6 + 16 && ping.len() <= 6 + 96);
+        assert_eq!(ping[6], FRAME_PAD);
+        // With stop=0, PING carries no extra PAD frame.
+        let unpadded = Sail {
+            role: Role::server(
+                Arc::new(PaddingScheme::parse_strict("stop=0").unwrap()),
+                false,
+            ),
+        };
+        assert_eq!(&unpadded.ping(true, 5).unwrap()[..], [5, 1, 0, 0, 0, 5]);
         let pad = pad_frame(10);
         assert_eq!(pad.len(), 10);
         assert_eq!(&pad[..3], [6, 0, 7]);
         // Status Busy, then the reset.
         assert_eq!(&codec.refuse(3)[..], [1, 0, 3, 0, 1, 5, 4, 0, 3]);
 
-        // max_streams 1024, features 0.
+        // max_streams 64, features 0.
         assert_eq!(
             &plain_settings()[..],
-            [7, 0, 12, 1, 0, 2, 0x04, 0x00, 3, 0, 4, 0, 0, 0, 0]
+            [7, 0, 12, 1, 0, 2, 0x00, 0x40, 3, 0, 4, 0, 0, 0, 0]
         );
         let scheme = PaddingScheme::parse_strict("stop=1\n0=1-2").unwrap();
         let mut want = vec![7, 0, 27, 1, 0, 2, 0, 64, 2, 0, 12];
@@ -951,6 +980,15 @@ mod tests {
         let sail = default_scheme();
         assert_eq!(sail.stop(), 8);
         assert_eq!(digest(&sail), DEFAULT_DIGEST);
+        // No fixed-length `n-n` entries remain in Sail/1's default scheme.
+        for line in DEFAULT_SCHEME.lines().skip(1) {
+            let rhs = line.split_once('=').map(|(_, r)| r).unwrap_or("");
+            for part in rhs.split(',') {
+                if let Some((lo, hi)) = part.split_once('-') {
+                    assert_ne!(lo, hi, "fixed-length entry in DEFAULT_SCHEME: {part}");
+                }
+            }
+        }
 
         let mut seen = std::collections::BTreeSet::new();
         for _ in 0..256 {
@@ -982,13 +1020,13 @@ mod tests {
         };
         let mut shaper = codec.shaper().unwrap();
 
-        // While initial writes remain, an idle-open signal does not override
+        // While initial writes remain, a stream-open signal does not override
         // the initial scheme schedule.
         assert_eq!(
             shaper.shape(BytesMut::from(&codec.data(1, b"init1")[..]))[0].len(),
             180
         );
-        shaper.on_idle_stream_open();
+        shaper.on_stream_open();
         assert_eq!(
             shaper.shape(BytesMut::from(&codec.data(1, b"init2")[..]))[0].len(),
             90
@@ -1001,13 +1039,20 @@ mod tests {
         let inner_hello = vec![0x16u8; 1971];
 
         for _ in 0..32 {
-            shaper.on_idle_stream_open();
+            shaper.on_stream_open();
             assert!(shaper.active());
 
             let syn = shaper.shape(BytesMut::from(&codec.open(2, b"")[..]));
             assert_eq!(syn.len(), 1);
             assert!((100..400).contains(&syn[0].len()));
             step0_lens.insert(syn[0].len());
+
+            // A concurrent full MAX_DATA record during the burst stays unsplit
+            // and does not consume the new stream's burst budget.
+            let concurrent_bulk =
+                shaper.shape(BytesMut::from(&codec.data(1, &vec![0x5a; MAX_DATA])[..]));
+            assert_eq!(concurrent_bulk.len(), 1);
+            assert_eq!(concurrent_bulk[0].len(), TLS_RECORD);
 
             assert!(shaper.active());
             let hdr = shaper.shape(BytesMut::from(
@@ -1060,7 +1105,7 @@ mod tests {
             };
             let mut s = off.shaper().unwrap();
             assert!(!s.active());
-            s.on_idle_stream_open();
+            s.on_stream_open();
             assert!(!s.active());
         }
     }

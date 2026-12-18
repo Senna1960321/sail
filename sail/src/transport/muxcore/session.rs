@@ -36,7 +36,9 @@ use tokio::time::{timeout, Instant};
 use tracing::{debug, trace};
 
 use super::stats::{self, Counters};
-use super::{Alert, Closing, Codec, Event, Flow, Tuning, Unprocessed, Violation, INITIAL_WINDOW};
+use super::{
+    Alert, Closing, Codec, Event, Flow, Tuning, Unprocessed, UserBudget, Violation, INITIAL_WINDOW,
+};
 use crate::runtime::transfer_budget::{self, TransferBudget};
 
 /// Stream data queued for the connection: past this, streams with data
@@ -115,6 +117,8 @@ struct Slot {
     /// budget, its window when nothing had read it for the stall timeout;
     /// zero when not parked.
     parked: u64,
+    /// When the stream was parked, for `Tuning::max_park_duration`.
+    parked_at: Option<Instant>,
     /// The peer failed to open the stream, and said why.
     refused: Option<String>,
     /// Refused because the peer went away before it processed the stream
@@ -161,6 +165,7 @@ impl Slot {
             reset: false,
             stalled: false,
             parked: 0,
+            parked_at: None,
             refused: None,
             unprocessed: false,
             unacked: false,
@@ -255,17 +260,17 @@ struct StreamOut {
 #[derive(Default)]
 struct DataScheduler {
     streams: HashMap<u32, StreamOut>,
-    /// `None` marks where a stream opened on an idle warm session.
+    /// `None` marks where a new stream opened on an established session.
     active: VecDeque<Option<u32>>,
     queued_bytes: usize,
 }
 
 impl DataScheduler {
-    fn mark_idle_open(&mut self) {
+    fn mark_stream_open(&mut self) {
         self.active.push_back(None);
     }
 
-    fn take_idle_open(&mut self) -> bool {
+    fn take_stream_open(&mut self) -> bool {
         if matches!(self.active.front(), Some(None)) {
             self.active.pop_front();
             return true;
@@ -492,6 +497,13 @@ struct State {
     pings: u32,
     /// With windows: since when a ping has gone out with none answered.
     unanswered: Option<Instant>,
+    /// When the session started, for SETTINGS confirmation latency.
+    created_at: Instant,
+    /// Last time stream data flowed in either direction, so keepalive pings
+    /// are skipped while streams actively carry data.
+    last_data_at: Instant,
+    /// Next jittered time at which a keepalive ping may be sent.
+    next_ping_at: Instant,
     /// Where accepted streams go, on a server.
     accept: Option<mpsc::UnboundedSender<Stream>>,
 }
@@ -632,6 +644,8 @@ struct Shared {
     tuning: Tuning,
     /// What parked streams are charged to: the process's, but in tests.
     budget: OnceLock<&'static TransferBudget>,
+    /// Optional per-user caps on buffered inbox and parked window bytes.
+    user_budget: OnceLock<Arc<UserBudget>>,
     /// Who the session serves, as its logs say it.
     label: Arc<str>,
     counters: Arc<Counters>,
@@ -673,12 +687,28 @@ impl Shared {
             // What ended a client's session before the server confirmed
             // that it authenticated is likely that it did not: a fallback
             // web server answered, or nothing did.
-            let reason = if !self.server && self.codec.confirms() && !state.confirmed {
+            let unconfirmed = !self.server && self.codec.confirms() && !state.confirmed;
+            let cause = classify_close_cause(unconfirmed, state.going_away, &reason);
+            let reason = if unconfirmed {
                 format!("authentication not confirmed ({})", reason)
             } else {
                 reason
             };
-            debug!("{} session closed: {}", self.codec.name(), reason);
+            if !self.server && self.codec.confirms() {
+                tracing::info!(
+                    event = "sail_outbound_session_closed",
+                    label = %self.label,
+                    cause = %cause,
+                    reason = %reason,
+                );
+            } else {
+                debug!(
+                    "{} session closed ({}): {}",
+                    self.codec.name(),
+                    cause,
+                    reason
+                );
+            }
             state.error = Some(reason);
             self.counters.session_closed();
         }
@@ -799,8 +829,8 @@ impl Shared {
                     self.counters.refused();
                     return self.control(state, self.codec.refuse(id));
                 }
-                if state.ever_opened && state.streams.is_empty() {
-                    state.data.mark_idle_open();
+                if state.ever_opened {
+                    state.data.mark_stream_open();
                 }
                 state.streams.insert(id, Slot::new(self.flow));
                 self.counters.stream_opened(state.ever_opened);
@@ -928,6 +958,14 @@ impl Shared {
                 if let Some(max) = max_streams {
                     state.peer_max_streams = usize::try_from(max).unwrap_or(usize::MAX);
                 }
+                if !self.server && self.codec.confirms() {
+                    tracing::info!(
+                        event = "sail_outbound_confirmed",
+                        label = %self.label,
+                        confirm_ms = state.created_at.elapsed().as_millis() as u64,
+                        max_streams = state.peer_max_streams,
+                    );
+                }
             }
             Event::Refused(id, why) => {
                 state.clear_write_blocked(id);
@@ -1001,9 +1039,31 @@ impl Shared {
             slot.recv_window -= data.len() as u32;
         }
         state.received += data.len() as u64;
+        state.last_data_at = Instant::now();
         if slot.deaf(self.closing) {
             slot.sent_past_fin |= slot.local_fin && !slot.remote_fin;
             return Ok(());
+        }
+        if let Some(ub) = self.user_budget.get() {
+            if !ub.try_add_inbox(data.len() as u64) {
+                let prev_inbox = slot.inbox;
+                slot.recv.clear();
+                slot.inbox = 0;
+                slot.reset = true;
+                slot.wake();
+                self.unpark(slot);
+                ub.release_inbox(prev_inbox as u64);
+                state.clear_write_blocked(id);
+                state.data.purge_peer_ended(id, self.closing);
+                debug!(
+                    "event=user_inbox_cap_exceeded protocol={} {} stream={} dropped={}",
+                    self.codec.name(),
+                    self.label,
+                    id,
+                    data.len()
+                );
+                return self.control(state, self.codec.reset(id));
+            }
         }
         if slot.recv.is_empty() {
             slot.progress = Instant::now();
@@ -1051,38 +1111,66 @@ impl Shared {
         let mut to_wake = Vec::new();
         let mut woke_unacked = false;
         for (id, slot) in state.streams.iter_mut() {
-            if slot.inbox == 0 || slot.stalled || slot.parked > 0 {
+            if slot.inbox == 0 || slot.stalled {
                 continue;
             }
-            let idle = now.saturating_duration_since(slot.progress);
-            if idle < self.tuning.stall_timeout {
-                continue;
-            }
-            // Its window bounds what it can come to hold: parked, as long
-            // as the budget has room for that much.
-            if self.tuning.park_stalled && self.flow == Flow::Window {
-                let window = u64::from(slot.window);
-                if self.budget().try_grow(window) {
-                    slot.parked = window;
-                    self.counters.parked();
-                    debug!(
-                        "event=stream_parked protocol={} {} stream={} buffered={} idle={}s",
-                        self.codec.name(),
-                        self.label,
-                        id,
-                        slot.inbox,
-                        idle.as_secs()
-                    );
+            if slot.parked > 0 {
+                let expired = self.tuning.max_park_duration.is_some_and(|max_dur| {
+                    slot.parked_at
+                        .is_some_and(|at| now.saturating_duration_since(at) >= max_dur)
+                });
+                if !expired {
                     continue;
                 }
+                self.unpark(slot);
+                debug!(
+                    "event=stream_park_expired protocol={} {} stream={} buffered={}",
+                    self.codec.name(),
+                    self.label,
+                    id,
+                    slot.inbox
+                );
+            } else {
+                let idle = now.saturating_duration_since(slot.progress);
+                if idle < self.tuning.stall_timeout {
+                    continue;
+                }
+                // Its window bounds what it can come to hold: parked, as long
+                // as both the per-user cap and the global transfer budget have
+                // room for that much.
+                if self.tuning.park_stalled && self.flow == Flow::Window {
+                    let window = u64::from(slot.window);
+                    let user_ok = self
+                        .user_budget
+                        .get()
+                        .is_none_or(|ub| ub.try_add_parked(window));
+                    if user_ok {
+                        if self.budget().try_grow(window) {
+                            slot.parked = window;
+                            slot.parked_at = Some(now);
+                            self.counters.parked();
+                            debug!(
+                                "event=stream_parked protocol={} {} stream={} buffered={} idle={}s",
+                                self.codec.name(),
+                                self.label,
+                                id,
+                                slot.inbox,
+                                idle.as_secs()
+                            );
+                            continue;
+                        } else if let Some(ub) = self.user_budget.get() {
+                            ub.release_parked(window);
+                        }
+                    }
+                }
+                super::stall::log(
+                    self.codec.name(),
+                    &self.label,
+                    u64::from(*id),
+                    Some(slot.inbox),
+                    idle,
+                );
             }
-            super::stall::log(
-                self.codec.name(),
-                &self.label,
-                u64::from(*id),
-                Some(slot.inbox),
-                idle,
-            );
             if self.flow == Flow::Pause && slot.inbox >= self.tuning.inbox {
                 state.full -= 1;
             }
@@ -1093,6 +1181,7 @@ impl Shared {
             }
             state.grown -= u64::from(slot.window.saturating_sub(INITIAL_WINDOW));
             slot.window = slot.window.min(INITIAL_WINDOW);
+            self.release_user_inbox(slot.inbox as u64);
             slot.recv.clear();
             slot.inbox = 0;
             slot.stalled = true;
@@ -1172,7 +1261,17 @@ impl Shared {
     fn unpark(&self, slot: &mut Slot) {
         if slot.parked > 0 {
             self.budget().release(slot.parked);
+            if let Some(ub) = self.user_budget.get() {
+                ub.release_parked(slot.parked);
+            }
             slot.parked = 0;
+            slot.parked_at = None;
+        }
+    }
+
+    fn release_user_inbox(&self, bytes: u64) {
+        if let Some(ub) = self.user_budget.get() {
+            ub.release_inbox(bytes);
         }
     }
 
@@ -1186,6 +1285,35 @@ impl Shared {
             return None;
         }
         Some(format!("no answer to a ping for {}s", timeout.as_secs()))
+    }
+
+    /// Sends a keepalive ping on a jittered interval when no stream data has
+    /// flowed recently, or when an earlier ping is still unanswered.
+    fn maybe_ping(&self, base: Duration) {
+        if self.flow != Flow::Window {
+            return;
+        }
+        let now = Instant::now();
+        let should_send = {
+            let mut state = self.lock();
+            if state.error.is_some() || state.streams.is_empty() {
+                return;
+            }
+            if now < state.next_ping_at {
+                return;
+            }
+            state.next_ping_at = now + jittered_interval(base);
+            // Skip redundant keepalive pings while streams actively carry data.
+            if state.unanswered.is_none()
+                && now.saturating_duration_since(state.last_data_at) < base
+            {
+                return;
+            }
+            true
+        };
+        if should_send {
+            self.ping();
+        }
     }
 
     /// Measures the round trip, which windows grow with.
@@ -1278,6 +1406,8 @@ impl Session {
             (None, None)
         };
         counters.session_opened();
+        let now = Instant::now();
+        let first_ping_at = now + jittered_interval(tuning.stall_check());
         let shared = Arc::new(Shared {
             flow: codec.flow(),
             closing: codec.closing(),
@@ -1306,12 +1436,16 @@ impl Session {
                 ping: None,
                 pings: 0,
                 unanswered: None,
+                created_at: now,
+                last_data_at: now,
+                next_ping_at: first_ping_at,
                 accept: accept_tx,
             }),
             codec,
             server,
             tuning,
             budget: OnceLock::new(),
+            user_budget: OnceLock::new(),
             label: label.into(),
             counters,
             open_streams: AtomicUsize::new(0),
@@ -1459,8 +1593,8 @@ impl Session {
             slot.unacked = true;
             state.unacked += 1;
         }
-        if state.ever_opened && state.streams.is_empty() {
-            state.data.mark_idle_open();
+        if state.ever_opened {
+            state.data.mark_stream_open();
         }
         state.streams.insert(id, slot);
         self.shared.counters.stream_opened(state.ever_opened);
@@ -1486,6 +1620,12 @@ impl Session {
     /// The streams open on the session.
     pub fn num_streams(&self) -> usize {
         self.shared.open_streams.load(Ordering::Relaxed)
+    }
+
+    /// Enforces per-user inbox and parked window caps on this session.
+    #[allow(dead_code)]
+    pub(crate) fn set_user_budget(&self, budget: Arc<UserBudget>) {
+        let _ = self.shared.user_budget.set(budget);
     }
 
     /// Outbound stream bytes queued on the session, including the write
@@ -1713,13 +1853,13 @@ async fn write_loop<W: AsyncWrite + Unpin>(shared: &Shared, mut w: W) -> String 
                 0
             } else {
                 if batch.is_empty() {
-                    let mut idle_opened = false;
-                    while state.data.take_idle_open() {
-                        idle_opened = true;
+                    let mut stream_opened = false;
+                    while state.data.take_stream_open() {
+                        stream_opened = true;
                     }
-                    if idle_opened {
+                    if stream_opened {
                         if let Some(shaper) = shaper.as_mut() {
-                            shaper.on_idle_stream_open();
+                            shaper.on_stream_open();
                             shaped = shaper.active();
                         }
                     }
@@ -1768,6 +1908,9 @@ async fn write_loop<W: AsyncWrite + Unpin>(shared: &Shared, mut w: W) -> String 
             state.write_waiting = None;
             state.control.bytes = state.control.bytes.saturating_sub(control);
             state.in_flight_data_bytes = 0;
+            if data > 0 {
+                state.last_data_at = Instant::now();
+            }
             if data > 0 {
                 state.collect_woken_writers(shared.codec.max_data(), &mut to_wake);
             }
@@ -1830,10 +1973,40 @@ async fn tick_loop(shared: &Shared) -> String {
         if let Some(reason) = shared.check_ping() {
             return reason;
         }
-        if !shared.lock().streams.is_empty() {
-            shared.ping();
-        }
+        shared.maybe_ping(every);
     }
+}
+
+fn jittered_interval(base: Duration) -> Duration {
+    let base_ms = base.as_millis().clamp(10, u64::MAX as u128) as u64;
+    let lo = (base_ms * 3 / 4).max(10);
+    let hi = (base_ms * 5 / 4).max(lo);
+    Duration::from_millis(rand::Rng::gen_range(&mut rand::thread_rng(), lo..=hi))
+}
+
+fn classify_close_cause(unconfirmed: bool, going_away: bool, reason: &str) -> String {
+    if unconfirmed {
+        return "auth_not_confirmed".to_string();
+    }
+    if let Some(idx) = reason.find("the peer closed the session:") {
+        let rest = &reason[idx..];
+        if let Some(open) = rest.find('(') {
+            if let Some(close) = rest[open + 1..].find(')') {
+                let code = &rest[open + 1..open + 1 + close];
+                if code.chars().all(|c| c.is_ascii_digit()) && !code.is_empty() {
+                    return format!("alert({})", code);
+                }
+            }
+        }
+        return "alert".to_string();
+    }
+    if going_away {
+        return "goaway".to_string();
+    }
+    if reason.contains("timed out") || reason.contains("no answer to a ping") {
+        return "timeout".to_string();
+    }
+    "reset".to_string()
 }
 
 /// One stream of a session.
@@ -1985,6 +2158,7 @@ impl AsyncRead for Stream {
             let now = Instant::now();
             let was_full = slot.inbox >= shared.tuning.inbox;
             slot.inbox -= n;
+            shared.release_user_inbox(n as u64);
             slot.progress = now;
             shared.unpark(slot);
             if shared.flow == Flow::Pause && was_full && slot.inbox < shared.tuning.inbox {
@@ -2177,6 +2351,7 @@ impl Drop for Stream {
         }
         shared.counters.stream_closed();
         shared.unpark(&mut slot);
+        shared.release_user_inbox(slot.inbox as u64);
         if slot.unacked {
             state.unacked -= 1;
             shared.answered.notify_waiters();

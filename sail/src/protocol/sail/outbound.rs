@@ -100,6 +100,12 @@ fn build(ctx: &mut OutboundContext<'_>) -> Result<AnyOutboundHandler> {
     if !connector.tls() {
         return Err(anyhow!("[{}] outbound: tls: sail needs it enabled", tag));
     }
+    if connector.tls_insecure_without_pins() {
+        return Err(anyhow!(
+            "[{}] outbound: tls.insecure: sail refuses insecure TLS without certificate_sha256 or certificate_public_key_sha256",
+            tag
+        ));
+    }
     let options: SailOutboundOptions = ctx.options()?;
     let token =
         super::token(&options.token).map_err(|e| anyhow!("[{}] outbound: token: {}", tag, e))?;
@@ -169,13 +175,21 @@ impl Client {
     /// A session with room for another stream, if one is kept.
     fn kept(&self) -> Option<Arc<muxcore::Session>> {
         let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        sessions
+        let found = sessions
             .iter()
             .find(|p| {
                 p.session.is_reusable()
                     && p.session.num_streams() < STREAMS_PER_SESSION.min(p.session.stream_limit())
             })
-            .map(|p| p.session.clone())
+            .map(|p| p.session.clone());
+        if let Some(ref session) = found {
+            tracing::debug!(
+                event = "sail_outbound_session_reuse",
+                label = %self.label,
+                active_streams = session.num_streams(),
+            );
+        }
+        found
     }
 
     /// A session for one more stream: a kept one with room, or one being
@@ -194,12 +208,30 @@ impl Client {
 
     /// A new session, kept for the streams after this one.
     async fn dial(self: &Arc<Self>, sess: &Session) -> io::Result<Arc<muxcore::Session>> {
+        let started = std::time::Instant::now();
         let mut sess = sess.clone();
         sess.destination = self.server.clone();
         sess.forget_sniffed();
         sess.state = ConnectionState::default();
         sess.state.get::<KeyingMaterial>().request(EXPORTER_LABEL);
-        let mut conn = self.connector.connect(&sess).await?;
+        let mut conn = match self.connector.connect(&sess).await {
+            Ok(conn) => conn,
+            Err(e) => {
+                let cause = if e.kind() == io::ErrorKind::TimedOut {
+                    "timeout"
+                } else {
+                    "reset"
+                };
+                tracing::info!(
+                    event = "sail_outbound_dial",
+                    label = %self.label,
+                    outcome = cause,
+                    dial_ms = started.elapsed().as_millis() as u64,
+                    detail = %e,
+                );
+                return Err(e);
+            }
+        };
         let exporter = sess
             .state
             .get::<KeyingMaterial>()
@@ -212,13 +244,30 @@ impl Client {
             .unwrap_or_else(|e| e.into_inner().clone());
         // The prelude goes out with the stream's first frames: nothing
         // waits for the server.
-        conn.write_all(&prelude(
-            &self.token,
-            &exporter,
-            &codec::digest(&scheme),
-            scheme.auth_padding(),
-        ))
-        .await?;
+        if let Err(e) = conn
+            .write_all(&prelude(
+                &self.token,
+                &exporter,
+                &codec::digest(&scheme),
+                scheme.auth_padding(),
+            ))
+            .await
+        {
+            tracing::info!(
+                event = "sail_outbound_dial",
+                label = %self.label,
+                outcome = "reset",
+                dial_ms = started.elapsed().as_millis() as u64,
+                detail = %e,
+            );
+            return Err(e);
+        }
+        tracing::info!(
+            event = "sail_outbound_dial",
+            label = %self.label,
+            outcome = "ok",
+            dial_ms = started.elapsed().as_millis() as u64,
+        );
         let codec = Arc::new(Sail {
             role: Role::Client(self.padding.clone()),
         });
@@ -358,5 +407,63 @@ impl AsyncWrite for ClientStream {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+
+    fn random_token() -> String {
+        let bytes: [u8; 32] = rand::random();
+        URL_SAFE_NO_PAD.encode(bytes)
+    }
+
+    #[test]
+    fn insecure_tls_without_pins_is_refused() {
+        let token = random_token();
+        let build_one = |tls: serde_json::Value| {
+            let outbound: crate::config::Outbound = serde_json::from_value(serde_json::json!({
+                "type": "sail",
+                "tag": "sail-out",
+                "server": "127.0.0.1",
+                "server_port": 443,
+                "token": token,
+                "tls": tls
+            }))
+            .unwrap();
+            let dial = crate::net::DialDefaults::default();
+            let env = crate::runtime::RuntimeEnv::default();
+            let dns = crate::app::dns::DnsClient::new(
+                &crate::config::Dns::default(),
+                Arc::new(dial.clone()),
+                &env,
+            )
+            .unwrap()
+            .into_shared();
+            crate::app::outbound::manager::OutboundManager::new(&[outbound], &dial, &env, dns)
+                .map(|_| ())
+        };
+
+        // insecure: true with no pins must fail.
+        let err = build_one(serde_json::json!({
+            "enabled": true,
+            "server_name": "localhost",
+            "insecure": true
+        }))
+        .unwrap_err();
+        assert!(err.to_string().contains("insecure"), "{}", err);
+
+        // insecure: true with a certificate_sha256 pin is accepted.
+        let pin = base64::engine::general_purpose::STANDARD.encode(rand::random::<[u8; 32]>());
+        let ok = build_one(serde_json::json!({
+            "enabled": true,
+            "server_name": "localhost",
+            "insecure": true,
+            "certificate_sha256": [pin]
+        }));
+        assert!(ok.is_ok(), "pinned TLS should succeed: {:?}", ok.err());
     }
 }

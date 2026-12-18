@@ -26,7 +26,7 @@ use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
@@ -133,6 +133,18 @@ fn build(ctx: &InboundContext<'_>) -> Result<AnyInboundHandler> {
         }
         None => (codec::default_scheme(), codec::DEFAULT_DIGEST),
     };
+    let has_h2_alpn = blocks
+        .tls
+        .as_ref()
+        .and_then(|t| t.alpn.as_ref())
+        .is_some_and(|alpn| alpn.clone().into_vec().iter().any(|p| p == "h2"));
+    let has_h2_fallback = options.fallback_for_alpn.contains_key("h2");
+    if has_h2_alpn || has_h2_fallback {
+        tracing::warn!(
+            "[{}] inbound: sail recommends http/1.1-only ALPN; negotiating h2 or configuring an h2 fallback may expose fallback timing differences",
+            tag
+        );
+    }
     let fallback = Fallback::new_for_listen(
         tag,
         ctx.listen,
@@ -142,9 +154,13 @@ fn build(ctx: &InboundContext<'_>) -> Result<AnyInboundHandler> {
         ctx.env.options.relay.clone(),
     )?;
     if fallback.is_none() {
-        crate::protocol::fallback::note_without(tag, "sail", ctx.env);
+        return Err(anyhow!(
+            "[{}] inbound: fallback: sail requires fallback or fallback_for_alpn",
+            tag
+        ));
     }
     let mut users = HashMap::new();
+    let mut budgets_by_name: HashMap<String, Arc<muxcore::UserBudget>> = HashMap::new();
     for (i, user) in options.users.into_iter().enumerate() {
         let token = super::token(&user.token)
             .map_err(|e| anyhow!("[{}] inbound: users[{}].token: {}", tag, i, e))?;
@@ -159,12 +175,20 @@ fn build(ctx: &InboundContext<'_>) -> Result<AnyInboundHandler> {
             )?,
             None => ctx.env.users.bind_named(user.name.as_deref()),
         };
+        let budget = match user.name.as_deref() {
+            Some(name) => budgets_by_name
+                .entry(name.to_owned())
+                .or_insert_with(|| Arc::new(muxcore::UserBudget::default()))
+                .clone(),
+            None => Arc::new(muxcore::UserBudget::default()),
+        };
         if users
             .insert(
                 id,
                 UserEntry {
                     token: Secret(token),
                     user: bound,
+                    budget,
                 },
             )
             .is_some()
@@ -192,6 +216,7 @@ fn build(ctx: &InboundContext<'_>) -> Result<AnyInboundHandler> {
 struct UserEntry {
     token: Secret<[u8; 32]>,
     user: Option<crate::user::UserRef>,
+    budget: Arc<muxcore::UserBudget>,
 }
 
 /// Requests Sail/1's TLS keying material on each connection before the TLS
@@ -267,6 +292,7 @@ impl InboundStreamHandler for StreamHandler {
         mut sess: ProxySession,
         mut stream: AnyStream,
     ) -> io::Result<AnyInboundTransport> {
+        let started = Instant::now();
         // The head, and no more: what is read here is what the fallback is
         // given if it is not a user's. A first byte other than VERSION goes
         // to the fallback at once without waiting for more bytes or the
@@ -286,21 +312,52 @@ impl InboundStreamHandler for StreamHandler {
             }
             Ok::<_, io::Error>(true)
         };
+        let mut timed_out = false;
         let complete = match self.fallback {
             // A peer that sends part of a head and waits is not a client.
-            Some(_) => timeout(HEADER_TIMEOUT, reading)
-                .await
-                .unwrap_or(Ok(false))?,
-            None => timeout(self.handshake_timeout, reading)
-                .await
-                .unwrap_or(Ok(false))?,
+            Some(_) => match timeout(HEADER_TIMEOUT, reading).await {
+                Ok(Ok(done)) => done,
+                Ok(Err(e)) => {
+                    tracing::debug!(
+                        event = "sail_inbound_handshake",
+                        inbound = %sess.inbound_tag,
+                        outcome = "io_error",
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        detail = %e,
+                    );
+                    return Err(e);
+                }
+                Err(_) => {
+                    timed_out = true;
+                    false
+                }
+            },
+            None => match timeout(self.handshake_timeout, reading).await {
+                Ok(Ok(done)) => done,
+                Ok(Err(e)) => {
+                    tracing::debug!(
+                        event = "sail_inbound_handshake",
+                        inbound = %sess.inbound_tag,
+                        outcome = "io_error",
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        detail = %e,
+                    );
+                    return Err(e);
+                }
+                Err(_) => {
+                    timed_out = true;
+                    false
+                }
+            },
         };
         let found = match complete {
             false => {
-                if read > 0 && head[0] != VERSION {
-                    Err("sail: another version")
+                if timed_out {
+                    Err(("timeout", "sail: prelude header timeout"))
+                } else if read > 0 && head[0] != VERSION {
+                    Err(("fallback", "sail: another version"))
                 } else {
-                    Err("sail: not a Sail/1 prelude")
+                    Err(("fallback", "sail: not a Sail/1 prelude"))
                 }
             }
             true => {
@@ -311,25 +368,41 @@ impl InboundStreamHandler for StreamHandler {
                     .ok_or_else(|| io::Error::other("sail: missing TLS keying material"))?;
                 let parsed = Head::parse(&head);
                 match self.users.get(&parsed.key_id) {
-                    _ if parsed.version != VERSION => Err("sail: another version"),
+                    _ if parsed.version != VERSION => Err(("fallback", "sail: another version")),
                     Some(entry)
                         if bool::from(auth_tag(&entry.token, &exporter).ct_eq(&parsed.tag))
                             && !crate::user::shut_out_on(&entry.user, &sess.inbound_tag) =>
                     {
-                        Ok((parsed, entry.user.clone()))
+                        Ok((parsed, entry.user.clone(), entry.budget.clone()))
                     }
-                    Some(_) => Err("sail: authentication failed"),
-                    None => Err("sail: unknown key_id"),
+                    Some(_) => Err(("auth_failed", "sail: authentication failed")),
+                    None => Err(("auth_failed", "sail: unknown key_id")),
                 }
             }
         };
-        let (parsed, user) = match found {
+        let (parsed, user, user_budget) = match found {
             Ok(found) => found,
-            Err(why) => {
+            Err((outcome, why)) => {
+                let final_outcome = if self.fallback.is_some() && outcome != "timeout" {
+                    if outcome == "auth_failed" {
+                        "auth_failed"
+                    } else {
+                        "fallback"
+                    }
+                } else {
+                    outcome
+                };
+                tracing::debug!(
+                    event = "sail_inbound_handshake",
+                    inbound = %sess.inbound_tag,
+                    outcome = final_outcome,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    detail = why,
+                );
                 return Err(match &self.fallback {
                     Some(fallback) => fallback.relay(&sess, stream, head[..read].to_vec(), why),
                     None => io::Error::new(io::ErrorKind::PermissionDenied, why),
-                })
+                });
             }
         };
         let tail = async {
@@ -362,10 +435,40 @@ impl InboundStreamHandler for StreamHandler {
             }
             Ok::<_, io::Error>(())
         };
-        timeout(self.handshake_timeout, tail)
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "sail: prelude tail"))??;
+        match timeout(self.handshake_timeout, tail).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::debug!(
+                    event = "sail_inbound_handshake",
+                    inbound = %sess.inbound_tag,
+                    outcome = "io_error",
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    detail = %e,
+                );
+                return Err(e);
+            }
+            Err(_) => {
+                tracing::debug!(
+                    event = "sail_inbound_handshake",
+                    inbound = %sess.inbound_tag,
+                    outcome = "timeout",
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    detail = "sail: prelude tail",
+                );
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "sail: prelude tail",
+                ));
+            }
+        }
         sess.user = user;
+        tracing::info!(
+            event = "sail_inbound_handshake",
+            inbound = %sess.inbound_tag,
+            outcome = "ok",
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            user = crate::user::name(&sess.user).unwrap_or("-"),
+        );
         let label = format!(
             "inbound={} user={}",
             sess.inbound_tag,
@@ -378,6 +481,7 @@ impl InboundStreamHandler for StreamHandler {
             role: Role::server(self.padding.clone(), parsed.digest != self.digest),
         });
         let (session, accepted) = muxcore::Session::new(stream, codec, true, self.tuning, label);
+        session.set_user_budget(user_budget);
         let mut accepted = accepted.unwrap_or_else(|| mpsc::unbounded_channel().1);
         let carrier = sess.user.as_ref().map(|user| {
             let close = session.closer();
@@ -649,6 +753,7 @@ mod tests {
             UserEntry {
                 token: Secret(tok),
                 user: Some(crate::user::UserRef::unbound("alice")),
+                budget: Arc::new(muxcore::UserBudget::default()),
             },
         );
         let handler = make_handler(users, None);
@@ -725,6 +830,7 @@ mod tests {
                 { "name": "alice", "token": tok_text },
                 { "name": "bob", "token": tok_text }
             ],
+            "fallback": { "server": "127.0.0.1", "server_port": 9 },
             "tls": {
                 "enabled": true,
                 "certificate": cert.pem(),
@@ -745,6 +851,137 @@ mod tests {
         .err()
         .expect("duplicate key_id must fail");
         assert!(err.to_string().contains("key_id"), "{}", err);
+    }
+
+    #[test]
+    fn missing_fallback_is_refused_by_config() {
+        let (_, tok_text) = random_token();
+        let rcgen::CertifiedKey { cert, key_pair } =
+            rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let inbound: crate::config::Inbound = serde_json::from_value(serde_json::json!({
+            "type": "sail",
+            "tag": "no-fb",
+            "listen": "127.0.0.1",
+            "listen_port": 0,
+            "users": [{ "name": "alice", "token": tok_text }],
+            "tls": {
+                "enabled": true,
+                "certificate": cert.pem(),
+                "key": key_pair.serialize_pem()
+            }
+        }))
+        .unwrap();
+        let err = crate::adapter::registry::build_inbounds(
+            &crate::include::INBOUNDS,
+            &[inbound],
+            crate::include::LISTENER_INBOUNDS,
+            &Default::default(),
+            &Default::default(),
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+        )
+        .err()
+        .expect("missing fallback must fail");
+        assert!(err.to_string().contains("fallback"), "{}", err);
+    }
+
+    #[tokio::test]
+    async fn per_user_inbox_cap_parked_cap_and_park_expiry() {
+        use crate::runtime::transfer_budget::TransferBudget;
+        use crate::transport::muxcore::{UserBudget, INITIAL_WINDOW};
+
+        // 1. Per-user inbox cap resets the offending stream alone and releases its budget.
+        let (c_io, s_io) = tokio::io::duplex(256 * 1024);
+        let (c_codec, _) = client_codec();
+        let (client, _) = muxcore::Session::new(c_io, c_codec, false, Tuning::default(), "c");
+        let (server, accept) =
+            muxcore::Session::new(s_io, server_codec(false), true, Tuning::default(), "s");
+        let user_budget = Arc::new(UserBudget::new(4096, u64::from(INITIAL_WINDOW)));
+        server.set_user_budget(user_budget.clone());
+        let mut accept = accept.unwrap();
+
+        let mut s1 = client.open().await.unwrap();
+        s1.write_all(&vec![0xaa; 8192]).await.unwrap();
+        let mut srv1 = timeout(Duration::from_secs(2), accept.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut tmp = [0u8; 64];
+        let res = timeout(Duration::from_secs(2), async {
+            loop {
+                match srv1.read(&mut tmp).await {
+                    Ok(0) => return Ok::<_, io::Error>(()),
+                    Ok(_) => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(res.is_err(), "stream exceeding user inbox cap should reset");
+        drop(srv1);
+        drop(s1);
+        timeout(Duration::from_secs(2), async {
+            while user_budget.inbox_held() != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("user inbox budget must return to zero");
+        assert!(!server.is_closed());
+
+        // 2. Per-user parked cap bounds parked windows and max_park_duration reclaims them.
+        let global_budget: &'static TransferBudget = Box::leak(Box::new(TransferBudget::limited(
+            4 * u64::from(INITIAL_WINDOW),
+        )));
+        let tuning = Tuning {
+            stall_timeout: Duration::from_secs(1),
+            max_park_duration: Some(Duration::from_secs(2)),
+            ping_timeout: Some(Duration::from_secs(10)),
+            ..Tuning::default().parking()
+        };
+        let (c_io, s_io) = tokio::io::duplex(1 << 20);
+        let (c_codec, _) = client_codec();
+        let (client2, _) = muxcore::Session::new(c_io, c_codec, false, tuning, "c2");
+        let (server2, accept2) =
+            muxcore::Session::new(s_io, server_codec(false), true, tuning, "s2");
+        let user_park_budget = Arc::new(UserBudget::new(
+            4 * u64::from(INITIAL_WINDOW),
+            u64::from(INITIAL_WINDOW),
+        ));
+        server2.park_against(global_budget);
+        server2.set_user_budget(user_park_budget.clone());
+        let mut accept2 = accept2.unwrap();
+
+        let mut c_streams = Vec::new();
+        let mut s_streams = Vec::new();
+        for _ in 0..2 {
+            let mut cs = client2.open().await.unwrap();
+            cs.write_all(&vec![0x55; 1024]).await.unwrap();
+            let ss = timeout(Duration::from_secs(2), accept2.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            c_streams.push(cs);
+            s_streams.push(ss);
+        }
+
+        // After stall_timeout (1s), only 1 stream fits in the per-user parked cap.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(user_park_budget.parked_held(), u64::from(INITIAL_WINDOW));
+        assert_eq!(global_budget.held(), u64::from(INITIAL_WINDOW));
+
+        // After max_park_duration (2s), the parked stream expires and releases both budgets.
+        timeout(Duration::from_secs(4), async {
+            while user_park_budget.parked_held() != 0 || global_budget.held() != 0 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("parked stream must expire after max_park_duration");
+        drop(s_streams);
+        drop(c_streams);
     }
 
     fn client_codec() -> (Arc<Sail>, PaddingCell) {

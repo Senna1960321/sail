@@ -178,6 +178,7 @@ fn sail_server(port: u16, certs: &Certs, alice: &str, bob: &str) -> String {
                 { "name": "alice", "token": alice },
                 { "name": "bob", "token": bob }
             ],
+            "fallback": { "server": "127.0.0.1", "server_port": 9 },
             "padding_scheme": ["stop=4", "0=10-20", "1=200-300", "2=100-200,c,300-400", "3=50-60"],
             "tls": {
                 "enabled": true,
@@ -512,6 +513,7 @@ fn sail_server_with_scheme(
         "listen": "127.0.0.1",
         "listen_port": port,
         "users": [{ "name": "alice", "token": alice }],
+        "fallback": { "server": "127.0.0.1", "server_port": 9 },
         "tls": {
             "enabled": true,
             "certificate_path": certs.cert,
@@ -664,9 +666,10 @@ fn test_sail_phase4_padding_and_warm_idle_burst() -> anyhow::Result<()> {
             );
 
             // (b2) Hold one stream active (`active_streams == 1`) and open
-            // a concurrent stream transferring 256 KiB: no warm-burst
-            // padding arms on the concurrent stream, and bulk MAX_DATA
-            // frames pack into exact 16,401 B single TLS records.
+            // a concurrent stream transferring 256 KiB: busy-session padding
+            // pads the newly opened stream's opening record (`>= 117 B`), while
+            // bulk MAX_DATA frames still pack into exact 16,401 B single TLS
+            // records without splitting.
             let mut held = common::new_socks_stream(
                 "127.0.0.1",
                 default_socks,
@@ -696,10 +699,10 @@ fn test_sail_phase4_padding_and_warm_idle_burst() -> anyhow::Result<()> {
                 full_records >= 14,
                 "expected >= 14 full 16,401 B bulk records on concurrent stream, got {full_records} in {bulk_c2s:?}"
             );
-            // Concurrent stream's opening record is unpadded (< 100 B).
+            // Busy-session stream's opening record is padded (>= 117 B).
             anyhow::ensure!(
-                bulk_c2s[0] < 100,
-                "concurrent stream unexpectedly armed warm padding: {bulk_c2s:?}"
+                bulk_c2s[0] >= 117,
+                "busy-session concurrent stream did not pad its opening record: {bulk_c2s:?}"
             );
             drop(held);
 
@@ -815,14 +818,14 @@ fn test_sail_fallback_immediate_and_cross_session_replay_rejected() -> anyhow::R
                 &roots,
             )?;
 
-            // (1) First byte != 0x01 goes to fallback immediately without waiting
-            // for PRELUDE_HEAD or HEADER_TIMEOUT.
+            // (1) Short (< 35 B) non-0x01 probe goes to fallback immediately
+            // without waiting for PRELUDE_HEAD or HEADER_TIMEOUT.
             let tcp = TcpStream::connect(("127.0.0.1", server_port)).await?;
             let mut tls_a = tls_client.connect("localhost", tcp, None, None).await?;
             let exporter_a =
                 sail::transport::tls::exporter::export(tls_a.conn().ssl(), "EXPORTER-sail/1 auth")?;
             let start = Instant::now();
-            tls_a.write_all(b"GET / HTTP/1.1\r\n\r\n").await?;
+            tls_a.write_all(b"GET /").await?;
             let mut reply = [0u8; 25];
             timeout(Duration::from_secs(2), tls_a.read_exact(&mut reply)).await??;
             anyhow::ensure!(
@@ -832,7 +835,7 @@ fn test_sail_fallback_immediate_and_cross_session_replay_rejected() -> anyhow::R
             );
             anyhow::ensure!(
                 start.elapsed() < Duration::from_millis(500),
-                "non-v1 fallback took {:?}",
+                "short non-v1 fallback took {:?}",
                 start.elapsed()
             );
 
@@ -895,6 +898,7 @@ fn test_sail_hot_reload_users_and_cert() -> anyhow::Result<()> {
                         { "name": "alice", "token": alice_tok1 },
                         { "name": "bob", "token": bob_tok1 }
                     ],
+                    "fallback": { "server": "127.0.0.1", "server_port": 9 },
                     "tls": {
                         "enabled": true,
                         "certificate_path": certs_v1.cert,

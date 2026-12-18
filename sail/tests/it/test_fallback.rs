@@ -719,21 +719,31 @@ fn test_sail_fallback_slow_bytes() -> anyhow::Result<()> {
 
 #[cfg(all(feature = "inbound-sail", feature = "outbound-sail"))]
 #[test]
-fn test_sail_without_fallback_closes() -> anyhow::Result<()> {
+fn test_sail_without_fallback_is_refused() -> anyhow::Result<()> {
     let cert = Cert::new("sail-none")?;
-    common::retry_port_clash(|| {
-        let port = common::free_port();
-        let configs = vec![sail_server(&cert, port, None)];
-        with_sail(configs, move || {
-            let mut tls = tls_connect(port, b"\x08http/1.1")?;
-            tls.write_all(HTTP1_REQUEST)?;
-            let mut buf = [0u8; 64];
-            match tls.read(&mut buf) {
-                Ok(0) | Err(_) => Ok(()),
-                Ok(n) => Err(anyhow::anyhow!("got {} bytes without a fallback", n)),
-            }
-        })
-    })
+    let port = common::free_port();
+    let cfg = sail_server(&cert, port, None);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let err = rt.block_on(async {
+        let instance = sail::embed::Instance::new(
+            sail::embed::Options::new()
+                .runtime(sail::embed::Runtime::Host(tokio::runtime::Handle::current())),
+        )?;
+        Ok::<_, anyhow::Error>(
+            instance
+                .start(sail::embed::Config::Json(cfg))
+                .await
+                .unwrap_err(),
+        )
+    })?;
+    anyhow::ensure!(
+        err.to_string().contains("fallback"),
+        "expected missing fallback error, got: {}",
+        err
+    );
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
