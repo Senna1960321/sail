@@ -12,9 +12,11 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use sail::embed::SampleKind;
 use sail::embed::{
     Config, HandshakeOutcome, InboundHandshakeEvent, InboundTcpObserver, InboundTcpSample,
-    Instance, Options, SampleKind, SamplePolicy, Threads, UserLimits,
+    Instance, Options, SamplePolicy, Threads, UserLimits,
 };
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
