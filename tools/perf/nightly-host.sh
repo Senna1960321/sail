@@ -91,7 +91,9 @@ LOCKS=("netns-nc$NETEM_NS" "netns-ns$NETEM_NS" "netns-${SERVER_NAME}c" "netns-${
 
 STAMP=$(date -u +%Y-%m-%dT%H%MZ)
 RUN=$PERF_ROOT/runs/$STAMP
-mkdir -p "$RUN" "$PERF_ROOT/bin"
+mkdir -p "$PERF_ROOT/runs" "$PERF_ROOT/bin" || exit 1
+# Two timer invocations in one minute must not share status, logs or results.
+mkdir "$RUN" 2>/dev/null || RUN=$(mktemp -d "$RUN.XXXXXX") || exit 1
 exec >>"$RUN/log" 2>&1
 
 status() {
@@ -105,10 +107,17 @@ ls -1d "$PERF_ROOT"/runs/*/ 2>/dev/null | sort | head -n -"$KEEP" | xargs -r rm 
 # A run that dies without saying so still says it started.
 status "started"
 held_locks=()
+registered=false
 cleanup() {
-  NETEM_NS=$NETEM_NS NETEM_NET=$NETEM_NET sh "$SRC/scripts/netem/netns.sh" down >/dev/null 2>&1 || true
-  for lock in "${held_locks[@]}"; do rm -rf "$PERF_JOBS/locks/$lock"; done
-  rm -f "$PERF_JOBS/$JOB"
+  # Skips and partial lock acquisitions do not own the active job.
+  # Remove our entry before another timer can claim the released locks.
+  if [ "$registered" = true ]; then
+    NETEM_NS=$NETEM_NS NETEM_NET=$NETEM_NET sh "$SRC/scripts/netem/netns.sh" down >/dev/null 2>&1 || true
+    rm -f "$PERF_JOBS/$JOB"
+  fi
+  if [ "${#held_locks[@]}" -gt 0 ]; then
+    for lock in "${held_locks[@]}"; do rm -rf "$PERF_JOBS/locks/$lock"; done
+  fi
 }
 trap cleanup EXIT
 trap 'status "failed: stopped (the time limit of the timer, or by hand)"; exit 1' TERM INT
@@ -140,6 +149,7 @@ for lock in "${LOCKS[@]}"; do
 done
 
 register() {
+  registered=true
   cat >"$PERF_JOBS/$JOB" <<JOBFILE
 owner: $OWNER (5.4 performance regression, tier B, nightly)
 kind: $1
