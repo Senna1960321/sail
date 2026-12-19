@@ -25,6 +25,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import ExitStack
 
 # Loads, as the design gives them (judgment, calibrated at its step 1).
 SHORT_CONNECTIONS = 200
@@ -108,15 +109,20 @@ def held_for(profile):
     return min(HELD, cap) if cap else HELD
 
 
+def stop(proc):
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
 def measure(sail, net, profile, work):
     held_conns = held_for(profile)
     serve_port, socks_port = free_ports(2)
     server_log = os.path.join(work, f"{profile}.netgen.log")
-    server = subprocess.Popen(
-        [net, "serve", "-listen", f"127.0.0.1:{serve_port}"],
-        stdout=subprocess.DEVNULL,
-        stderr=open(server_log, "w"),
-    )
     config = os.path.join(work, f"{profile}.json")
     with open(config, "w") as f:
         json.dump(
@@ -130,13 +136,20 @@ def measure(sail, net, profile, work):
     stats = os.path.join(work, f"{profile}.counts")
     env = dict(os.environ, SAIL_ALLOC_STATS=stats)
     sail_log = os.path.join(work, f"{profile}.log")
-    proc = subprocess.Popen(
-        [sail, "-c", config, "--profile", profile],
-        env=env,
-        stdout=subprocess.DEVNULL,
-        stderr=open(sail_log, "w"),
-    )
-    try:
+    with ExitStack() as children:
+        # Register each process before starting the next. Close its handles
+        # after stop() even if a later launch or a measurement fails.
+        def start(argv, **kwargs):
+            proc = children.enter_context(subprocess.Popen(argv, **kwargs))
+            children.callback(stop, proc)
+            return proc
+
+        with open(server_log, "w") as log:
+            server = start([net, "serve", "-listen", f"127.0.0.1:{serve_port}"],
+                           stdout=subprocess.DEVNULL, stderr=log)
+        with open(sail_log, "w") as log:
+            proc = start([sail, "-c", config, "--profile", profile],
+                         env=env, stdout=subprocess.DEVNULL, stderr=log)
         wait_port(serve_port)
         wait_port(socks_port)
         proxy, target = f"127.0.0.1:{socks_port}", f"127.0.0.1:{serve_port}"
@@ -147,7 +160,7 @@ def measure(sail, net, profile, work):
         idle = rss_kb(proc.pid)
 
         # Held first, before a load leaves freed memory for it to take.
-        held = subprocess.Popen(
+        held = start(
             [net, "concurrent", "-proxy", proxy, "-target", target,
              "-conns", str(held_conns), "-hold", f"{int(SETTLE * 3)}s"],
             stdout=subprocess.PIPE,
@@ -181,11 +194,6 @@ def measure(sail, net, profile, work):
             "allocated_bytes_per_mib": (bulk[1] - short[1]) / mib,
             "peak_rss_kb": peak_rss_kb(proc.pid),
         }
-    finally:
-        proc.terminate()
-        server.terminate()
-        proc.wait(10)
-        server.wait(10)
 
 
 def main():
