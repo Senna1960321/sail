@@ -29,6 +29,7 @@ import os
 import re
 import statistics
 import sys
+from decimal import Decimal
 
 # metric suffix -> (largest growth against the last scheduled or tag run, against the
 # last release, or None; source). The design's section 6, set from the
@@ -162,9 +163,11 @@ def compare(args):
             if old is None or not old["median"]:
                 cells.append("—")
                 continue
-            growth = now["median"] / old["median"] - 1
+            # Use the decimal values from the report. In binary floating point
+            # even 102 / 100 - 1 exceeds 0.02 and raises a spurious alert.
+            growth = Decimal(str(now["median"])) / Decimal(str(old["median"])) - 1
             limit = limits and (limits[0] if which == "master" else limits[1])
-            over = limit is not None and growth > limit
+            over = limit is not None and growth > Decimal(str(limit))
             if over:
                 crossed.append(f"{metric}: +{growth:.1%} against {which} (limit {limit:.0%})")
             cells.append(f"{'**' if over else ''}{growth:+.1%}{'**' if over else ''}")
