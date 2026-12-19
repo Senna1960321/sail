@@ -152,16 +152,17 @@ impl Updater {
     /// updated from its URL; now, when it never was.
     fn due(&self) -> SystemTime {
         self.last_update()
-            .map_or(UNIX_EPOCH, |at| at + self.interval())
+            .and_then(|at| next_due(at, self.interval(), SystemTime::now()))
+            .unwrap_or(UNIX_EPOCH)
     }
 
-    fn last_update(&self) -> Option<SystemTime> {
+    fn last_update(&self) -> Option<u64> {
         let state = std::fs::read(self.cache_dir.join(STATE)).ok()?;
         let state: serde_json::Value = serde_json::from_slice(&state).ok()?;
         if state["url"].as_str() != Some(self.managed.url.as_str()) {
             return None;
         }
-        Some(UNIX_EPOCH + Duration::from_secs(state["updated"].as_u64()?))
+        state["updated"].as_u64()
     }
 
     fn record_update(&self) -> Result<(), String> {
@@ -280,6 +281,18 @@ impl Updater {
     }
 }
 
+/// A clock adjustment or a malformed cache must not defer a refresh
+/// indefinitely. An interval beyond the system clock's range uses the
+/// same one-day default as a malformed interval in the profile.
+fn next_due(updated: u64, interval: Duration, now: SystemTime) -> Option<SystemTime> {
+    let at = UNIX_EPOCH.checked_add(Duration::from_secs(updated))?;
+    if at > now {
+        return None;
+    }
+    at.checked_add(interval)
+        .or_else(|| at.checked_add(Duration::from_secs(86_400)))
+}
+
 /// How long after the `failures`th failure in a row an update is tried
 /// again, for a profile updated every `interval`.
 fn retry_after(failures: u32, interval: Duration) -> Duration {
@@ -306,5 +319,21 @@ mod tests {
         // Never later than the interval.
         assert_eq!(retry_after(3, minutes(3)), minutes(3));
         assert_eq!(retry_after(1, SHORTEST), SHORTEST);
+    }
+
+    #[test]
+    fn invalid_update_times_are_due_and_overflowing_intervals_keep_a_schedule() {
+        let day = Duration::from_secs(86_400);
+        let seconds = 1_700_000_000;
+        let now = UNIX_EPOCH + Duration::from_secs(seconds);
+        assert_eq!(next_due(u64::MAX, day, now), None);
+        assert_eq!(next_due(seconds * 1000, day, now), None);
+        assert_eq!(next_due(seconds + 1, day, now), None);
+        assert_eq!(next_due(seconds, day, now), Some(now + day));
+        assert_eq!(next_due(seconds, Duration::MAX, now), Some(now + day));
+        assert_eq!(
+            next_due(seconds - 2 * 86_400, Duration::MAX, now),
+            Some(now - day)
+        );
     }
 }

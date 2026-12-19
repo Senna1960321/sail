@@ -202,7 +202,7 @@ sail -c profile.conf --sub-store https://substore.example.com/secret-path
 
 `--fetch-includes` 把 Surge 配置中每个 `#!include https://...`，以及它们再 include 的内容，下载到缓存目录，配置从那里读取。它需要 `--cache-dir`，且配置必须是 `.conf` 文件。某个下载失败时保留已有副本；没有副本则启动失败。
 
-`--managed-update` 按 `#!MANAGED-CONFIG https://... interval=86400 strict=true` 行保持托管的 Surge 配置为最新：距上次更新超过 interval 时（启动时也检查）重新下载配置，像启动时一样加载验证，替换原文件并重载。下载的配置加载不了，或运行中的实例不接受时，原文件保持不变。interval 小于 60 秒按 60 秒算。更新失败后 1 分钟重试，之后间隔逐次翻倍，最长 1 小时且不超过 interval。新配置没有该行时只采用这一次，此后不再更新。上次更新时间保存在缓存目录中，因此需要 `--cache-dir`。同时给了 `--fetch-includes` 时，先下载新配置的 include 再加载。与 Surge 不同：strict 配置过了 interval 而更新失败时，sail 继续使用现有配置，记录错误并重试，不会停止服务。
+`--managed-update` 按 `#!MANAGED-CONFIG https://... interval=86400 strict=true` 行保持托管的 Surge 配置为最新：距上次更新超过 interval 时（启动时也检查）重新下载配置，像启动时一样加载验证，替换原文件并重载。下载的配置加载不了，或运行中的实例不接受时，原文件保持不变。interval 小于 60 秒按 60 秒算。缓存中的上次更新时间晚于当前时间或超出系统时间范围时，立即尝试更新。下次更新时间超出系统时间范围时，间隔按默认的 1 天计算。更新失败后 1 分钟重试，之后间隔逐次翻倍，最长 1 小时且不超过 interval。新配置没有该行时只采用这一次，此后不再更新。上次更新时间保存在缓存目录中，因此需要 `--cache-dir`。同时给了 `--fetch-includes` 时，先下载新配置的 include 再加载。与 Surge 不同：strict 配置过了 interval 而更新失败时，sail 继续使用现有配置，记录错误并重试，不会停止服务。
 
 `--sub-store` 指定基础 URL（含密钥路径），用来替换订阅和规则集 URL 中的 `sub.store`——这是 Sub-Store 在 Surge、Loon 和 Quantumult X 中使用的地址。
 
