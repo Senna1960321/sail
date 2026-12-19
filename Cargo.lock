@@ -2716,6 +2716,7 @@ dependencies = [
  "mimalloc",
  "sail",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
 ]

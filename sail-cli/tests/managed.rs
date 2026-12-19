@@ -96,14 +96,31 @@ impl Drop for Sail {
 
 #[test]
 fn a_managed_profile_never_updated_is_fetched_and_started_with() {
+    check_update("profile.conf");
+}
+
+#[test]
+fn a_long_profile_name_leaves_room_for_staging() {
+    check_update(&format!("{}.conf", "p".repeat(242)));
+}
+
+fn check_update(name: &str) {
     let dir = TempDir::new();
     let (before, after) = (free_port(), free_port());
     // The profile served names the URL it is served from, as Surge asks.
     let url = serve(|url| profile(url, false, after));
     let served = profile(&url, false, after);
-    let config = dir.0.join("profile.conf");
+    let config = dir.0.join(name);
     std::fs::write(&config, profile(&url, false, before)).unwrap();
 
+    let neighbors = [
+        dir.0.join(".profile.conf.managed.conf"),
+        config.with_extension("partial"),
+        dir.0.join("managed-config.partial"),
+    ];
+    for sibling in &neighbors {
+        std::fs::write(sibling, "local data").unwrap();
+    }
     let sail = Sail::start(&config, &dir.0, after);
     assert_eq!(std::fs::read_to_string(&config).unwrap(), served);
     assert!(TcpStream::connect(("127.0.0.1", before)).is_err());
@@ -114,6 +131,20 @@ fn a_managed_profile_never_updated_is_fetched_and_started_with() {
         "{}",
         sail.log()
     );
+    for path in [&config, &dir.0.join("managed-config.json")] {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o077,
+            0
+        );
+    }
+    for sibling in &neighbors {
+        assert_eq!(
+            std::fs::read_to_string(sibling).ok().as_deref(),
+            Some("local data")
+        );
+        std::fs::remove_file(sibling).unwrap();
+    }
     // No copy of the profile fetched is left beside it.
     let left: Vec<_> = std::fs::read_dir(&dir.0)
         .unwrap()
@@ -141,6 +172,12 @@ fn a_profile_fetched_that_does_not_load_leaves_the_one_in_place_even_strict() {
         log
     );
     assert!(!dir.0.join("managed-config.json").exists());
+    assert!(!std::fs::read_dir(&dir.0).unwrap().flatten().any(|entry| {
+        entry
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".managed.conf")
+    }));
 }
 
 #[test]

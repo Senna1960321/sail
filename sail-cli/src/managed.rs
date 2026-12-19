@@ -171,8 +171,10 @@ impl Updater {
             .as_secs();
         let state = serde_json::json!({ "url": self.managed.url, "updated": now });
         let path = self.cache_dir.join(STATE);
-        sail::fetch::write_atomically(&path, state.to_string().as_bytes())
-            .map_err(|e| format!("{}: {:#}", path.display(), e))
+        sail::common::path::create_private_dirs(&self.cache_dir)
+            .map_err(|e| format!("{}: {}", path.display(), e))?;
+        let next = Self::stage(&path, ".tmp", state.to_string().as_bytes())?;
+        Self::replace(&path, next)
     }
 
     /// What a failed update is said with.
@@ -224,23 +226,9 @@ impl Updater {
             .block_on(sail::fetch::fetch(&url, &Default::default()))
             .map_err(|e| redact_err(format!("{:#}", e), Some(&url)))?;
         let text = String::from_utf8(body).map_err(|_| "what it gave is not text".to_string())?;
-        // Beside the profile, as a .conf: what it names by path is found
-        // where the profile's own is.
-        let name = self
-            .config
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let next = self
-            .config
-            .with_file_name(format!(".{}.managed.conf", name));
-        sail::common::path::write_private_new(&next, text.as_bytes())
-            .map_err(|e| format!("{}: {}", next.display(), e))?;
-        let taken = self
-            .take(&next, &text, instance)
-            .map_err(|e| redact_err(e, Some(&url)));
-        let _ = std::fs::remove_file(&next);
-        taken?;
+        let next = Self::stage(&self.config, ".managed.conf", text.as_bytes())?;
+        self.take(next, instance)
+            .map_err(|e| redact_err(e, Some(&url)))?;
         let managed = sail::config::surge::managed(&text);
         if let Some(managed) = &managed {
             self.managed = managed.clone();
@@ -249,27 +237,46 @@ impl Updater {
         Ok(managed)
     }
 
+    /// A fresh sibling for each write, including the cache record. A
+    /// profile must end in .conf and stay beside its includes to load.
+    /// Dropping the path after a failure removes only our copy.
+    fn stage(path: &Path, suffix: &str, data: &[u8]) -> Result<tempfile::TempPath, String> {
+        use std::io::Write;
+        let dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let mut file = tempfile::Builder::new()
+            .prefix(".sail-")
+            .suffix(suffix)
+            .tempfile_in(dir)
+            .map_err(|e| format!("{}: {}", path.display(), e))?;
+        file.write_all(data)
+            .map_err(|e| format!("{}: {}", path.display(), e))?;
+        Ok(file.into_temp_path())
+    }
+
+    fn replace(path: &Path, next: tempfile::TempPath) -> Result<(), String> {
+        next.persist(path)
+            .map_err(|e| format!("{}: {}", path.display(), e.error))
+    }
+
     /// Loads `next`, the profile fetched, and puts it in place.
     fn take(
         &self,
-        next: &Path,
-        text: &str,
+        next: tempfile::TempPath,
         instance: Option<&sail::embed::Instance>,
     ) -> Result<(), String> {
-        let next = next.to_string_lossy();
+        let path = next.to_string_lossy();
         if self.fetch_includes {
-            crate::fetch_includes(&next, self.cache_dir.to_str())?;
+            crate::fetch_includes(&path, self.cache_dir.to_str())?;
         }
-        sail::test_config_with_warnings(&next, &self.env)
+        sail::test_config_with_warnings(&path, &self.env)
             .map_err(|e| format!("the profile fetched does not load: {:#}", e))?;
         let before =
             std::fs::read(&self.config).map_err(|e| format!("{}: {}", self.config.display(), e))?;
-        sail::fetch::write_atomically(&self.config, text.as_bytes())
-            .map_err(|e| format!("{}: {:#}", self.config.display(), e))?;
+        Self::replace(&self.config, next)?;
         if let Some(instance) = instance {
             if let Err(e) = self.rt.block_on(instance.reload(None)) {
-                sail::fetch::write_atomically(&self.config, &before)
-                    .map_err(|e| format!("{}: {:#}", self.config.display(), e))?;
+                let old = Self::stage(&self.config, ".managed.conf", &before)?;
+                Self::replace(&self.config, old)?;
                 return Err(format!(
                     "the instance did not take the profile fetched: {}; the one before is back in place",
                     e
@@ -306,5 +313,35 @@ mod tests {
         // Never later than the interval.
         assert_eq!(retry_after(3, minutes(3)), minutes(3));
         assert_eq!(retry_after(1, SHORTEST), SHORTEST);
+    }
+}
+
+#[cfg(test)]
+mod rollback {
+    use super::*;
+
+    #[test]
+    fn a_refused_reload_restores_only_the_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("profile.conf");
+        let before = "#!MANAGED-CONFIG https://example.invalid/a.conf\n[Rule]\nFINAL,DIRECT\n";
+        std::fs::write(&config, before).unwrap();
+        let sibling = config.with_extension("partial");
+        std::fs::write(&sibling, "local data").unwrap();
+        let updater = Updater::new(
+            config.to_str().unwrap(),
+            dir.path().to_str(),
+            Default::default(),
+            false,
+        )
+        .unwrap();
+        // An idle instance rejects the reload after validation and replacement.
+        let idle = sail::embed::Instance::new(sail::embed::Options::new()).unwrap();
+        let next = Updater::stage(&config, ".managed.conf", b"[Rule]\nFINAL,DIRECT\n").unwrap();
+        let error = updater.take(next, Some(&idle)).unwrap_err();
+        assert!(error.contains("back in place"), "{error}");
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), before);
+        assert_eq!(std::fs::read_to_string(sibling).unwrap(), "local data");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 }
