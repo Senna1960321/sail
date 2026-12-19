@@ -427,6 +427,8 @@ pub struct Managed {
 /// The `#!MANAGED-CONFIG` line of `text`, as Surge reads it: what a host
 /// updates the profile by. None when it has none, or one without a URL.
 pub fn managed(text: &str) -> Option<Managed> {
+    // Match the profile reader before looking at the first line.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let rest = text
         .lines()
         .find_map(|line| strip_word(line.trim(), "#!MANAGED-CONFIG"))?;
@@ -730,6 +732,15 @@ mod tests {
         .to_string();
         assert!(err.contains("has no [Host] section"), "{}", err);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_leading_bom_does_not_hide_the_managed_marker() {
+        let text =
+            "#!MANAGED-CONFIG https://h.example/p.conf interval=3600 strict=true\r\n[General]\r\n";
+        let expected = managed(text).unwrap();
+        assert_eq!(managed(&format!("\u{feff}{text}")), Some(expected));
+        assert_eq!(managed("\u{feff}[General]\r\n"), None);
     }
 
     #[test]
