@@ -40,10 +40,18 @@ fail=0
 for abi in $ABIS; do
 	so=$work/aar/jni/$abi/libsail_jni.so
 	[ -f "$so" ] || { echo "package-aar: no $abi/libsail_jni.so" >&2; fail=1; continue; }
-	extra=$("$llvm/llvm-nm" -D --defined-only "$so" | awk '{ print $NF }' |
-		grep -Ev '^(JNI_OnLoad|Java_io_github_peakpassvpn_sail_.*)$' || true)
+	# Keep inspection failures distinct from a filter finding no matches.
+	exports=$("$llvm/llvm-nm" -D --defined-only "$so" | awk '{ print $NF }') ||
+		{ echo "package-aar: cannot inspect $abi exports" >&2; exit 1; }
+	for symbol in JNI_OnLoad Java_io_github_peakpassvpn_sail_Native_instanceNew; do
+		grep -Fxq "$symbol" <<<"$exports" ||
+			{ echo "package-aar: $abi missing $symbol" >&2; fail=1; }
+	done
+	extra=$(awk '!/^(JNI_OnLoad|Java_io_github_peakpassvpn_sail_.*)$/' <<<"$exports")
 	[ -z "$extra" ] || { echo "package-aar: $abi exports more: ${extra//$'\n'/ }" >&2; fail=1; }
-	if "$llvm/llvm-readelf" -d "$so" | grep NEEDED | grep -q 'libc++_shared'; then
+	dynamic=$("$llvm/llvm-readelf" -d "$so") ||
+		{ echo "package-aar: cannot inspect $abi dependencies" >&2; exit 1; }
+	if grep -q 'NEEDED.*libc++_shared' <<<"$dynamic"; then
 		echo "package-aar: $abi needs libc++_shared.so" >&2
 		fail=1
 	fi
@@ -60,7 +68,9 @@ cmp -s "$work/aar/proguard.txt" "$ROOT/bindings/kotlin/android/consumer-rules.pr
 for abi in $ABIS; do
 	so=$work/aar/jni/$abi/libsail_jni.so
 	[ -f "$so" ] || continue
-	"$llvm/llvm-readelf" -S "$so" | grep -q '\.debug_line' ||
+	sections=$("$llvm/llvm-readelf" -S "$so") ||
+		{ echo "package-aar: cannot inspect $abi sections" >&2; exit 1; }
+	grep -q '\.debug_line' <<<"$sections" ||
 		{ echo "package-aar: $abi lost its line tables before packaging" >&2; fail=1; }
 done
 [ "$fail" = 0 ] || exit 1
