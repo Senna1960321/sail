@@ -101,7 +101,11 @@ case $target in
 *windows*)
 	archive=$name.zip
 	find "$name" -exec touch -h -d "@$epoch" {} +
-	find "$name" | LC_ALL=C sort | TZ=UTC zip -q -X -D -@ "$out/ship/$archive"
+	# zip updates existing archives and keeps entries missing from this build.
+	fresh=$(mktemp -d "$out/ship/.zip.XXXXXX")
+	trap 'rm -rf "$fresh"' EXIT
+	find "$name" | LC_ALL=C sort | TZ=UTC zip -q -X -D -@ "$fresh/$archive"
+	mv "$fresh/$archive" "$out/ship/$archive"
 	;;
 *)
 	archive=$name.tar.gz

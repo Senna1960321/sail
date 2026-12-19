@@ -84,6 +84,10 @@ aar=sail-$version.aar
 (
 	cd "$work/aar"
 	find . -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
-	find . -type f | sed 's|^\./||' | LC_ALL=C sort | TZ=UTC zip -q -X -D -@ "$out/ship/$aar"
+	# zip updates existing archives and keeps entries missing from this build.
+	fresh=$(mktemp -d "$out/ship/.zip.XXXXXX")
+	trap 'rm -rf "$fresh"' EXIT
+	find . -type f | sed 's|^\./||' | LC_ALL=C sort | TZ=UTC zip -q -X -D -@ "$fresh/$aar"
+	mv "$fresh/$aar" "$out/ship/$aar"
 )
 echo "$aar $(IFS=,; echo "${ids[*]}")" >>"$out/ids.txt"
