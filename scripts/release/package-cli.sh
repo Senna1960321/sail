@@ -23,7 +23,7 @@ set -euo pipefail
 target=$1
 version=$2
 built=$3
-out=$4
+dist=$4
 variant=${5:-}
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
@@ -38,9 +38,14 @@ tar=$(command -v gtar || command -v tar)
 	{ echo "package-cli: GNU tar needed (gtar on macOS)" >&2; exit 1; }
 build=$target${variant:+-$variant}
 name=sail-$version-$build
-stage=$(mktemp -d)/$name
+# Keep the archive, debug symbols and comparison hash for this build
+# together until the archive has been written successfully.
+mkdir -p "$dist/ship" "$dist/symbols"
+dist=$(cd "$dist" && pwd)
+out=$(mktemp -d "$dist/.package.XXXXXX")
+trap 'rm -rf "${out:?}"' EXIT
+stage=$out/$name
 mkdir -p "$stage" "$out/ship" "$out/symbols"
-out=$(cd "$out" && pwd)
 
 case $target in
 *windows*) exe=sail.exe ;;
@@ -69,7 +74,7 @@ TXT
 	;;
 *windows*)
 	: "${WINTUN_VERSION:?}" "${WINTUN_SHA256:?}"
-	zip=$(mktemp -d)/wintun.zip
+	zip=$out/wintun.zip
 	curl -sSfL -o "$zip" "https://www.wintun.net/builds/wintun-$WINTUN_VERSION.zip"
 	[ "$(sha256 "$zip")" = "$WINTUN_SHA256" ] ||
 		{ echo "package-cli: wintun zip: not the pinned hash" >&2; exit 1; }
@@ -96,7 +101,8 @@ esac
 
 # The same bytes from the same inputs: fixed order, owner and times.
 epoch=${SOURCE_DATE_EPOCH:?}
-cd "$(dirname "$stage")"
+(
+cd "$out"
 case $target in
 *windows*)
 	archive=$name.zip
@@ -110,3 +116,17 @@ case $target in
 	;;
 esac
 echo "$archive $id" >>"$out/ids.txt"
+)
+
+# A dSYM is a directory. Move a previous one aside so mv replaces it
+# instead of nesting one bundle inside the other.
+for symbol in "$out"/symbols/*; do
+	to=$dist/symbols/${symbol##*/}
+	if [ -d "$symbol" ] && [ -d "$to" ]; then
+		mv "$to" "$out/previous.dSYM"
+	fi
+	mv "$symbol" "$to"
+done
+mv "$out/$build.sha256" "$dist/"
+mv "$out"/ship/* "$dist/ship/"
+cat "$out/ids.txt" >>"$dist/ids.txt"
