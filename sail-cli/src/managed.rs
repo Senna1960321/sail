@@ -33,6 +33,8 @@ pub(crate) struct Updater {
     cache_dir: PathBuf,
     env: sail::runtime::RuntimeEnv,
     fetch_includes: bool,
+    /// The profile in place has already had its includes prepared.
+    includes_ready: bool,
     managed: Managed,
     /// The updates that failed in a row.
     failures: u32,
@@ -72,10 +74,15 @@ impl Updater {
             cache_dir: cache_dir.into(),
             env,
             fetch_includes,
+            includes_ready: false,
             managed,
             failures: 0,
             rt,
         })
+    }
+
+    pub(crate) fn needs_includes(&self) -> bool {
+        self.fetch_includes && !self.includes_ready
     }
 
     /// Before the instance starts: updates the profile if it is due. One
@@ -242,6 +249,8 @@ impl Updater {
         let _ = std::fs::remove_file(&next);
         taken?;
         let managed = sail::config::surge::managed(&text);
+        // The profile has been installed even if saving its timestamp fails.
+        self.includes_ready = self.fetch_includes;
         if let Some(managed) = &managed {
             self.managed = managed.clone();
         }

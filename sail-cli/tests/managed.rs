@@ -164,3 +164,71 @@ fn a_profile_that_is_not_managed_is_refused() {
     let said = String::from_utf8_lossy(&out.stdout);
     assert!(said.contains("not a managed profile"), "{}", said);
 }
+
+#[test]
+fn startup_uses_the_include_it_already_validated() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    let dir = TempDir::new();
+    let config = dir.0.join("profile.conf");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let marker = format!("#!MANAGED-CONFIG http://{addr}/profile.conf interval=86400\n");
+    std::fs::write(&config, format!("{marker}[Rule]\nFINAL,DIRECT\n")).unwrap();
+    let server = std::thread::spawn(move || {
+        let mut includes = 0;
+        for mut stream in listener.incoming().flatten() {
+            let mut request = String::new();
+            let mut reader = BufReader::new(&stream);
+            if reader.read_line(&mut request).unwrap() == 0 {
+                break;
+            }
+            for line in reader.lines() {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            let body = if request.starts_with("GET /profile.conf ") {
+                format!("{marker}[Rule]\n#!include http://{addr}/more.conf\nFINAL,DIRECT\n")
+            } else {
+                includes += 1;
+                // A second fetch would invalidate the profile just accepted.
+                let policy = if includes == 1 {
+                    "DIRECT"
+                } else {
+                    "MissingPolicy"
+                };
+                format!("[Rule]\nDOMAIN,a.example,{policy}\n")
+            };
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+        includes
+    });
+    let out = spawn(
+        Command::new(env!("CARGO_BIN_EXE_sail"))
+            .arg("-c")
+            .arg(&config)
+            .arg("--cache-dir")
+            .arg(&dir.0)
+            .args(["--managed-update", "--fetch-includes", "-T"])
+            .stdout(Stdio::piped()),
+    )
+    .wait_with_output()
+    .unwrap();
+    drop(TcpStream::connect(addr).unwrap());
+    assert_eq!(server.join().unwrap(), 1);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(std::fs::read_to_string(config)
+        .unwrap()
+        .contains("more.conf"));
+}

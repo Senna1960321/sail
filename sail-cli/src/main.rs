@@ -629,8 +629,7 @@ fn main() {
         ..Default::default()
     };
 
-    // Before the includes are fetched: those of the profile it puts in
-    // place, when it updates one.
+    // An update prepares its own includes before validating the profile.
     let updater = match args.managed_update {
         true => match managed::Updater::new(
             &args.config,
@@ -650,7 +649,13 @@ fn main() {
         false => None,
     };
 
-    if args.fetch_includes {
+    // Only the original profile needs a separate fetch. Repeating a
+    // successful one could replace the files we just validated.
+    let needs_includes = match updater.as_ref() {
+        Some(updater) => updater.needs_includes(),
+        None => !args.managed_update && args.fetch_includes,
+    };
+    if needs_includes {
         if let Err(e) = fetch_includes(&args.config, args.cache_dir.as_deref()) {
             println!("fetching includes failed: {}", e);
             exit(1);
