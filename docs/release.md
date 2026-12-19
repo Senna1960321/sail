@@ -41,7 +41,9 @@ workflow adds the hashes, provenance and size lines after them.
        gh workflow run release.yml --ref master \
          -f version=<version> -f publish=true -f prerelease=true
 
-   (`prerelease=true` for every 0.x and every 1.0.0-rc.N.)
+   Publication requires `prerelease=true` for every 0.x and every version
+   with a pre-release suffix. The workflow rejects a conflicting dispatch
+   before tagging. Dry runs still accept the default inputs.
 5. The `check` job prints what it will do, for example
    `release v0.16.0: publish=true, gh release edit --prerelease --latest=false, notes docs/releases/0.16.0.md (present)`.
    The release stays a draft until every file is in it, then is

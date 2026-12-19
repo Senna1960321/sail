@@ -102,6 +102,13 @@ jobs:
           if [ "$PUBLISH" = true ] && [ ! -s "$notes" ]; then
             echo "::error::no release notes in $notes"; exit 1
           fi
+          # Every 0.x and every SemVer prerelease stays off Latest (docs/release.md).
+          # Ignore build metadata, which may itself contain a hyphen.
+          if [ "$PUBLISH" = true ] && [ "$PRERELEASE" != true ]; then
+            case ${VERSION%%+*} in
+              0.*|*-*) echo "::error::set prerelease=true to publish v$VERSION"; exit 1 ;;
+            esac
+          fi
           if [ "$PRERELEASE" = true ]; then
             flags="--prerelease --latest=false"
           else
