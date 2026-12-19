@@ -573,7 +573,7 @@ fn main() {
     #[cfg(unix)]
     raise_file_limit();
 
-    let args: Args = argh::from_env();
+    let mut args: Args = argh::from_env();
 
     if args.version {
         println!("{}", get_version_string());
@@ -651,11 +651,12 @@ fn main() {
 
     // Only the original profile needs a separate fetch. Repeating a
     // successful one could replace the files we just validated.
-    let needs_includes = match updater.as_ref() {
-        Some(updater) => updater.needs_includes(),
-        None => !args.managed_update && args.fetch_includes,
-    };
-    if needs_includes {
+    if args.managed_update {
+        args.fetch_includes = updater
+            .as_ref()
+            .is_some_and(managed::Updater::needs_includes);
+    }
+    if args.fetch_includes {
         if let Err(e) = fetch_includes(&args.config, args.cache_dir.as_deref()) {
             println!("fetching includes failed: {}", e);
             exit(1);
