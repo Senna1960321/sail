@@ -8,12 +8,19 @@ trap 'rm -rf "$tmp_dir"' EXIT HUP INT TERM
 root=$tmp_dir/root
 mkdir "$root"
 
+unset SAIL_TEST_CHANGE_SOURCE SAIL_TEST_DATA_DIR
 fake_sail=$tmp_dir/sail
 cat >"$fake_sail" <<'EOF'
 #!/bin/sh
-for arg in "$@"; do
-    case $arg in *FAIL_CONFIG*) exit 42 ;; esac
-done
+[ "$1" = --config ] && [ "$3" = --data-dir ] || exit 41
+# Like sail, choose the parser by extension.
+case "$2" in
+    *.json) grep -q '^\[Rule\]' "$2" && exit 42 ;;
+esac
+if [ -n "${SAIL_TEST_CHANGE_SOURCE:-}" ]; then
+    [ "$4" = "$SAIL_TEST_DATA_DIR" ] || exit 44
+    printf 'changed after validation\n' >"$SAIL_TEST_CHANGE_SOURCE"
+fi
 case " $* " in *' --test '*) printf '%s\n' ok ;; *) exit 43 ;; esac
 EOF
 chmod +x "$fake_sail"
@@ -48,14 +55,18 @@ if "$script_dir/install.sh" --root "$root" --check-binary "$fake_sail" --dry-run
 fi
 rm "$root/etc"
 
-bad_config=$tmp_dir/FAIL_CONFIG
-: >"$bad_config"
+bad_config=$tmp_dir/valid-surge.conf
+printf '[Rule]\nFINAL,DIRECT\n' >"$bad_config"
 if "$script_dir/install.sh" --root "$root" --check-binary "$fake_sail" --config "$bad_config" >/dev/null 2>&1; then
     die "failed configuration check did not block installation"
 fi
 [ -z "$(snapshot)" ] || die "failed config check changed the destination"
 
-"$script_dir/install.sh" --root "$root" --check-binary "$fake_sail" >/dev/null
+source_file=$tmp_dir/source.json
+cp "$script_dir/config.example.json" "$source_file"
+SAIL_TEST_CHANGE_SOURCE=$source_file SAIL_TEST_DATA_DIR=$(CDPATH= cd -- "$root" && pwd -P)/etc/sail \
+    "$script_dir/install.sh" --root "$root" --check-binary "$fake_sail" --config "$source_file" >/dev/null
+cmp -s "$root/etc/sail/config.json" "$script_dir/config.example.json" || die "installed unchecked bytes"
 [ -f "$root/etc/systemd/system/sail.service" ] || die "unit was not installed"
 [ -f "$root/etc/sail/config.json" ] || die "config was not installed"
 config_hash=$(hash_file "$root/etc/sail/config.json")

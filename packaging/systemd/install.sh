@@ -12,7 +12,7 @@ Options:
   --root DIR              destination root (required; / needs --allow-system-root)
   --check-binary FILE     runnable sail used for the pre-install config check
   --service-binary PATH   absolute path written to the unit (default: /usr/bin/sail)
-  --config FILE           initial config source (default: config.example.json)
+  --config FILE           initial JSON config (default: config.example.json)
   --mode ordinary|tun     install the unprivileged unit or the opt-in TUN drop-in
   --dry-run               validate and print operations without changing DIR
   --allow-system-root     explicitly permit --root / (normally for real packaging)
@@ -86,11 +86,14 @@ dest_config=$root/etc/sail/config.json
 if [ -f "$dest_config" ]; then
     check_config=$dest_config
 else
-    check_config=$config_source
+    # Sail chooses its parser by extension. Check the same config.json
+    # bytes the unit will use, even if the source changes during setup.
+    check_config=$tmp_dir/config.json
+    cat <"$config_source" >"$check_config"
 fi
-say "checking configuration: $check_binary --config $check_config --data-dir $(dirname -- "$check_config") --cache-dir $tmp_dir/cache --profile server --test"
+say "checking configuration: $check_binary --config $check_config --data-dir $root/etc/sail --cache-dir $tmp_dir/cache --profile server --test"
 mkdir "$tmp_dir/cache"
-"$check_binary" --config "$check_config" --data-dir "$(dirname -- "$check_config")" \
+"$check_binary" --config "$check_config" --data-dir "$root/etc/sail" \
     --cache-dir "$tmp_dir/cache" --profile server --test
 
 assert_safe_target() {
@@ -178,7 +181,7 @@ install_one() {
     say "installed $dest"
 }
 
-install_one "$config_source" "$root/$config_rel" 0640 preserve
+install_one "$check_config" "$root/$config_rel" 0640 preserve
 install_one "$script_dir/sail.env.example" "$root/$env_rel" 0640 preserve
 install_one "$unit_rendered" "$root/$unit_rel" 0644 managed
 if [ "$mode" = tun ]; then

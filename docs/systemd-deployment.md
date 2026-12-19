@@ -122,7 +122,10 @@ find "$stage" -type f -print
 ```
 
 The included starter configuration is `config.example.json`. Pass
-`--config FILE` to stage a real configuration. If the destination already
+`--config FILE` to stage a JSON configuration. Sail chooses the parser
+from the extension, so the installer validates a snapshot named
+`config.json` and installs those bytes. Put any referenced data files under
+`etc/sail` in the staging root before running the check. If the destination already
 contains `etc/sail/config.json`, the installer validates and preserves that
 file. It also preserves an existing environment file. A different existing
 unit or privilege drop-in is an error, never an implicit overwrite. Repeating
